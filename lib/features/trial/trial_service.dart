@@ -56,6 +56,13 @@ class TrialService {
     return id;
   }
 
+  /// Номер этой установки — тот же, что уходит в `POST /api/trial`. Нужен и экрану «Продлить доступ»
+  /// (`POST /api/prolong`): по нему сервер находит пробный период, если подписки в приложении нет.
+  Future<String> installId() => _installId();
+
+  /// Версия приложения (`0.1.106`) — для заявки на продление.
+  Future<String> appVersion() => _appVersion();
+
   /// sha256 от аппаратного идентификатора: Android — Settings.Secure.ANDROID_ID
   /// (через нативный метод `getAndroidId`), Windows — machine GUID (тот же
   /// исходник, что и у `device_id`). null, если получить не удалось: тогда

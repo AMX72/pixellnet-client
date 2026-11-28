@@ -2,8 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:hiddify/core/brand/pixellnet_brand.dart';
 import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/core/router/bottom_sheets/bottom_sheets_notifier.dart';
+import 'package:hiddify/features/prolong/prolong_page.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 /// Показывается когда /api/trial вернул 410 Gone — пробный период уже был.
 /// Дружественный UX вместо generic error (v0.1.48).
@@ -82,12 +82,10 @@ class TrialExpiredPage extends ConsumerWidget {
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
               backgroundColor: PixellnetBrand.bgSurface,
             ),
-            onPressed: () => launchUrl(
-              Uri.parse('https://t.me/pixellnet_bot?start=trial'),
-              mode: LaunchMode.externalApplication,
-            ),
+            // T-028: заявка на продление отправляется из самого приложения (раньше — переход в бот).
+            onPressed: () => openProlongPage(context),
             child: Text(
-              t.ui.trial.renew,
+              t.ui.prolong.trialButton,
               style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w500),
             ),
           ),

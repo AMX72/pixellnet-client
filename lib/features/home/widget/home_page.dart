@@ -43,6 +43,8 @@ import 'package:hiddify/core/preferences/general_preferences.dart';
 import 'package:hiddify/hiddifycore/generated/v2/hcore/hcore.pb.dart';
 import 'package:hiddify/features/connection/notifier/vpn_permission_recovery.dart';
 import 'package:hiddify/features/onboarding/welcome_page.dart';
+import 'package:hiddify/features/prolong/prolong_controller.dart';
+import 'package:hiddify/features/prolong/prolong_page.dart';
 import 'package:hiddify/features/trial/auto_trial_provider.dart';
 import 'package:hiddify/features/trial/trial_service.dart';
 import 'package:hiddify/features/trial/widget/trial_expired_page.dart';
@@ -87,6 +89,9 @@ class HomePage extends HookConsumerWidget {
     final vpnPermState = ref.watch(vpnPermissionRecoveryProvider);
     // v0.1.101: пока главный экран жив — быстрая перепроверка каналов после сбоев сети.
     ref.watch(channelRecheckProvider);
+    // T-028: после заявки на продление подписка обновляется каждые 45 минут в течение 48 часов;
+    // расписание берётся из сохранённого времени заявки, поэтому переживает перезапуск.
+    ref.watch(prolongRefreshProvider);
 
     return Scaffold(
       appBar: AppBar(
@@ -1168,16 +1173,16 @@ void _showRenewSheet(BuildContext context, RemoteProfileEntity profile, Subscrip
                 child: FilledButton.icon(
                   icon: const Icon(Icons.autorenew_outlined, size: 18),
                   label: Text(t.ui.home.renew),
-                  onPressed: () async {
+                  onPressed: () {
                     Navigator.of(ctx).pop();
-                    final uri = Uri.parse('https://t.me/pixellnet_bot?start=renew');
-                    await launchUrl(uri, mode: LaunchMode.externalApplication);
+                    // T-028: заявка на продление отправляется из самого приложения (раньше — переход в бот).
+                    openProlongPage(context);
                   },
                 ),
               ),
               const Gap(10),
               Text(
-                t.ui.home.renewHint,
+                t.ui.prolong.homeHint,
                 style: TextStyle(fontSize: 12, color: theme.colorScheme.onSurfaceVariant),
                 textAlign: TextAlign.center,
               ),
