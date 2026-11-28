@@ -1178,7 +1178,9 @@ void showRenewSheet(BuildContext context, RemoteProfileEntity profile, Subscript
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text(
-                t.ui.home.renewTitle,
+                // T-028, §12 (8А): «Продлить доступ» — только когда продление предлагается (≤ 3 дней или срок истёк);
+                // при большем остатке в листе нет кнопки — заголовок прежний.
+                offered ? t.ui.prolong.homeTitle : t.ui.home.renewTitle,
                 style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: theme.colorScheme.onSurface),
               ),
               const Gap(8),
