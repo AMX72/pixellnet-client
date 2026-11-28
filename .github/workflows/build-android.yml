@@ -253,6 +253,7 @@ jobs:
           fi
           echo "Build: mode=${MODE} suffix='${ID_SUFFIX}' label='${APP_LABEL}' version=${VERSION} versionCode=${RUN_NUMBER}"
           flutter build apk --release \
+            -t lib/main_prod.dart \
             --split-per-abi \
             --build-number=${RUN_NUMBER} \
             --build-name=${VERSION} \
@@ -263,6 +264,11 @@ jobs:
             cp "$f" "out/${ASSET_PREFIX}-${VERSION}-${base}"
           done
           ls -la out/
+
+      # Выпуск собран из lib/main_prod.dart (Environment.prod), а не из lib/main.dart (Environment.dev): в режиме разработки
+      # ядро открывает pprof на 127.0.0.1:6060, отладка включена по умолчанию, в номере версии «dev». Смотрим в сам libapp.so.
+      - name: Check entrypoint is lib/main_prod.dart (prod, not dev)
+        run: bash scripts/ci_check_entrypoint.sh out main_prod
 
       # Подпись, пакет и метка готовых APK — до заливки в артефакты и релиз.
       - name: Verify APK (signature, package, label)

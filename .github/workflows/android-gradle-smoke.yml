@@ -64,6 +64,16 @@ jobs:
           fi
           echo "OK: чужой ключ отвергнут"
 
+      # Проверка точки входа (scripts/ci_check_entrypoint.sh) на настоящем выпуске 0.1.105 — он собран из lib/main.dart (dev):
+      # скрипт обязан признать main и отвергнуть main_prod. Так видно, что проверка вообще что-то различает.
+      - name: ci_check_entrypoint.sh on the real v0.1.105 APK (built from main.dart) - must see dev, must reject prod
+        run: |
+          bash scripts/ci_check_entrypoint.sh "$RUNNER_TEMP/apk105" main
+          if bash scripts/ci_check_entrypoint.sh "$RUNNER_TEMP/apk105" main_prod; then
+            echo "::error::проверка точки входа приняла dev-сборку за prod"; exit 1
+          fi
+          echo "OK: dev-сборка отвергнута как не-prod"
+
       - name: Setup Flutter 3.38.5
         uses: subosito/flutter-action@v2
         with:
@@ -79,7 +89,7 @@ jobs:
       - name: app without key v3 must fail with a clear message
         run: |
           rc=0
-          flutter build apk --release --split-per-abi \
+          flutter build apk --release -t lib/main_prod.dart --split-per-abi \
             --android-project-arg=pixellnetMode=app \
             --android-project-arg=pixellnetIdSuffix=.mig > app-nokey.log 2>&1 || rc=$?
           tail -40 app-nokey.log

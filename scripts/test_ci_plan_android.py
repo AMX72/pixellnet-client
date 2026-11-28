@@ -97,5 +97,24 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(p.read_variant_file("/nonexistent/file"), {"variant": "legacy", "publish": "live"})
 
 
+class EntrypointTests(unittest.TestCase):
+    def test_every_flutter_build_uses_main_prod(self):
+        # Выпуск — из lib/main_prod.dart (Environment.prod): в lib/main.dart (dev) ядро открывает pprof на 127.0.0.1:6060,
+        # отладка включена по умолчанию и в версии «dev». Любая сборка приложения в CI обязана указывать -t lib/main_prod.dart.
+        import re
+        wf = os.path.join(p.ROOT, ".github", "workflows")
+        found = 0
+        for name in sorted(os.listdir(wf)):
+            if not name.endswith((".yml", ".yaml")):
+                continue
+            with open(os.path.join(wf, name), encoding="utf-8") as f:
+                text = f.read()
+            logical = re.sub(r"\\\r?\n\s*", " ", text)  # строки, склеенные обратной косой чертой
+            for m in re.finditer(r"flutter build (?:apk|appbundle|windows|ipa|linux|macos|ios)\b[^\n]*", logical):
+                found += 1
+                self.assertIn("lib/main_prod.dart", m.group(0), "%s: сборка без -t lib/main_prod.dart: %s" % (name, m.group(0)[:100]))
+        self.assertGreaterEqual(found, 3, "ожидали не меньше трёх сборок (Android, smoke, Windows), нашли %d" % found)
+
+
 if __name__ == "__main__":
     unittest.main()

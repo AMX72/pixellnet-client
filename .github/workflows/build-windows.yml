@@ -141,7 +141,13 @@ jobs:
           }
 
       - name: Flutter build windows release
-        run: flutter build windows --release --build-number=${{ github.run_number }} --build-name=${{ steps.ver.outputs.version }}
+        run: flutter build windows --release -t lib/main_prod.dart --build-number=${{ github.run_number }} --build-name=${{ steps.ver.outputs.version }}
+
+      # Выпуск собран из lib/main_prod.dart (Environment.prod), а не из lib/main.dart (Environment.dev): иначе ядро открывает
+      # pprof на 127.0.0.1:6060 и включена отладка. Смотрим в сам app.so.
+      - name: Check entrypoint is lib/main_prod.dart (prod, not dev)
+        shell: bash
+        run: bash scripts/ci_check_entrypoint.sh build/windows/x64/runner/Release/data/app.so main_prod
 
       - name: Bundle release archive
         shell: pwsh
