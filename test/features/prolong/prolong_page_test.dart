@@ -195,6 +195,9 @@ void main() {
     await tester.pumpWidget(_app(container, const Scaffold(body: TrialExpiredPage())));
     await tester.pump();
     expect(find.text('Пробный период закончился'), findsOneWidget);
+    // Текст — ответ владельца 28.11: «Попросите», а не «Напишите нам» (заявка отправляется из приложения).
+    expect(find.text('Попросите — продлим бесплатно. Платных тарифов пока нет.'), findsOneWidget);
+    expect(find.textContaining('Напишите нам'), findsNothing);
     expect(find.text('Продлить доступ'), findsOneWidget); // кнопка (экрана ещё нет)
     expect(find.text('Написать в поддержку'), findsNothing);
 

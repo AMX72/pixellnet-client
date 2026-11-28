@@ -788,7 +788,7 @@
     },
     "trial": {
       "expiredTitle": "საცდელი პერიოდი დასრულდა",
-      "expiredText": "მოგვწერეთ — უფასოდ გაგიგრძელებთ. ფასიანი ტარიფები ჯერ არ არის.",
+      "expiredText": "Ask us and we'll extend it for free. There are no paid plans yet.",
       "enterKey": "გასაღების შეყვანა",
       "renew": "მხარდაჭერასთან დაკავშირება",
       "errServer": "სერვერის შეცდომა ($code). სცადეთ მოგვიანებით.",
@@ -819,7 +819,7 @@
       "errorText": "Check your internet and try again in a minute.",
       "retry": "ხელახლა ცდა",
       "homeTitle": "Extend access",
-      "homeButton": "Extend",
+      "homeButton": "გაგრძელება",
       "homeHint": "Free, usually within a day",
       "trialButton": "Extend access"
     },

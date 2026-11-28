@@ -44,6 +44,8 @@ import 'package:hiddify/hiddifycore/generated/v2/hcore/hcore.pb.dart';
 import 'package:hiddify/features/connection/notifier/vpn_permission_recovery.dart';
 import 'package:hiddify/features/onboarding/welcome_page.dart';
 import 'package:hiddify/features/prolong/prolong_controller.dart';
+import 'package:hiddify/features/prolong/prolong_home_button.dart';
+import 'package:hiddify/features/prolong/prolong_offer.dart';
 import 'package:hiddify/features/prolong/prolong_page.dart';
 import 'package:hiddify/features/trial/auto_trial_provider.dart';
 import 'package:hiddify/features/trial/trial_service.dart';
@@ -124,7 +126,7 @@ class HomePage extends HookConsumerWidget {
                   const SliverToBoxAdapter(child: BackgroundGuardBanner()),
                   const SliverToBoxAdapter(child: _StatusHero()),
                   const SliverToBoxAdapter(child: _SubscriptionSection()),
-                  const SliverToBoxAdapter(child: _ExpirySection()),
+                  const SliverToBoxAdapter(child: ExpirySection()),
                   const SliverToBoxAdapter(child: _TrafficSection()),
                   const SliverToBoxAdapter(child: _SettingsSection()),
                   const SliverToBoxAdapter(child: _FooterRow()),
@@ -1078,8 +1080,13 @@ class _HeroInlineRow extends StatelessWidget {
 /// Row «Срок» на главной — сразу под Ключ. Показывает expiry с color-code
 /// по оставшимся дням (>30 muted, 7-30 accent, <7 warning, ≤0 error).
 /// Tap → renew bottom-sheet.
-class _ExpirySection extends ConsumerWidget {
-  const _ExpirySection();
+///
+/// T-028 (ответ владельца 28.11): когда осталось 3 дня и меньше или срок истёк (`prolongOffered`), под
+/// строкой — видимая кнопка «Продлить» (ведёт на экран «Продлить доступ»). Красное «срок истёк ›» остаётся.
+/// Публичный класс — только ради виджет-теста.
+@visibleForTesting
+class ExpirySection extends ConsumerWidget {
+  const ExpirySection({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -1094,8 +1101,8 @@ class _ExpirySection extends ConsumerWidget {
     final daysLeft = sub.expire.difference(now).inDays;
     final (color, valueText) = _expiryStyle(t, sub.expire, daysLeft, theme);
 
-    return InkWell(
-      onTap: () => _showRenewSheet(context, activeProfile, sub, t),
+    final row = InkWell(
+      onTap: () => showRenewSheet(context, activeProfile, sub, t),
       child: Container(
         constraints: const BoxConstraints(minHeight: 36),
         padding: const EdgeInsets.symmetric(horizontal: _kRowPadH, vertical: 7),
@@ -1120,6 +1127,13 @@ class _ExpirySection extends ConsumerWidget {
         ),
       ),
     );
+    if (!prolongOffered(sub.expire, now)) return row;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      // Поля кнопки по умолчанию 20 — как у строк (`_kRowPadH`).
+      children: [row, const ProlongHomeButton()],
+    );
   }
 
   (Color, String) _expiryStyle(Translations t, DateTime expire, int daysLeft, ThemeData theme) {
@@ -1134,7 +1148,11 @@ class _ExpirySection extends ConsumerWidget {
   }
 }
 
-void _showRenewSheet(BuildContext context, RemoteProfileEntity profile, SubscriptionInfo sub, Translations t) {
+/// Лист строки «Срок». «Продлить» и подпись «Бесплатно…» — только когда осталось 3 дня и меньше или срок истёк
+/// (`prolongOffered`, ответ владельца 28.11): при большем остатке нет ни кнопки, ни обещания «продлим».
+/// Публичная функция — только ради виджет-теста.
+@visibleForTesting
+void showRenewSheet(BuildContext context, RemoteProfileEntity profile, SubscriptionInfo sub, Translations t) {
   showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
@@ -1145,6 +1163,7 @@ void _showRenewSheet(BuildContext context, RemoteProfileEntity profile, Subscrip
     builder: (ctx) {
       final theme = Theme.of(ctx);
       final daysLeft = sub.expire.difference(DateTime.now()).inDays;
+      final offered = prolongOffered(sub.expire, DateTime.now());
       final masked = _maskProfile(profile.name);
       final dateStr = _ProfileRow._fmtDate(t, sub.expire);
       final subtitleText = daysLeft <= 0
@@ -1168,28 +1187,30 @@ void _showRenewSheet(BuildContext context, RemoteProfileEntity profile, Subscrip
                 style: TextStyle(fontSize: 13, color: theme.colorScheme.onSurfaceVariant),
               ),
               const Gap(20),
-              SizedBox(
-                height: 48,
-                child: FilledButton.icon(
-                  icon: const Icon(Icons.autorenew_outlined, size: 18),
-                  label: Text(t.ui.home.renew),
-                  onPressed: () {
-                    Navigator.of(ctx).pop();
-                    // T-028: заявка на продление отправляется из самого приложения (раньше — переход в бот).
-                    openProlongPage(context);
-                  },
+              if (offered) ...[
+                SizedBox(
+                  height: 48,
+                  child: FilledButton.icon(
+                    icon: const Icon(Icons.autorenew_outlined, size: 18),
+                    label: Text(t.ui.home.renew),
+                    onPressed: () {
+                      Navigator.of(ctx).pop();
+                      // T-028: заявка на продление отправляется из самого приложения (раньше — переход в бот).
+                      openProlongPage(context);
+                    },
+                  ),
                 ),
-              ),
-              const Gap(10),
-              Text(
-                t.ui.prolong.homeHint,
-                style: TextStyle(fontSize: 12, color: theme.colorScheme.onSurfaceVariant),
-                textAlign: TextAlign.center,
-              ),
-              const Gap(8),
+                const Gap(10),
+                Text(
+                  t.ui.prolong.homeHint,
+                  style: TextStyle(fontSize: 12, color: theme.colorScheme.onSurfaceVariant),
+                  textAlign: TextAlign.center,
+                ),
+                const Gap(8),
+              ],
               TextButton(
                 onPressed: () => Navigator.of(ctx).pop(),
-                child: Text(t.ui.common.cancel),
+                child: Text(offered ? t.ui.common.cancel : t.ui.common.close),
               ),
             ],
           ),

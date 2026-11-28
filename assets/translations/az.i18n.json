@@ -788,7 +788,7 @@
     },
     "trial": {
       "expiredTitle": "Sınaq müddəti bitdi",
-      "expiredText": "Bizə yazın — pulsuz uzadacağıq. Ödənişli tariflər hələ yoxdur.",
+      "expiredText": "Ask us and we'll extend it for free. There are no paid plans yet.",
       "enterKey": "Açarı daxil et",
       "renew": "Dəstəyə yaz",
       "errServer": "Server xətası ($code). Bir az sonra yenidən cəhd edin.",
@@ -819,7 +819,7 @@
       "errorText": "Check your internet and try again in a minute.",
       "retry": "Yenidən cəhd et",
       "homeTitle": "Extend access",
-      "homeButton": "Extend",
+      "homeButton": "Uzat",
       "homeHint": "Free, usually within a day",
       "trialButton": "Extend access"
     },

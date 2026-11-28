@@ -788,7 +788,7 @@
     },
     "trial": {
       "expiredTitle": "Փորձաշրջանն ավարտվեց",
-      "expiredText": "Գրեք մեզ — կերկարացնենք անվճար։ Վճարովի սակագներ դեռ չկան։",
+      "expiredText": "Ask us and we'll extend it for free. There are no paid plans yet.",
       "enterKey": "Մուտքագրել բանալին",
       "renew": "Գրել աջակցությանը",
       "errServer": "Սերվերի սխալ ($code)։ Փորձեք ավելի ուշ։",
@@ -819,7 +819,7 @@
       "errorText": "Check your internet and try again in a minute.",
       "retry": "Կրկնել",
       "homeTitle": "Extend access",
-      "homeButton": "Extend",
+      "homeButton": "Երկարացնել",
       "homeHint": "Free, usually within a day",
       "trialButton": "Extend access"
     },

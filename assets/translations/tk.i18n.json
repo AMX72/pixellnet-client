@@ -788,7 +788,7 @@
     },
     "trial": {
       "expiredTitle": "Synag döwri gutardy",
-      "expiredText": "Bize ýazyň — mugt uzaldarys. Tölegli tarifler entek ýok.",
+      "expiredText": "Ask us and we'll extend it for free. There are no paid plans yet.",
       "enterKey": "Açary giriz",
       "renew": "Goldawa ýazyň",
       "errServer": "Serwer ýalňyşlygy ($code). Soňrak synanyşyň.",
@@ -819,7 +819,7 @@
       "errorText": "Check your internet and try again in a minute.",
       "retry": "Gaýtala",
       "homeTitle": "Extend access",
-      "homeButton": "Extend",
+      "homeButton": "Uzalt",
       "homeHint": "Free, usually within a day",
       "trialButton": "Extend access"
     },

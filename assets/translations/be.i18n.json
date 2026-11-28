@@ -792,7 +792,7 @@
     },
     "trial": {
       "expiredTitle": "Пробны перыяд скончыўся",
-      "expiredText": "Напішыце нам — падоўжым бясплатна. Платных тарыфаў пакуль няма.",
+      "expiredText": "Ask us and we'll extend it for free. There are no paid plans yet.",
       "enterKey": "Увесці ключ",
       "renew": "Напісаць у падтрымку",
       "errServer": "Памылка сервера ($code). Паспрабуйце пазней.",
@@ -823,7 +823,7 @@
       "errorText": "Check your internet and try again in a minute.",
       "retry": "Паўтарыць",
       "homeTitle": "Extend access",
-      "homeButton": "Extend",
+      "homeButton": "Падоўжыць",
       "homeHint": "Free, usually within a day",
       "trialButton": "Extend access"
     },

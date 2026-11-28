@@ -788,7 +788,7 @@
     },
     "trial": {
       "expiredTitle": "Sinov muddati tugadi",
-      "expiredText": "Bizga yozing — bepul uzaytirib beramiz. Pullik tariflar hozircha yoʻq.",
+      "expiredText": "Ask us and we'll extend it for free. There are no paid plans yet.",
       "enterKey": "Kalitni kiritish",
       "renew": "Qoʻllab-quvvatlashga yozish",
       "errServer": "Server xatosi ($code). Keyinroq urinib koʻring.",
@@ -819,7 +819,7 @@
       "errorText": "Check your internet and try again in a minute.",
       "retry": "Qayta urinish",
       "homeTitle": "Extend access",
-      "homeButton": "Extend",
+      "homeButton": "Uzaytirish",
       "homeHint": "Free, usually within a day",
       "trialButton": "Extend access"
     },

@@ -788,7 +788,7 @@
     },
     "trial": {
       "expiredTitle": "Давраи озмоишӣ ба охир расид",
-      "expiredText": "Ба мо нависед — ройгон тамдид мекунем. Тарифҳои пулакӣ ҳоло нестанд.",
+      "expiredText": "Ask us and we'll extend it for free. There are no paid plans yet.",
       "enterKey": "Ворид кардани калид",
       "renew": "Ба дастгирӣ навиштан",
       "errServer": "Хатои сервер ($code). Баъдтар аз нав кӯшиш кунед.",
@@ -819,7 +819,7 @@
       "errorText": "Check your internet and try again in a minute.",
       "retry": "Такрор кардан",
       "homeTitle": "Extend access",
-      "homeButton": "Extend",
+      "homeButton": "Тамдид кардан",
       "homeHint": "Free, usually within a day",
       "trialButton": "Extend access"
     },

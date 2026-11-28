@@ -790,7 +790,7 @@
     },
     "trial": {
       "expiredTitle": "Your free trial has ended",
-      "expiredText": "Message us and we'll extend it for free. There are no paid plans yet.",
+      "expiredText": "Ask us and we'll extend it for free. There are no paid plans yet.",
       "enterKey": "Enter key",
       "renew": "Contact support",
       "errServer": "Server error ($code). Please try again later.",
