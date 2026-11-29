@@ -1013,6 +1013,7 @@
       "speed": "Tezlik",
       "expiry": "Muddat",
       "expired": "muddati tugagan",
+      "lessThanDay": "bir kundan kam qoldi",
       "until": "$date gacha · $days",
       "days(plural, param=n)": {
         "one": "$n kun",
@@ -1033,6 +1034,7 @@
         "dek."
       ],
       "keyExpired": "Kalit $masked · muddati tugagan",
+      "keyLessThanDay": "Kalit $masked — bir kundan kam qoldi ($date)",
       "keyExpiresIn": "Kalit $masked: muddat tugashiga $days qoldi ($date)",
       "renewTitle": "Obunani uzaytirish",
       "renew": "Uzaytirish",

@@ -126,7 +126,12 @@ void main() {
 
         // Строка «Срок» осталась (в том числе красное «срок истёк ›»).
         expect(find.text(t.ui.home.expiry), findsOneWidget);
-        if (left.inDays <= 0) expect(find.text(t.ui.home.expired), findsOneWidget);
+        // 29.11: «срок истёк» — только когда срок прошёл; меньше суток — «остался меньше дня».
+        if (left.isNegative) expect(find.text(t.ui.home.expired), findsOneWidget);
+        if (!left.isNegative && left.inDays == 0) {
+          expect(find.text(t.ui.home.lessThanDay), findsOneWidget);
+          expect(find.text(t.ui.home.expired), findsNothing);
+        }
         expect(find.byIcon(Icons.chevron_right_outlined), findsOneWidget);
 
         // Кнопка видна, цель нажатия — не меньше 48.

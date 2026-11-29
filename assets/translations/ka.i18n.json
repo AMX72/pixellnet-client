@@ -1013,6 +1013,7 @@
       "speed": "სიჩქარე",
       "expiry": "ვადა",
       "expired": "ვადა ამოიწურა",
+      "lessThanDay": "დარჩა ერთ დღეზე ნაკლები",
       "until": "$date-მდე · $days",
       "days(plural, param=n)": {
         "one": "$n დღე",
@@ -1033,6 +1034,7 @@
         "დეკ"
       ],
       "keyExpired": "გასაღები $masked · ვადა ამოიწურა",
+      "keyLessThanDay": "გასაღები $masked — დარჩა ერთ დღეზე ნაკლები ($date)",
       "keyExpiresIn": "გასაღები $masked: დარჩა $days ($date)",
       "renewTitle": "გამოწერის გაგრძელება",
       "renew": "გაგრძელება",

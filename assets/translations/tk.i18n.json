@@ -1013,6 +1013,7 @@
       "speed": "Tizlik",
       "expiry": "Möhlet",
       "expired": "möhleti geçdi",
+      "lessThanDay": "bir günden az galdy",
       "until": "$date · $days galdy",
       "days(plural, param=n)": {
         "one": "$n gün",
@@ -1033,6 +1034,7 @@
         "dek."
       ],
       "keyExpired": "Açar $masked · möhleti geçdi",
+      "keyLessThanDay": "Açar $masked — bir günden az galdy ($date)",
       "keyExpiresIn": "Açar $masked · möhletiň gutarmagyna $days galdy ($date)",
       "renewTitle": "Abunany uzaltmak",
       "renew": "Uzalt",

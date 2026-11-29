@@ -1015,6 +1015,7 @@
       "speed": "Speed",
       "expiry": "Access",
       "expired": "expired",
+      "lessThanDay": "less than a day left",
       "until": "until $date · $days left",
       "days(plural, param=n)": {
         "one": "$n day",
@@ -1035,6 +1036,7 @@
         "Dec"
       ],
       "keyExpired": "Key $masked · expired",
+      "keyLessThanDay": "Key $masked — less than a day left ($date)",
       "keyExpiresIn": "Key $masked expires in $days ($date)",
       "renewTitle": "Subscription renewal",
       "renew": "Renew",

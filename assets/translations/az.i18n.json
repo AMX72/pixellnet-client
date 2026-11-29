@@ -1013,6 +1013,7 @@
       "speed": "Sürət",
       "expiry": "Müddət",
       "expired": "müddəti bitib",
+      "lessThanDay": "bir gündən az qalıb",
       "until": "$date tarixinədək · $days",
       "days(plural, param=n)": {
         "one": "$n gün",
@@ -1033,6 +1034,7 @@
         "dek."
       ],
       "keyExpired": "Açar $masked · müddəti bitib",
+      "keyLessThanDay": "Açar $masked — bir gündən az qalıb ($date)",
       "keyExpiresIn": "$masked açarının müddəti $days sonra bitir ($date)",
       "renewTitle": "Abunəliyin uzadılması",
       "renew": "Uzat",

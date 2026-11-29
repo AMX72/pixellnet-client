@@ -1017,6 +1017,7 @@
       "speed": "Хуткасць",
       "expiry": "Тэрмін",
       "expired": "тэрмін скончыўся",
+      "lessThanDay": "засталося менш за дзень",
       "until": "да $date · $days",
       "days(plural, param=n)": {
         "one": "$n дзень",
@@ -1039,6 +1040,7 @@
         "снеж."
       ],
       "keyExpired": "Ключ $masked · тэрмін скончыўся",
+      "keyLessThanDay": "Ключ $masked — засталося менш за дзень ($date)",
       "keyExpiresIn": "Ключ $masked сканчаецца праз $days ($date)",
       "renewTitle": "Падаўжэнне падпіскі",
       "renew": "Падоўжыць",

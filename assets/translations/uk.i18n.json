@@ -1017,6 +1017,7 @@
       "speed": "Швидкість",
       "expiry": "Термін дії",
       "expired": "термін минув",
+      "lessThanDay": "залишилося менше дня",
       "until": "до $date · $days",
       "days(plural, param=n)": {
         "one": "$n день",
@@ -1039,6 +1040,7 @@
         "груд."
       ],
       "keyExpired": "Ключ $masked · термін минув",
+      "keyLessThanDay": "Ключ $masked — залишилося менше дня ($date)",
       "keyExpiresIn": "Термін ключа $masked спливає через $days ($date)",
       "renewTitle": "Продовження підписки",
       "renew": "Продовжити",

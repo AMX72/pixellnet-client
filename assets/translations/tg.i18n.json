@@ -1013,6 +1013,7 @@
       "speed": "Суръат",
       "expiry": "Мӯҳлат",
       "expired": "мӯҳлат гузашт",
+      "lessThanDay": "камтар аз як рӯз монд",
       "until": "то $date · $days",
       "days(plural, param=n)": {
         "one": "$n рӯз",
@@ -1033,6 +1034,7 @@
         "дек"
       ],
       "keyExpired": "Калиди $masked · мӯҳлат гузашт",
+      "keyLessThanDay": "Калиди $masked — камтар аз як рӯз монд ($date)",
       "keyExpiresIn": "Мӯҳлати калиди $masked баъд аз $days ба охир мерасад ($date)",
       "renewTitle": "Тамдиди обуна",
       "renew": "Тамдид кардан",

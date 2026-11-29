@@ -1013,6 +1013,7 @@
       "speed": "Жылдамдық",
       "expiry": "Мерзім",
       "expired": "мерзімі бітті",
+      "lessThanDay": "бір күннен аз қалды",
       "until": "$date дейін · $days",
       "days(plural, param=n)": {
         "one": "$n күн",
@@ -1033,6 +1034,7 @@
         "жел."
       ],
       "keyExpired": "Кілт $masked · мерзімі бітті",
+      "keyLessThanDay": "Кілт $masked — бір күннен аз қалды ($date)",
       "keyExpiresIn": "Кілт $masked: $days қалды ($date)",
       "renewTitle": "Жазылымды ұзарту",
       "renew": "Ұзарту",

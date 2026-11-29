@@ -1138,8 +1138,13 @@ class ExpirySection extends ConsumerWidget {
 
   (Color, String) _expiryStyle(Translations t, DateTime expire, int daysLeft, ThemeData theme) {
     final dateText = _ProfileRow._fmtDate(t, expire);
-    if (daysLeft <= 0) {
+    // 29.11 (владелец: «Хорошо.»): «срок истёк» — только когда срок прошёл; в последние сутки — «остался меньше дня».
+    // `inDays` отбрасывает остаток, поэтому 0 дней раньше означало и «меньше суток», и «истёк».
+    if (!expire.isAfter(DateTime.now())) {
       return (PixellnetBrand.error, t.ui.home.expired);
+    }
+    if (daysLeft <= 0) {
+      return (PixellnetBrand.warning, t.ui.home.lessThanDay);
     }
     final text = t.ui.home.until(date: dateText, days: t.ui.home.days(n: daysLeft));
     // Highlight only when running out (<7 days). Otherwise neutral muted.
@@ -1166,9 +1171,11 @@ void showRenewSheet(BuildContext context, RemoteProfileEntity profile, Subscript
       final offered = prolongOffered(sub.expire, DateTime.now());
       final masked = _maskProfile(profile.name);
       final dateStr = _ProfileRow._fmtDate(t, sub.expire);
-      final subtitleText = daysLeft <= 0
+      final subtitleText = !sub.expire.isAfter(DateTime.now())
           ? t.ui.home.keyExpired(masked: masked)
-          : t.ui.home.keyExpiresIn(masked: masked, days: t.ui.home.days(n: daysLeft), date: dateStr);
+          : daysLeft <= 0
+              ? t.ui.home.keyLessThanDay(masked: masked, date: dateStr)
+              : t.ui.home.keyExpiresIn(masked: masked, days: t.ui.home.days(n: daysLeft), date: dateStr);
 
       return SafeArea(
         child: Padding(
@@ -1567,10 +1574,10 @@ class _ProfileRow extends ConsumerWidget {
       final rp = profile as RemoteProfileEntity;
       final sub = rp.subInfo;
       if (sub != null) {
-        final days = sub.expire.difference(DateTime.now()).inDays;
-        if (days > 0) {
+        // 29.11: по самому сроку, а не по целым дням — иначе в последние сутки и в первые сутки после конца строки не было.
+        if (sub.expire.isAfter(DateTime.now())) {
           subLine = t.ui.home.validUntil(date: _fmtDate(t, sub.expire));
-        } else if (days < 0) {
+        } else {
           subLine = t.ui.home.expired;
         }
       }

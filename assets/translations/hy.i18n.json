@@ -1013,6 +1013,7 @@
       "speed": "Արագություն",
       "expiry": "Ժամկետ",
       "expired": "ժամկետը լրացել է",
+      "lessThanDay": "մնացել է մեկ օրից պակաս",
       "until": "մինչև $date · մնաց $days",
       "days(plural, param=n)": {
         "one": "$n օր",
@@ -1033,6 +1034,7 @@
         "դեկ"
       ],
       "keyExpired": "Բանալի $masked · ժամկետը լրացել է",
+      "keyLessThanDay": "Բանալի $masked — մնացել է մեկ օրից պակաս ($date)",
       "keyExpiresIn": "Բանալի $masked · ժամկետը լրանում է $days հետո ($date)",
       "renewTitle": "Բաժանորդագրության երկարացում",
       "renew": "Երկարացնել",
