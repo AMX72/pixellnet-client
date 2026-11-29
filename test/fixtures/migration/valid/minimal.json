@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "bridge": {
+    "package": "com.pixellnet.vpn",
+    "version": "0.1.106"
+  },
+  "profiles": [],
+  "identity": {
+    "install_id": null,
+    "hw_id": null
+  }
+}

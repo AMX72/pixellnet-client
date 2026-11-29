@@ -1,0 +1,1 @@
+{"schema": 1, "bridge": {"package": "com.pixellnet.vpn", "version": "0.1.106"}, "profiles": [{"name": "Main", "url": "https://pixellnet.com/sub/AbCdEf", "active": true}], "identity": "3f2b8a52-6c1d-4e0f-9a77-5b1d2c3e4f60", "prefs": {"region": "ru"}, "per_app": {"mode": "exclude", "include": [], "exclude": ["ru.ozon.app.android"]}, "skipped": {"local_profiles": 0}}

@@ -1,0 +1,27 @@
+{
+  "comment": "T-027 шаг 2: белый список настроек пакета передачи (§3.6 проекта переезда). Dart (lib/features/migration/migration_bundle.dart) и Kotlin (MigrationPrefs.kt) обязаны совпадать с этим файлом. Типы: string, int, bool, https_url (строка + правило ссылки).",
+  "keys": [
+    {"key": "region", "type": "string"},
+    {"key": "service-mode", "type": "string"},
+    {"key": "update_mode", "type": "int"},
+    {"key": "update_check_hour", "type": "int"},
+    {"key": "pixellnet.welcome.shown", "type": "bool"},
+    {"key": "pixellnet.device.id_hash", "type": "string"},
+    {"key": "pixellnet.trial.subscription_url", "type": "https_url"},
+    {"key": "pixellnet.trial.expires_at", "type": "string"},
+    {"key": "pixellnet.trial.id", "type": "string"},
+    {"key": "pixellnet.trial.expired", "type": "bool"},
+    {"key": "pixellnet.referral.ref_code", "type": "string"},
+    {"key": "pixellnet.referral.bonus_days", "type": "int"},
+    {"key": "pixellnet.referral.pending", "type": "int"},
+    {"key": "pixellnet.referral.confirmed", "type": "int"},
+    {"key": "pixellnet.referral.cached_at", "type": "int"}
+  ],
+  "never": [
+    "debug_mode", "pixellnet.install_id", "working_dir", "base_dir", "tmp_dir", "grpc_port", "active_config_path",
+    "config_options_json", "started_by_user", "mixed-port", "tproxy-port", "redirect-port", "direct-port",
+    "clash-api-port", "pixellnet.updater.last_check", "pixellnet.updater.banner_dismissed_until",
+    "update_last_installed_at", "update_last_installed_version", "notifications_asked"
+  ],
+  "never_prefixes": ["bg_guard_"]
+}

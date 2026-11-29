@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "bridge": {
+    "package": "com.pixellnet.vpn",
+    "version": "0.1.106"
+  },
+  "profiles": [
+    {
+      "name": "Main",
+      "url": "HTTPS://Pixellnet.com/Sub/AbCd",
+      "active": true
+    }
+  ],
+  "identity": {
+    "install_id": "3f2b8a52-6c1d-4e0f-9a77-5b1d2c3e4f60",
+    "hw_id": "4d853cd5e7d688e75b3dca9abc2fa52ac8bafb750b6d4dc01b78e2e7bb335f8f"
+  },
+  "prefs": {
+    "region": "ru"
+  },
+  "per_app": {
+    "mode": "exclude",
+    "include": [],
+    "exclude": [
+      "ru.ozon.app.android"
+    ]
+  },
+  "skipped": {
+    "local_profiles": 0
+  }
+}

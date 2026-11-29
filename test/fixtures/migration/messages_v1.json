@@ -1,0 +1,202 @@
+{
+  "comment": "T-027 шаг 2: запросы и ответы провайдера моста, proto=1. Kotlin (MigrationDispatcher) обязан выдать именно эти ответы, Dart (migration_messages.dart) обязан именно их разобрать и строить именно эти запросы. bundle: null — у моста нет данных; \"valid/<имя>\" — файл из этой папки; \"text:<строка>\" — произвольный текст. В ответах \"@canonical/<имя>\" заменяется содержимым файла canonical/<имя>.json.",
+  "bridge_version": "0.1.106",
+  "scenarios": [
+    {
+      "name": "hello: есть данные, ещё не переходили",
+      "bundle": "valid/full", "migrated": false,
+      "method": "hello", "extras": {"proto": 1},
+      "reply": {"ok": true, "proto": 1, "schema": 1, "bridge_version": "0.1.106", "has_bundle": true, "migrated": false}
+    },
+    {
+      "name": "hello: уже переходили (надгробие)",
+      "bundle": "valid/full", "migrated": true,
+      "method": "hello", "extras": {"proto": 1},
+      "reply": {"ok": true, "proto": 1, "schema": 1, "bridge_version": "0.1.106", "has_bundle": true, "migrated": true}
+    },
+    {
+      "name": "hello: данных нет вовсе",
+      "bundle": null, "migrated": false,
+      "method": "hello", "extras": {"proto": 1},
+      "reply": {"ok": true, "proto": 1, "schema": 1, "bridge_version": "0.1.106", "has_bundle": false, "migrated": false}
+    },
+    {
+      "name": "hello: пакет есть, но пустой (нет профилей и нет install_id)",
+      "bundle": "valid/minimal", "migrated": false,
+      "method": "hello", "extras": {"proto": 1},
+      "reply": {"ok": true, "proto": 1, "schema": 1, "bridge_version": "0.1.106", "has_bundle": false, "migrated": false}
+    },
+    {
+      "name": "hello: профилей нет, но install_id известен — переносить есть что",
+      "bundle": "valid/identity-no-hw-id-no-profiles", "migrated": false,
+      "method": "hello", "extras": {"proto": 1},
+      "reply": {"ok": true, "proto": 1, "schema": 1, "bridge_version": "0.1.106", "has_bundle": true, "migrated": false}
+    },
+    {
+      "name": "hello: пакет испорчен — для нового приложения данных нет",
+      "bundle": "text:{not json", "migrated": false,
+      "method": "hello", "extras": {"proto": 1},
+      "reply": {"ok": true, "proto": 1, "schema": 1, "bridge_version": "0.1.106", "has_bundle": false, "migrated": false}
+    },
+    {
+      "name": "hello: клиент новее — мост отвечает своей версией вызовов",
+      "bundle": "valid/full", "migrated": false,
+      "method": "hello", "extras": {"proto": 7},
+      "reply": {"ok": true, "proto": 1, "schema": 1, "bridge_version": "0.1.106", "has_bundle": true, "migrated": false}
+    },
+    {
+      "name": "hello: нет proto",
+      "bundle": "valid/full", "migrated": false,
+      "method": "hello", "extras": {},
+      "reply": {"ok": false, "error": "bad_arguments"}
+    },
+    {
+      "name": "hello: proto ноль",
+      "bundle": "valid/full", "migrated": false,
+      "method": "hello", "extras": {"proto": 0},
+      "reply": {"ok": false, "error": "bad_arguments"}
+    },
+    {
+      "name": "hello: proto строкой",
+      "bundle": "valid/full", "migrated": false,
+      "method": "hello", "extras": {"proto": "1"},
+      "reply": {"ok": false, "error": "bad_arguments"}
+    },
+    {
+      "name": "hello: proto булево",
+      "bundle": "valid/full", "migrated": false,
+      "method": "hello", "extras": {"proto": true},
+      "reply": {"ok": false, "error": "bad_arguments"}
+    },
+    {
+      "name": "get_bundle: отдаётся каноническая запись, лишние поля файла не уходят",
+      "bundle": "valid/full", "migrated": false,
+      "method": "get_bundle", "extras": {},
+      "reply": {"ok": true, "json": "@canonical/full"}
+    },
+    {
+      "name": "get_bundle: повторный запрос после надгробия — то же самое (идемпотентно)",
+      "bundle": "valid/full", "migrated": true,
+      "method": "get_bundle", "extras": {},
+      "reply": {"ok": true, "json": "@canonical/full"}
+    },
+    {
+      "name": "get_bundle: пакет есть, но пустой — переносить нечего",
+      "bundle": "valid/minimal", "migrated": false,
+      "method": "get_bundle", "extras": {},
+      "reply": {"ok": false, "error": "no_bundle"}
+    },
+    {
+      "name": "get_bundle: данных нет",
+      "bundle": null, "migrated": false,
+      "method": "get_bundle", "extras": {},
+      "reply": {"ok": false, "error": "no_bundle"}
+    },
+    {
+      "name": "get_bundle: файл испорчен — мост не отдаёт то, что не разобрал сам",
+      "bundle": "text:{\"schema\":1}", "migrated": false,
+      "method": "get_bundle", "extras": {},
+      "reply": {"ok": false, "error": "bundle_unavailable"}
+    },
+    {
+      "name": "get_bundle: схема будущая — мост её не отдаёт",
+      "bundle": "text:{\"schema\":2}", "migrated": false,
+      "method": "get_bundle", "extras": {},
+      "reply": {"ok": false, "error": "bundle_unavailable"}
+    },
+    {
+      "name": "ack: принято, ядро остановлено",
+      "bundle": "valid/full", "migrated": false, "ack_core_stopped": true,
+      "method": "ack", "extras": {"imported_profiles": 2, "new_version": "0.1.107"},
+      "reply": {"ok": true, "migrated": true, "core_stopped": true},
+      "ack_seen": {"imported_profiles": 2, "new_version": "0.1.107"}
+    },
+    {
+      "name": "ack: принято, ядро не работало",
+      "bundle": "valid/full", "migrated": false, "ack_core_stopped": false,
+      "method": "ack", "extras": {"imported_profiles": 0, "new_version": "0.1.107"},
+      "reply": {"ok": true, "migrated": true, "core_stopped": false},
+      "ack_seen": {"imported_profiles": 0, "new_version": "0.1.107"}
+    },
+    {
+      "name": "ack: повтор после надгробия — снова принято",
+      "bundle": "valid/full", "migrated": true, "ack_core_stopped": true,
+      "method": "ack", "extras": {"imported_profiles": 2, "new_version": "0.1.107"},
+      "reply": {"ok": true, "migrated": true, "core_stopped": true},
+      "ack_seen": {"imported_profiles": 2, "new_version": "0.1.107"}
+    },
+    {
+      "name": "ack: предел числа профилей",
+      "bundle": "valid/full", "migrated": false, "ack_core_stopped": true,
+      "method": "ack", "extras": {"imported_profiles": 20, "new_version": "0.1.107-rc1"},
+      "reply": {"ok": true, "migrated": true, "core_stopped": true},
+      "ack_seen": {"imported_profiles": 20, "new_version": "0.1.107-rc1"}
+    },
+    {
+      "name": "ack: нет imported_profiles",
+      "bundle": "valid/full", "migrated": false,
+      "method": "ack", "extras": {"new_version": "0.1.107"},
+      "reply": {"ok": false, "error": "bad_arguments"}
+    },
+    {
+      "name": "ack: imported_profiles отрицательное",
+      "bundle": "valid/full", "migrated": false,
+      "method": "ack", "extras": {"imported_profiles": -1, "new_version": "0.1.107"},
+      "reply": {"ok": false, "error": "bad_arguments"}
+    },
+    {
+      "name": "ack: imported_profiles больше предела",
+      "bundle": "valid/full", "migrated": false,
+      "method": "ack", "extras": {"imported_profiles": 21, "new_version": "0.1.107"},
+      "reply": {"ok": false, "error": "bad_arguments"}
+    },
+    {
+      "name": "ack: imported_profiles строкой",
+      "bundle": "valid/full", "migrated": false,
+      "method": "ack", "extras": {"imported_profiles": "2", "new_version": "0.1.107"},
+      "reply": {"ok": false, "error": "bad_arguments"}
+    },
+    {
+      "name": "ack: нет new_version",
+      "bundle": "valid/full", "migrated": false,
+      "method": "ack", "extras": {"imported_profiles": 2},
+      "reply": {"ok": false, "error": "bad_arguments"}
+    },
+    {
+      "name": "ack: new_version пустая",
+      "bundle": "valid/full", "migrated": false,
+      "method": "ack", "extras": {"imported_profiles": 2, "new_version": ""},
+      "reply": {"ok": false, "error": "bad_arguments"}
+    },
+    {
+      "name": "ack: new_version с пробелом",
+      "bundle": "valid/full", "migrated": false,
+      "method": "ack", "extras": {"imported_profiles": 2, "new_version": "0.1 107"},
+      "reply": {"ok": false, "error": "bad_arguments"}
+    },
+    {
+      "name": "неизвестный метод",
+      "bundle": "valid/full", "migrated": false,
+      "method": "evil", "extras": {},
+      "reply": {"ok": false, "error": "bad_method"}
+    },
+    {
+      "name": "метод другим регистром — тоже неизвестный",
+      "bundle": "valid/full", "migrated": false,
+      "method": "HELLO", "extras": {"proto": 1},
+      "reply": {"ok": false, "error": "bad_method"}
+    },
+    {
+      "name": "пустое имя метода",
+      "bundle": "valid/full", "migrated": false,
+      "method": "", "extras": {},
+      "reply": {"ok": false, "error": "bad_method"}
+    },
+    {
+      "name": "сбой внутри моста — без подробностей наружу",
+      "bundle": "valid/full", "migrated": false, "backend_throws": true,
+      "method": "hello", "extras": {"proto": 1},
+      "reply": {"ok": false, "error": "internal"}
+    }
+  ]
+}
