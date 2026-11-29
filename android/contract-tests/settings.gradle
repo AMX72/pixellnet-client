@@ -1,0 +1,4 @@
+// T-027, шаг 2: отдельный маленький проект Gradle — гоняет тесты договора передачи ключа БЕЗ Android SDK и без сборки приложения.
+// В основную сборку (android/settings.gradle) он НЕ входит. Берёт из приложения только чистые файлы пакета migration
+// (без android.*): см. build.gradle. Запуск: см. docs/kontrakt-perenosa.md, раздел 9.
+rootProject.name = 'contract-tests'

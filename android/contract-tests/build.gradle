@@ -1,0 +1,56 @@
+// T-027, шаг 2 — тесты договора передачи ключа (docs/kontrakt-perenosa.md), сторона Kotlin.
+//
+// Компилирует ТЕ ЖЕ файлы, что и приложение: app/src/main/kotlin/com/hiddify/hiddify/migration/*.kt (без подпапки platform/ —
+// там PackageManager, ему нужен Android SDK). Поэтому проверяется настоящий код приложения, а не его копия.
+// Эталонные файлы — test/fixtures/migration (их же читает Dart: test/features/migration).
+//
+//   cd android/contract-tests && gradle test            (Gradle 8.7, JDK 17)
+
+plugins {
+    id 'org.jetbrains.kotlin.jvm' version '2.1.0'
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation 'com.google.code.gson:gson:2.11.0' // та же версия, что в приложении (android/app/build.gradle)
+
+    testImplementation platform('org.junit:junit-bom:5.10.2')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+sourceSets {
+    main {
+        kotlin {
+            srcDir '../app/src/main/kotlin'
+            include 'com/hiddify/hiddify/migration/*.kt' // не рекурсивно: platform/ сюда не попадает
+        }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        allWarningsAsErrors = false
+    }
+}
+
+test {
+    useJUnitPlatform()
+    systemProperty 'fixtures.dir', file('../../test/fixtures/migration').absolutePath
+    systemProperty 'dart.contract', file('../../lib/features/migration/migration_contract.dart').absolutePath
+    systemProperty 'identities.file', file('../pixellnet-identities.properties').absolutePath
+    testLogging {
+        events 'failed', 'skipped'
+        exceptionFormat 'full'
+        showStandardStreams = false
+    }
+    // Короткая сводка в конце: сколько прошло (по всем классам)
+    afterSuite { desc, result ->
+        if (!desc.parent) {
+            println "ИТОГ Kotlin: ${result.resultType} — тестов ${result.testCount}, прошло ${result.successfulTestCount}, упало ${result.failedTestCount}, пропущено ${result.skippedTestCount}"
+        }
+    }
+}
