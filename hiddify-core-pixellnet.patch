@@ -1,5 +1,5 @@
 diff --git a/v2/config/builder.go b/v2/config/builder.go
-index 0c76f1e..c80de01 100644
+index 0c76f1e..1b284be 100644
 --- a/v2/config/builder.go
 +++ b/v2/config/builder.go
 @@ -50,7 +50,7 @@ const (
@@ -11,7 +11,7 @@ index 0c76f1e..c80de01 100644
  	OutboundRoundRobinTag     = "balance"
  	OutboundDirectFragmentTag = "direct-fragment §hide§"
  
-@@ -277,23 +277,8 @@ func setOutbounds(options *option.Options, input *option.Options, opt *HiddifyOp
+@@ -277,29 +277,17 @@ func setOutbounds(options *option.Options, input *option.Options, opt *HiddifyOp
  	// 		InterruptExistConnections: true,
  	// 	},
  	// }
@@ -32,12 +32,43 @@ index 0c76f1e..c80de01 100644
 -			InterruptExistConnections: true,
 -		},
 -	}
++	// PIXELLNET v0.1.106: AmneziaWG/WireGuard (one key per subscription) stay in select, but not in
++	// «⚡ Автовыбор» and balance: autoTags is what the two groups are built from (pixellnet.go)
++	autoTags := pixellnetAutoTags(tags, outbounds, endpoints)
 +	// PIXELLNET v0.1.103: «⚡ Автовыбор» prefers channels that hold one flow to the entry (pixellnet.go)
-+	urlTest := pixellnetAutoSelect(tags, outbounds, endpoints)
++	urlTest := pixellnetAutoSelect(autoTags, outbounds, endpoints)
  
  	balancer := option.Outbound{
  		Type: C.TypeBalancer,
-@@ -984,6 +969,14 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
+ 		Tag:  OutboundRoundRobinTag,
+ 		Options: &option.BalancerOutboundOptions{
+-			Outbounds:            tags,
++			Outbounds:            autoTags,
+ 			Strategy:             opt.BalancerStrategy,
+ 			DelayAcceptableRatio: 2,
+ 			// URL:       opt.ConnectionTestUrl,
+@@ -316,6 +304,10 @@ func setOutbounds(options *option.Options, input *option.Options, opt *HiddifyOp
+ 		return fmt.Errorf("profile has no usable outbound")
+ 	}
+ 	defaultSelect := tags[0]
++	// PIXELLNET v0.1.106: start on a channel that may join the groups; a shared-key one only when it is the only kind
++	if len(autoTags) > 0 {
++		defaultSelect = autoTags[0]
++	}
+ 
+ 	for _, tag := range tags {
+ 		if strings.Contains(tag, "§default§") {
+@@ -324,7 +316,8 @@ func setOutbounds(options *option.Options, input *option.Options, opt *HiddifyOp
+ 	}
+ 
+ 	selectorTags := tags
+-	if len(tags) > 1 {
++	// PIXELLNET v0.1.106: the two groups exist from two members up, counted without shared-key channels
++	if len(autoTags) > 1 {
+ 		outbounds = append([]option.Outbound{balancer, urlTest}, outbounds...)
+ 		selectorTags = append([]string{urlTest.Tag, balancer.Tag}, selectorTags...)
+ 		switch opt.DefaultProxy {
+@@ -984,6 +977,14 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
  		})
  	}
  	if !useAppRules && hopt.Region != "other" {
@@ -52,7 +83,7 @@ index 0c76f1e..c80de01 100644
  		dnsRules = append(dnsRules, option.DefaultDNSRule{
  			RawDefaultDNSRule: option.RawDefaultDNSRule{
  				DomainSuffix: []string{"." + hopt.Region},
-@@ -993,7 +986,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
+@@ -993,7 +994,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
  				RouteOptions: option.DNSRouteActionOptions{
  					Server: DNSMultiDirectTag,
  					AbstractDNSRouteActionOptions: option.AbstractDNSRouteActionOptions{
@@ -61,7 +92,7 @@ index 0c76f1e..c80de01 100644
  						IPv6ByOutbound: ipv6ByOutbound(hopt, OutboundDirectTag),
  						RewriteTTL:     &DEFAULT_DNS_TTL,
  						BypassIfFailed: false,
-@@ -1028,7 +1021,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
+@@ -1028,7 +1029,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
  				RouteOptions: option.DNSRouteActionOptions{
  					Server: DNSMultiDirectTag,
  					AbstractDNSRouteActionOptions: option.AbstractDNSRouteActionOptions{
@@ -70,7 +101,7 @@ index 0c76f1e..c80de01 100644
  						IPv6ByOutbound: ipv6ByOutbound(hopt, OutboundDirectTag),
  						RewriteTTL:     &DEFAULT_DNS_TTL,
  						BypassIfFailed: false,
-@@ -1037,6 +1030,76 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
+@@ -1037,6 +1038,76 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
  			},
  		})
  
@@ -187,10 +218,10 @@ index a9d199c..03724bc 100644
  	// still coming up, names must still resolve (for the hop itself, among others), so the group
 diff --git a/v2/config/pixellnet.go b/v2/config/pixellnet.go
 new file mode 100644
-index 0000000..4138490
+index 0000000..f833fc2
 --- /dev/null
 +++ b/v2/config/pixellnet.go
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,139 @@
 +package config
 +
 +// PIXELLNET (v0.1.103): fewer new connections from one user to the entry server.
@@ -254,6 +285,37 @@ index 0000000..4138490
 +	return ordered
 +}
 +
++// pixellnetSharedKeyTypes are the channels that hold ONE key per subscription (WireGuard and
++// AmneziaWG): every device of the subscription presents the same key, and the server keeps one
++// session for it, so a second device that touches the channel takes the session from the first.
++// Those channels stay in the select group (the user picks them by hand) but are not members of
++// «⚡ Автовыбор» and of the balancer: a test or a connection those groups make is a touch.
++var pixellnetSharedKeyTypes = []string{C.TypeAwg, C.TypeWireGuard}
++
++// pixellnetAutoTags are the members of «⚡ Автовыбор» and of the balancer: the visible channels
++// (tags, which has no §hide§ ones) without the shared-key ones, in the same order. A new slice,
++// never tags itself. It is empty when every channel is a shared-key one.
++func pixellnetAutoTags(tags []string, outbounds []option.Outbound, endpoints []option.Endpoint) []string {
++	sharedKey := make(map[string]bool, len(outbounds)+len(endpoints))
++	for _, out := range outbounds {
++		if slices.Contains(pixellnetSharedKeyTypes, out.Type) {
++			sharedKey[out.Tag] = true
++		}
++	}
++	for _, end := range endpoints {
++		if slices.Contains(pixellnetSharedKeyTypes, end.Type) {
++			sharedKey[end.Tag] = true
++		}
++	}
++	auto := make([]string, 0, len(tags))
++	for _, tag := range tags {
++		if !sharedKey[tag] {
++			auto = append(auto, tag)
++		}
++	}
++	return auto
++}
++
 +// pixellnetAutoSelect is «⚡ Автовыбор»: a one-slot pool, which keeps the first working member in
 +// the order above, takes the next working one when it dies, and moves to a faster one only past
 +// the tolerance (protocol/group/balancer/h_pool.go). It replaces hiddify's lowest-delay pick,
@@ -297,6 +359,262 @@ index 0000000..4138490
 +			Mode:         C.DNSGroupModeSequential,
 +			IgnoreRanges: dnsGroupIgnoreRanges,
 +		},
++	}
++}
+diff --git a/v2/config/pixellnettest/autoselect_test.go b/v2/config/pixellnettest/autoselect_test.go
+new file mode 100644
+index 0000000..475f10a
+--- /dev/null
++++ b/v2/config/pixellnettest/autoselect_test.go
+@@ -0,0 +1,250 @@
++// Package pixellnettest checks the groups the core builds for PIXELLNET (config/pixellnet.go).
++//
++// It is a package of its own, next to config, on purpose: the _test.go files of config itself
++// lean on helpers (chainTestOptions, selectorItems, ...) that upstream deleted along with
++// chain_test.go, so `go test ./v2/config` does not build, whatever one adds there. Here only the
++// exported entry BuildConfig is used, which also runs setOutbounds.
++//
++//	go test -tags with_awg ./v2/config/pixellnettest
++package pixellnettest
++
++// PIXELLNET v0.1.106: AmneziaWG (and WireGuard) channels hold one key per subscription, so a
++// second device that touches one takes the session from the first. They stay in the select group
++// (the user picks them by hand) but must not be members of «⚡ Автовыбор» and of the balancer.
++
++import (
++	"fmt"
++	"testing"
++
++	"github.com/hiddify/hiddify-core/v2/config"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/experimental/libbox"
++	"github.com/sagernet/sing-box/option"
++	"github.com/stretchr/testify/require"
++)
++
++const awgTag = "🛡️ AmneziaWG DE"
++
++// profile is a profile of shadowsocks channels (names) plus the given endpoints.
++func profile(t *testing.T, names []string, endpoints ...option.Endpoint) *option.Options {
++	t.Helper()
++	content := `{"outbounds": [`
++	for i, name := range names {
++		if i > 0 {
++			content += ", "
++		}
++		content += fmt.Sprintf(`{"type": "shadowsocks", "tag": %q, "server": "s%d.example.com", "server_port": 443, "method": "aes-128-gcm", "password": "p"}`, name, i)
++	}
++	content += `]}`
++	input, err := config.ReadSingOptions(libbox.BaseContext(nil), &config.ReadOptions{Content: content})
++	require.NoError(t, err)
++	input.Endpoints = append(input.Endpoints, endpoints...)
++	return input
++}
++
++func awg(tag string) option.Endpoint {
++	return option.Endpoint{Type: C.TypeAwg, Tag: tag, Options: &option.AwgEndpointOptions{}}
++}
++
++// wireGuard is an endpoint of the user's own server: it keeps its address, so the app does not
++// turn it into WARP.
++func wireGuard(tag string) option.Endpoint {
++	return option.Endpoint{Type: C.TypeWireGuard, Tag: tag, Options: &option.WireGuardEndpointOptions{
++		Peers: []option.WireGuardPeer{{Address: "203.0.113.5", Port: 51820}},
++	}}
++}
++
++// groups is what the core made of a profile: the select group, «⚡ Автовыбор» and the balancer
++// (hasX false when not built), and the endpoints of the config.
++type groups struct {
++	selectAll  []string
++	selectDef  string
++	auto       []string
++	balance    []string
++	hasAuto    bool
++	hasBalance bool
++	endpoints  []option.Endpoint
++}
++
++func build(t *testing.T, input *option.Options, defaultProxy string) groups {
++	t.Helper()
++	opt := config.DefaultHiddifyOptions()
++	opt.DefaultProxy = defaultProxy
++	options, err := config.BuildConfig(libbox.BaseContext(nil), opt, &config.ReadOptions{Options: input})
++	require.NoError(t, err)
++	var g groups
++	g.endpoints = options.Endpoints
++	for _, out := range options.Outbounds {
++		switch out.Tag {
++		case config.OutboundSelectTag:
++			selector := out.Options.(*option.SelectorOutboundOptions)
++			g.selectAll, g.selectDef = selector.Outbounds, selector.Default
++		case config.OutboundURLTestTag:
++			g.hasAuto = true
++			g.auto = out.Options.(*option.BalancerOutboundOptions).Outbounds
++		case config.OutboundRoundRobinTag:
++			g.hasBalance = true
++			g.balance = out.Options.(*option.BalancerOutboundOptions).Outbounds
++		}
++	}
++	return g
++}
++
++func endpointTags(endpoints []option.Endpoint) []string {
++	tags := make([]string, 0, len(endpoints))
++	for _, end := range endpoints {
++		tags = append(tags, end.Tag)
++	}
++	return tags
++}
++
++const (
++	auto    = config.OutboundURLTestTag
++	balance = config.OutboundRoundRobinTag
++)
++
++// Two ordinary channels and an AWG one: select holds all three, «⚡ Автовыбор» and balance only the two.
++func TestAWGIsInSelectButNotInAutoSelectAndBalance(t *testing.T) {
++	g := build(t, profile(t, []string{"a", "b"}, awg(awgTag)), config.DefaultProxyLowest)
++	require.Equal(t, []string{auto, balance, "a", "b", awgTag}, g.selectAll)
++	require.True(t, g.hasAuto)
++	require.ElementsMatch(t, []string{"a", "b"}, g.auto, "«⚡ Автовыбор» has no AWG")
++	require.True(t, g.hasBalance)
++	require.Equal(t, []string{"a", "b"}, g.balance, "balance has no AWG")
++	require.Equal(t, auto, g.selectDef)
++	require.Equal(t, []string{awgTag}, endpointTags(g.endpoints), "the AWG endpoint itself stays in the config")
++}
++
++// Several AWG channels, many ordinary ones.
++func TestAllAWGChannelsAreLeftOutOfAutoSelect(t *testing.T) {
++	g := build(t, profile(t, []string{"a", "b", "c", "d"}, awg("x awg"), awg(awgTag)), config.DefaultProxyLowest)
++	require.Equal(t, []string{auto, balance, "a", "b", "c", "d", "x awg", awgTag}, g.selectAll)
++	require.ElementsMatch(t, []string{"a", "b", "c", "d"}, g.auto)
++	require.Equal(t, []string{"a", "b", "c", "d"}, g.balance)
++}
++
++// WireGuard of the user's own server has the same one-key nature as AWG.
++func TestWireGuardIsLeftOutOfAutoSelectAndBalanceToo(t *testing.T) {
++	g := build(t, profile(t, []string{"a", "b"}, wireGuard("own wg"), awg(awgTag)), config.DefaultProxyLowest)
++	require.Equal(t, []string{auto, balance, "a", "b", "own wg", awgTag}, g.selectAll)
++	require.ElementsMatch(t, []string{"a", "b"}, g.auto)
++	require.Equal(t, []string{"a", "b"}, g.balance)
++}
++
++// WARP (a WireGuard endpoint whose peer is "auto" becomes a warp endpoint) registers its own
++// device: it is not a shared key, and it stays in the groups as before.
++func TestWarpStaysInAutoSelect(t *testing.T) {
++	warp := option.Endpoint{Type: C.TypeWireGuard, Tag: "warp", Options: &option.WireGuardEndpointOptions{
++		Peers: []option.WireGuardPeer{{Address: "auto"}},
++	}}
++	g := build(t, profile(t, []string{"a"}, warp, awg(awgTag)), config.DefaultProxyLowest)
++	require.Equal(t, []string{auto, balance, "a", "warp", awgTag}, g.selectAll)
++	require.ElementsMatch(t, []string{"a", "warp"}, g.auto)
++	require.Equal(t, []string{"a", "warp"}, g.balance)
++}
++
++// One ordinary channel and an AWG one: fewer than two channels for the groups, so none is built
++// (the same as for a profile of one channel); select has both and starts on the ordinary one.
++func TestOneOrdinaryChannelAndAWGBuildNoGroups(t *testing.T) {
++	for _, defaultProxy := range []string{config.DefaultProxyLowest, config.DefaultProxyFirst, ""} {
++		g := build(t, profile(t, []string{"a"}, awg(awgTag)), defaultProxy)
++		require.False(t, g.hasAuto, "default-proxy=%q: no «⚡ Автовыбор» of one channel", defaultProxy)
++		require.False(t, g.hasBalance, "default-proxy=%q: no balance of one channel", defaultProxy)
++		require.Equal(t, []string{"a", awgTag}, g.selectAll)
++		require.Equal(t, "a", g.selectDef, "the select group starts on the ordinary channel, not on AWG")
++	}
++}
++
++// A profile that is nothing but AWG: no empty group, no failure; select starts on the AWG channel.
++func TestProfileOfOnlyAWGBuildsNoGroupsAndDoesNotFail(t *testing.T) {
++	one := build(t, profile(t, nil, awg(awgTag)), config.DefaultProxyLowest)
++	require.False(t, one.hasAuto)
++	require.False(t, one.hasBalance)
++	require.Equal(t, []string{awgTag}, one.selectAll)
++	require.Equal(t, awgTag, one.selectDef)
++
++	two := build(t, profile(t, nil, awg("awg 1"), awg("awg 2")), config.DefaultProxyLowest)
++	require.False(t, two.hasAuto, "two AWG channels are not a group for «⚡ Автовыбор»")
++	require.False(t, two.hasBalance)
++	require.Equal(t, []string{"awg 1", "awg 2"}, two.selectAll)
++	require.Equal(t, "awg 1", two.selectDef)
++}
++
++// When every outbound of the profile is hidden, the endpoints come first among the tags and AWG
++// can be the first of them: select must still start on a channel that may join the groups.
++func TestSelectDoesNotStartOnAWGWhenAnotherChannelExists(t *testing.T) {
++	warp := option.Endpoint{Type: C.TypeWireGuard, Tag: "warp", Options: &option.WireGuardEndpointOptions{
++		Peers: []option.WireGuardPeer{{Address: "auto"}},
++	}}
++	for _, defaultProxy := range []string{config.DefaultProxyLowest, config.DefaultProxyFirst, ""} {
++		g := build(t, profile(t, []string{"h §hide§"}, awg(awgTag), warp), defaultProxy)
++		require.Equal(t, []string{awgTag, "warp"}, g.selectAll)
++		require.False(t, g.hasAuto)
++		require.Equal(t, "warp", g.selectDef, "default-proxy=%q", defaultProxy)
++	}
++}
++
++// Without shared-key channels nothing changes: both groups hold every channel, select starts as before.
++func TestProfileWithoutAWGIsBuiltAsBefore(t *testing.T) {
++	g := build(t, profile(t, []string{"a", "b", "c"}), config.DefaultProxyLowest)
++	require.Equal(t, []string{auto, balance, "a", "b", "c"}, g.selectAll)
++	require.ElementsMatch(t, []string{"a", "b", "c"}, g.auto)
++	require.Equal(t, []string{"a", "b", "c"}, g.balance)
++	require.Equal(t, auto, g.selectDef)
++
++	first := build(t, profile(t, []string{"a", "b", "c"}), config.DefaultProxyFirst)
++	require.Equal(t, "a", first.selectDef)
++	balanced := build(t, profile(t, []string{"a", "b", "c"}), "")
++	require.Equal(t, balance, balanced.selectDef)
++
++	// two channels are enough for the groups, as before
++	two := build(t, profile(t, []string{"a", "b"}), config.DefaultProxyLowest)
++	require.True(t, two.hasAuto)
++	require.Equal(t, []string{"a", "b"}, two.balance)
++
++	// one channel: no groups, as before
++	one := build(t, profile(t, []string{"a"}), config.DefaultProxyLowest)
++	require.False(t, one.hasAuto)
++	require.Equal(t, "a", one.selectDef)
++}
++
++// A hidden channel (§hide§) is in no group and not in select, with or without AWG, as before.
++func TestHiddenChannelsStayOutOfEveryGroup(t *testing.T) {
++	g := build(t, profile(t, []string{"a", "b", "h §hide§"}, awg(awgTag), awg("hidden awg §hide§")), config.DefaultProxyLowest)
++	require.Equal(t, []string{auto, balance, "a", "b", awgTag}, g.selectAll)
++	require.ElementsMatch(t, []string{"a", "b"}, g.auto)
++	require.Equal(t, []string{"a", "b"}, g.balance)
++	require.Equal(t, []string{awgTag, "hidden awg §hide§"}, endpointTags(g.endpoints), "hidden endpoints stay in the config")
++}
++
++// A profile as the subscription delivers it: AWG as a JSON endpoint. sing-box must accept the
++// config with the groups built without it. Needs the with_awg tag to read the endpoint.
++func TestSubscriptionProfileWithAWGIsAcceptedBySingBox(t *testing.T) {
++	const key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
++	content := `{"outbounds": [
++		{"type": "shadowsocks", "tag": "a", "server": "a.example.com", "server_port": 443, "method": "aes-128-gcm", "password": "p"},
++		{"type": "shadowsocks", "tag": "b", "server": "b.example.com", "server_port": 443, "method": "aes-128-gcm", "password": "p"}],
++	"endpoints": [{"type": "awg", "tag": "` + awgTag + `", "private_key": "` + key + `", "address": ["10.77.0.11/32"],
++		"awg": {"jc": 3, "jmin": 10, "jmax": 50, "s1": 10, "s2": 20, "h1": "1", "h2": "2", "h3": "3", "h4": "4"},
++		"peers": [{"address": "203.0.113.5", "port": 8211, "public_key": "` + key + `", "allowed_ips": ["0.0.0.0/0"]}]}]}`
++	ctx := libbox.BaseContext(nil)
++	input, err := config.ReadSingOptions(ctx, &config.ReadOptions{Content: content})
++	if err != nil {
++		t.Skipf("the awg endpoint is not compiled in (build tag with_awg): %v", err)
++	}
++	require.Len(t, input.Endpoints, 1)
++	require.Equal(t, C.TypeAwg, input.Endpoints[0].Type)
++	opt := config.DefaultHiddifyOptions()
++	opt.DefaultProxy = config.DefaultProxyLowest
++	options, err := config.BuildConfig(ctx, opt, &config.ReadOptions{Options: input})
++	require.NoError(t, err)
++	require.NoError(t, libbox.CheckConfigOptions(options), "sing-box rejected the config")
++	for _, out := range options.Outbounds {
++		switch out.Tag {
++		case auto, balance:
++			require.NotContains(t, out.Options.(*option.BalancerOutboundOptions).Outbounds, awgTag)
++		case config.OutboundSelectTag:
++			require.Contains(t, out.Options.(*option.SelectorOutboundOptions).Outbounds, awgTag)
++		}
 +	}
 +}
 diff --git a/v2/hcore/proxy_info.go b/v2/hcore/proxy_info.go
