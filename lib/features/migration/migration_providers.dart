@@ -9,6 +9,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
+import 'package:hiddify/core/app_info/app_info_provider.dart';
 import 'package:hiddify/core/preferences/general_preferences.dart';
 import 'package:hiddify/features/diagnostics/diagnostics_service.dart';
 import 'package:hiddify/features/migration/migration_bundle.dart';
@@ -19,6 +20,7 @@ import 'package:hiddify/features/migration/migration_flags.dart';
 import 'package:hiddify/features/migration/migration_importer.dart';
 import 'package:hiddify/features/migration/migration_link.dart';
 import 'package:hiddify/features/migration/migration_policy.dart';
+import 'package:hiddify/features/migration/redirect_guard.dart';
 import 'package:hiddify/features/per_app_proxy/data/selected_data_provider.dart';
 import 'package:hiddify/features/per_app_proxy/model/per_app_proxy_backup.dart';
 import 'package:hiddify/features/per_app_proxy/model/per_app_proxy_mode.dart';
@@ -78,19 +80,46 @@ class RepoMigrationProfiles implements MigrationProfiles {
   }
 
   @override
-  Future<bool> addRemote(String url, {required Duration timeout}) async {
+  Future<AddRemoteResult> addRemote(String url, {required Duration timeout}) async {
     try {
+      // R-6: перенаправление на чужой адрес обошло бы список адресов — такую ссылку не качаем.
+      final stays = await RedirectGuard(_probe).staysOnOurHosts(url);
+      if (stays == false) return AddRemoteResult.blocked;
       final repo = await _ref.read(profileRepositoryProvider.future);
       final token = CancelToken();
       final timer = Timer(timeout, () => token.cancel('timeout'));
       try {
         final result = await repo.upsertRemote(url, cancelToken: token).run();
-        return result.isRight() && !token.isCancelled;
+        return result.isRight() && !token.isCancelled ? AddRemoteResult.stored : AddRemoteResult.failed;
       } finally {
         timer.cancel();
       }
     } catch (_) {
-      return false; // подробности (в них может быть ссылка) в журнал не уходят
+      return AddRemoteResult.failed; // подробности (в них может быть ссылка) в журнал не уходят
+    }
+  }
+
+  /// Пробный запрос к ссылке без перехода по перенаправлениям; тело не читается (соединение закрывается по получении заголовков).
+  Future<({int status, String? location})> _probe(Uri url) async {
+    final ua = _ref.read(appInfoProvider).valueOrNull?.userAgent;
+    final dio = Dio(
+      BaseOptions(
+        connectTimeout: const Duration(seconds: 10),
+        receiveTimeout: const Duration(seconds: 10),
+        followRedirects: false,
+        validateStatus: (_) => true,
+        responseType: ResponseType.stream,
+        headers: {if (ua != null) 'User-Agent': ua},
+      ),
+    );
+    final token = CancelToken();
+    try {
+      final r = await dio.getUri<ResponseBody>(url, cancelToken: token);
+      final location = r.headers.value('location');
+      token.cancel('headers only');
+      return (status: r.statusCode ?? 0, location: location);
+    } finally {
+      dio.close(force: true);
     }
   }
 
@@ -118,8 +147,8 @@ class AppPerAppWriter implements MigrationPerAppWriter {
 
   @override
   Future<void> apply(MigrationPerApp perApp) async {
-    final mode = switch (perApp.mode) {
-      'include' => PerAppProxyMode.include,
+    // R-10: режим `include` молча не включаем (списки при этом переносятся) — см. `MigrationPolicy.perAppModeToEnable`.
+    final mode = switch (MigrationPolicy.perAppModeToEnable(perApp.mode)) {
       'exclude' => PerAppProxyMode.exclude,
       _ => PerAppProxyMode.off,
     };

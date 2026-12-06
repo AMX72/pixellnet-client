@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/services.dart';
 import 'package:hiddify/core/model/directories.dart';
 import 'package:hiddify/core/model/environment.dart';
+import 'package:hiddify/features/migration/bridge/bridge_build_info.dart';
 import 'package:hiddify/utils/custom_loggers.dart';
 import 'package:hiddify/utils/platform_utils.dart';
 import 'package:path/path.dart' as p;
@@ -53,6 +54,12 @@ class AppDirectories extends _$AppDirectories with InfraLogger {
   }
 
   static Future<Directory> _getAndroidWorkingDirectory() async {
+    // T-027, Р-2 ревью безопасности: у НОВОГО приложения рабочий каталог ядра внутренний. Во внешней памяти приложения
+    // лежат полный конфиг, журнал и профили; до Android 11 такие каталоги читают другие приложения с правом на память.
+    // Новая установка — переносить нечего. Мост и всё остальное — как раньше (у людей там данные, миграции нет).
+    try {
+      if ((await BuildInfo.read()).isApp) return await getApplicationSupportDirectory();
+    } catch (_) {}
     try {
       final extDir = await getExternalStorageDirectory();
       if (extDir == null) return getApplicationDocumentsDirectory();

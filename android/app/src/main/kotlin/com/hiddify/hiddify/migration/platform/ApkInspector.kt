@@ -54,7 +54,8 @@ object ApkInspector {
         }
         val facts = facts(pm, file.path)
         val verdict = try {
-            ApkVerification.check(facts, pkg, cert)
+            // Р-7: у обновления самого себя принимается и история подписи файла (смена ключа v3 → v4); мост — только текущая подпись.
+            ApkVerification.check(facts, pkg, cert, acceptHistory = target == Target.SELF)
         } catch (e: IllegalArgumentException) {
             return Result(ApkVerdict.WRONG_SIGNATURE, facts?.versionName, false)
         }
@@ -68,8 +69,10 @@ object ApkInspector {
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val info = pm.getPackageArchiveInfo(path, PackageManager.GET_SIGNING_CERTIFICATES) ?: return null
-                // Текущие подписанты; при ротации ключа история сертификатов не учитывается (как в PeerVerifier).
-                ApkFacts(info.packageName, digests(info.signingInfo?.apkContentsSigners), info.versionName)
+                // Текущие подписанты — для проверки; история сертификатов — только для обновления самого себя (Р-7).
+                val si = info.signingInfo
+                val history = if (si != null && !si.hasMultipleSigners()) digests(si.signingCertificateHistory) else null
+                ApkFacts(info.packageName, digests(si?.apkContentsSigners), info.versionName, history)
             } else {
                 val info = pm.getPackageArchiveInfo(path, PackageManager.GET_SIGNATURES) ?: return null
                 ApkFacts(info.packageName, digests(info.signatures), info.versionName)

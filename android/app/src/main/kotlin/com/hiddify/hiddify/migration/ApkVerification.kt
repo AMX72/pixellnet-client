@@ -15,6 +15,11 @@ data class ApkFacts(
     /** SHA-256 (hex) каждого ТЕКУЩЕГО сертификата подписи файла. null — подписей система не показала. */
     val signerSha256: List<String>?,
     val versionName: String? = null,
+    /**
+     * SHA-256 (hex) сертификатов ИСТОРИИ подписи файла (`signingCertificateHistory`, API 28+): прежние ключи цепочки смены
+     * ключа и текущий. null — истории нет. Нужна только обновлению самого себя (Р-7): мост историю не принимает.
+     */
+    val signerHistorySha256: List<String>? = null,
 ) {
     /** Без отпечатков: в журнал и в ответ идут только вердикт и версия. */
     override fun toString(): String = "ApkFacts(package=$packageName, signers=${signerSha256?.size}, version=$versionName)"
@@ -46,7 +51,7 @@ object ApkVerification {
      * @param expectedCertSha256 ожидаемый отпечаток: 64 hex, допускаются двоеточия и любой регистр
      * @throws IllegalArgumentException ожидания испорчены (ошибка сборки, а не файла) — «закрыто»: файл не принимается
      */
-    fun check(facts: ApkFacts?, expectedPackage: String, expectedCertSha256: String): ApkVerdict {
+    fun check(facts: ApkFacts?, expectedPackage: String, expectedCertSha256: String, acceptHistory: Boolean = false): ApkVerdict {
         require(MigrationRules.isPackageName(expectedPackage)) { "ожидаемый пакет: неверное имя" }
         val expected = PeerVerifier.normalizeSha256(expectedCertSha256)
         require(MigrationRules.isHwId(expected)) { "ожидаемый отпечаток: нужно 64 шестнадцатеричных знака" }
@@ -57,6 +62,12 @@ object ApkVerification {
         val signers = facts.signerSha256
         if (signers == null || signers.isEmpty()) return ApkVerdict.NO_SIGNATURE
         if (signers.size > 1) return ApkVerdict.MULTIPLE_SIGNERS
-        return if (PeerVerifier.normalizeSha256(signers[0]) == expected) ApkVerdict.OK else ApkVerdict.WRONG_SIGNATURE
+        if (PeerVerifier.normalizeSha256(signers[0]) == expected) return ApkVerdict.OK
+        // Р-7: ключ приложения сменили (v3 → v4). Файл подписан новым ключом, а установленный сертификат есть в истории
+        // файла — принимаем; доказательство смены Android проверит сам при установке. Только для обновления самого себя.
+        if (acceptHistory && facts.signerHistorySha256?.any { PeerVerifier.normalizeSha256(it) == expected } == true) {
+            return ApkVerdict.OK
+        }
+        return ApkVerdict.WRONG_SIGNATURE
     }
 }

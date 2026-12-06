@@ -70,11 +70,17 @@ class PeerClient(
         val reply = callProvider(MigrationContract.METHOD_GET_BUNDLE, emptyMap(), getBundleTimeoutMs)
         if (reply[MigrationContract.KEY_OK] != true) return reply
         val json = reply[MigrationContract.KEY_JSON] as? String ?: return err(MigrationErrors.BAD_REPLY)
+        // R-2: вложенность — до разбора (у настоящего пакета 3 уровня); Error разбора (стек, память) не должен убить поток канала.
+        if (jsonDepth(json) > MAX_JSON_DEPTH) return err(MigrationErrors.BAD_JSON)
         return try {
             MigrationBundle.parse(json, verifier.expectedPackage)
             linkedMapOf(MigrationContract.KEY_OK to true, MigrationContract.KEY_JSON to json)
         } catch (e: MigrationBundleException) {
             err(e.code)
+        } catch (e: StackOverflowError) {
+            err(MigrationErrors.BAD_JSON)
+        } catch (e: OutOfMemoryError) {
+            err(MigrationErrors.TOO_LARGE)
         }
     }
 
@@ -130,6 +136,30 @@ class PeerClient(
     companion object {
         /** Пакет моста в ответе `peer_status` (не часть договора провода; нужен Dart для проверки `bridge.package`). */
         const val KEY_PEER_PACKAGE = "peer_package"
+
+        /** Допустимая вложенность пакета (R-2): корень → `per_app` → список = 3; с запасом. */
+        const val MAX_JSON_DEPTH = 8
+
+        /** Глубина вложенности `{}`/`[]` вне строк; один проход, без рекурсии. */
+        fun jsonDepth(text: String): Int {
+            var depth = 0
+            var max = 0
+            var inString = false
+            var escaped = false
+            for (c in text) {
+                if (inString) {
+                    if (escaped) escaped = false else if (c == '\\') escaped = true else if (c == '"') inString = false
+                    continue
+                }
+                when (c) {
+                    '"' -> inString = true
+                    '{', '[' -> { depth++; if (depth > max) max = depth }
+                    '}', ']' -> depth--
+                    else -> Unit
+                }
+            }
+            return max
+        }
 
         /** Подпись значка моста в ответе `peer_status` (для текстов `$oldName`). */
         const val KEY_PEER_LABEL = "peer_label"

@@ -160,6 +160,9 @@ class MigrationFlags {
     await _prefs.setBool(MigrationKeys.done, true);
   }
 
+  /// Ссылка из очереди не прошла проверку (перенаправление на чужой адрес) — считается как «не перенеслось».
+  Future<void> bumpSkippedOther() => _prefs.setInt(MigrationKeys.skippedOther, skippedOther + 1);
+
   Future<void> setLegacyHwId(String? value) async {
     if (value == null) {
       await _prefs.remove(MigrationKeys.legacyHwId);

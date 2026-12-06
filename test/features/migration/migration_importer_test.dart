@@ -714,4 +714,167 @@ void main() {
       expect(flags.pending, isEmpty);
     });
   });
+
+  group('ревью безопасности: R-2, R-5, R-6, R-7', () {
+    test('R-2: слишком глубокая вложенность отвергается ДО разбора, ничего не записано, ack не идёт', () async {
+      final deep = '{"schema":1,"x":${'[' * 9}${']' * 9}}';
+      final peer = FakePeer(bundleReplies: [bundleOk(deep)]);
+      final rig = await _Rig.make(peer: peer);
+      final out = await rig.importer.run() as MigrationFailed;
+      expect(out.code, 'bad_json');
+      expect(peer.calls, ['status', 'hello', 'get_bundle']);
+      expect(rig.prefs.getString('pixellnet.install_id'), isNull);
+      expect(rig.flags.done, isFalse);
+    });
+
+    test('R-2: гигантская вложенность не роняет приложение (Error тоже перехвачен, итог — отказ, не исключение)', () async {
+      final deep = '[' * 150000 + ']' * 150000;
+      final rig = await _Rig.make(peer: FakePeer(bundleReplies: [bundleOk(deep)]));
+      expect(await rig.importer.run(), isA<MigrationFailed>());
+    });
+
+    test('R-5: активный профиль отброшен (чужой адрес) — другой профиль сам активным НЕ становится', () async {
+      final peer = FakePeer(
+        bundleReplies: [
+          bundleOk(
+            bundleJson(
+              profiles: [
+                {'name': 'чужой активный', 'url': evil, 'active': true},
+                {'name': 'наш', 'url': subA, 'active': false},
+              ],
+            ),
+          ),
+        ],
+      );
+      final profiles = FakeProfiles(existing: [trialOwn], active: trialOwn);
+      final rig = await _Rig.make(peer: peer, profiles: profiles, initial: {'pixellnet.trial.subscription_url': trialOwn});
+      await rig.importer.run();
+      expect(profiles.urls, containsAll([trialOwn, subA]), reason: 'наш профиль перенесён');
+      expect(profiles.activeUrl, trialOwn, reason: 'активным остался прежний: отброшенный активный ничего не назначает');
+      expect(profiles.activated, isNot(contains(subA)));
+    });
+
+    test('R-5: в пакете активного не было вовсе — активным становится первый принятый (как раньше)', () async {
+      final peer = FakePeer(
+        bundleReplies: [
+          bundleOk(bundleJson(profiles: [{'name': 'a', 'url': subA, 'active': false}, {'name': 'b', 'url': subB, 'active': false}])),
+        ],
+      );
+      final profiles = FakeProfiles();
+      final rig = await _Rig.make(peer: peer, profiles: profiles);
+      await rig.importer.run();
+      expect(profiles.activeUrl, subA);
+    });
+
+    test('R-6: ссылка с перенаправлением на чужой адрес не качается, из очереди убрана, считается «не перенеслось»', () async {
+      final profiles = FakeProfiles(blocked: {subA});
+      final peer = FakePeer(
+        bundleReplies: [
+          bundleOk(bundleJson(profiles: [{'name': 'a', 'url': subA, 'active': true}, {'name': 'b', 'url': subB, 'active': false}])),
+        ],
+      );
+      final rig = await _Rig.make(peer: peer, profiles: profiles);
+      final out = await rig.importer.run() as MigrationImported;
+      expect(profiles.urls, [subB]);
+      expect(out.imported, 1);
+      expect(out.skippedOther, 1);
+      expect(rig.flags.pending, isEmpty);
+      expect(rig.flags.linkSubUrl, subB, reason: 'на сервер уходит не заблокированный адрес');
+      expect(profiles.activeUrl, subB, reason: 'активный отброшен — другой сам не назначается; новый профиль занял место, прежнего не было');
+      expect(peer.lastAckProfiles, 1);
+      expect(eventsAsText(rig.events), isNot(contains('AbCdEf0123456789')));
+    });
+
+    test('R-6: при дозагрузке из очереди заблокированная ссылка убирается и считается', () async {
+      final profiles = FakeProfiles(failing: {subA});
+      final rig = await _Rig.make(profiles: profiles);
+      await rig.importer.run();
+      expect(rig.flags.pending, hasLength(1));
+      profiles.failing.clear();
+      profiles.blocked.add(subA);
+      expect(await rig.importer.retryPending(), 0);
+      expect(rig.flags.pending, isEmpty);
+      expect(rig.flags.skippedOther, 1);
+      expect(rig.flags.linkSubUrl, isNull);
+      expect(profiles.urls, isEmpty);
+    });
+
+    test('R-7: значения настроек вне допустимых множеств и диапазонов не применяются', () async {
+      final peer = FakePeer(
+        bundleReplies: [
+          bundleOk(
+            bundleJson(
+              prefs: {
+                'region': 'mars',
+                'service-mode': 'proxy',
+                'update_mode': 9,
+                'update_check_hour': 99,
+                'profile_refresh_mode': -1,
+                'profile_refresh_hour': 25,
+                'pixellnet.device.id_hash': 'not-hex',
+                'pixellnet.trial.expires_at': 'вчера',
+                'pixellnet.trial.id': '<script>',
+                'pixellnet.referral.ref_code': 'a b',
+                'pixellnet.referral.bonus_days': 999999999,
+              },
+            ),
+          ),
+        ],
+      );
+      final rig = await _Rig.make(peer: peer);
+      await rig.importer.run();
+      for (final k in [
+        'region', 'service-mode', 'update_mode', 'update_check_hour', 'profile_refresh_mode', 'profile_refresh_hour',
+        'pixellnet.device.id_hash', 'pixellnet.trial.expires_at', 'pixellnet.trial.id', 'pixellnet.referral.ref_code',
+        'pixellnet.referral.bonus_days',
+      ]) {
+        expect(rig.prefs.containsKey(k), isFalse, reason: k);
+      }
+      expect(rig.events.map((e) => e.$1), contains('migration.pref_rejected'));
+    });
+
+    test('R-7: допустимые значения применяются (и profile_refresh_* — в белом списке моста)', () async {
+      final peer = FakePeer(
+        bundleReplies: [
+          bundleOk(
+            bundleJson(
+              prefs: {
+                'region': 'ru',
+                'service-mode': 'vpn',
+                'update_mode': 2,
+                'update_check_hour': 24,
+                'profile_refresh_mode': 1,
+                'profile_refresh_hour': 3,
+                'pixellnet.device.id_hash': '9f9f5111f7b27a781f1f1ddde5ebc2dd2b796bfc7365c9c28b548e564176929f',
+                'pixellnet.trial.expires_at': '2026-12-05T10:00:00.000Z',
+                'pixellnet.trial.id': 't_123',
+                'pixellnet.referral.ref_code': 'PXN-ABCD',
+              },
+            ),
+          ),
+        ],
+      );
+      final rig = await _Rig.make(peer: peer);
+      await rig.importer.run();
+      expect(rig.prefs.getString('region'), 'ru');
+      expect(rig.prefs.getString('service-mode'), 'vpn');
+      expect(rig.prefs.getInt('update_mode'), 2);
+      expect(rig.prefs.getInt('profile_refresh_mode'), 1);
+      expect(rig.prefs.getInt('profile_refresh_hour'), 3);
+      expect(rig.prefs.getString('pixellnet.referral.ref_code'), 'PXN-ABCD');
+    });
+
+    test('R-8: «пробный не закончился» из пакета ничего не разблокирует — пробный период всё равно берётся у сервера', () async {
+      // пакет без профилей, но с trial.expired=false и «срок завтра»: автоматический пробный по-прежнему идёт на сервер
+      final peer = FakePeer(
+        bundleReplies: [
+          bundleOk(bundleJson(profiles: [], prefs: {'pixellnet.trial.expired': false, 'pixellnet.trial.expires_at': '2099-01-01T00:00:00Z'})),
+        ],
+      );
+      final rig = await _Rig.make(peer: peer);
+      final out = await rig.importer.run() as MigrationImported;
+      expect(out.imported, 0);
+      expect(rig.profiles.urls, isEmpty, reason: 'профиль появляется только из ссылки или от сервера');
+    });
+  });
 }

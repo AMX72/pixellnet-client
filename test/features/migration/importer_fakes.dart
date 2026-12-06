@@ -106,8 +106,9 @@ class FakePeer implements MigrationPeer {
 
 /// Хранилище профилей в памяти. Как настоящее: добавленный профиль становится активным; ссылки из [failing] не скачиваются.
 class FakeProfiles implements MigrationProfiles {
-  FakeProfiles({List<String> existing = const [], String? active, Set<String>? failing, this.onAdd})
-    : failing = failing ?? {} {
+  FakeProfiles({List<String> existing = const [], String? active, Set<String>? failing, Set<String>? blocked, this.onAdd})
+    : failing = failing ?? {},
+      blocked = blocked ?? {} {
     for (final u in existing) {
       urls.add(u);
     }
@@ -117,6 +118,9 @@ class FakeProfiles implements MigrationProfiles {
   final List<String> urls = [];
   String? activeUrl;
   final Set<String> failing;
+
+  /// Ссылки, которые уводят перенаправлением на чужой адрес (R-6).
+  final Set<String> blocked;
   final void Function(String url)? onAdd;
   final List<String> added = [];
   final List<String> activated = [];
@@ -126,14 +130,15 @@ class FakeProfiles implements MigrationProfiles {
   Future<List<ExistingProfile>> list() async => [for (final u in urls) ExistingProfile(url: u, active: u == activeUrl)];
 
   @override
-  Future<bool> addRemote(String url, {required Duration timeout}) async {
+  Future<AddRemoteResult> addRemote(String url, {required Duration timeout}) async {
     onAdd?.call(url);
-    if (failing.contains(url)) return false;
+    if (blocked.contains(url)) return AddRemoteResult.blocked;
+    if (failing.contains(url)) return AddRemoteResult.failed;
     if (!urls.contains(url)) urls.add(url);
     added.add(url);
     activeUrl = url; // новый профиль забирает «активный»
     count.add(urls.length);
-    return true;
+    return AddRemoteResult.stored;
   }
 
   @override

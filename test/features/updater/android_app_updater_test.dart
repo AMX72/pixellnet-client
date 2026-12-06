@@ -2,6 +2,7 @@
 // Проверка скачанного файла (пакет и подпись) — общая, у моста: `verify_apk` (target=self); тесты — в ветке моста.
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hiddify/features/updater/android_manifest_section.dart';
+import 'package:hiddify/features/updater/updater_service.dart';
 
 const _sha = 'AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899';
 
@@ -82,6 +83,22 @@ void main() {
     test('номер версии с «v» читается без него', () {
       final m = _manifest(appVersion: 'v0.1.108');
       expect(_pick(m, 'com.pxllnet.app')!.version, '0.1.108');
+    });
+  });
+
+  group('версия из файла = версии из манифеста (R-15, Р-3 ревью)', () {
+    test('совпадает — можно; «v» и номер сборки после «+» не мешают', () {
+      expect(UpdaterService.versionsMatch('0.1.108', '0.1.108'), isTrue);
+      expect(UpdaterService.versionsMatch('0.1.108', 'v0.1.108'), isTrue);
+      expect(UpdaterService.versionsMatch('0.1.108+215', '0.1.108'), isTrue);
+      expect(UpdaterService.versionsMatch(' 0.1.108 ', '0.1.108'), isTrue);
+    });
+
+    test('другая версия (откат на старый настоящий файл) или нет версии — нет', () {
+      expect(UpdaterService.versionsMatch('0.1.107', '0.1.108'), isFalse);
+      expect(UpdaterService.versionsMatch('0.1.1080', '0.1.108'), isFalse);
+      expect(UpdaterService.versionsMatch('', '0.1.108'), isFalse);
+      expect(UpdaterService.versionsMatch(null, '0.1.108'), isFalse);
     });
   });
 }

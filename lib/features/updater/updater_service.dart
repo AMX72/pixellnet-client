@@ -646,10 +646,20 @@ class UpdaterService {
 
   /// Пакет и подпись скачанного APK — СВОИ (метод `verify_apk`, `target=self`; Kotlin удаляет файл, если не так).
   /// Любая ошибка вызова — «не прошёл»: проверка не должна молча превращаться в пропуск.
-  Future<bool> _verifyOwnApk(String path) async {
+  Future<bool> _verifyOwnApk(String path, {String? expectedVersion}) async {
     try {
       final reply = await _platformChannel.invokeMethod<Object?>('verify_apk', {'path': path, 'target': 'self'});
-      return reply is Map && reply['ok'] == true;
+      if (reply is! Map || reply['ok'] != true) return false;
+      // R-15 / Р-3 ревью: версия внутри файла = версии из манифеста. Иначе подмена старым настоящим файлом (откат на
+      // выпуск с уже известной дырой) прошла бы проверку пакета и подписи.
+      final fileVersion = reply['version_name'];
+      if (expectedVersion != null && fileVersion is String && !versionsMatch(fileVersion, expectedVersion)) {
+        try {
+          await File(path).delete();
+        } catch (_) {}
+        return false;
+      }
+      return true;
     } catch (e) {
       if (kDebugMode) debugPrint('[Updater] verify_apk failed: $e');
       try {
@@ -657,6 +667,13 @@ class UpdaterService {
       } catch (_) {}
       return false;
     }
+  }
+
+  /// Версия из файла совпала с обещанной манифестом? Без `v` и без номера сборки после `+`.
+  @visibleForTesting
+  static bool versionsMatch(String? fileVersion, String expected) {
+    String norm(String v) => v.trim().replaceFirst(RegExp(r'^v'), '').split('+').first;
+    return fileVersion != null && norm(fileVersion) == norm(expected);
   }
 
   /// Скачивает APK и запускает Android installer.
@@ -777,7 +794,7 @@ class UpdaterService {
     await prefs.setString('update_last_installed_version', info.version);
 
     // T-027 (А2.7): до установщика — пакет и подпись файла: СВОИ (закрывает подмену файла на зеркале). Не наш — файл удалён, установки нет.
-    if (!await _verifyOwnApk(file.path)) {
+    if (!await _verifyOwnApk(file.path, expectedVersion: info.version)) {
       throw const UpdateException(UpdateFailure.notOurFile);
     }
 

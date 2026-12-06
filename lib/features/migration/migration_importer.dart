@@ -31,13 +31,25 @@ final class ExistingProfile {
   final bool active;
 }
 
-/// Профили приложения. Реализация не бросает исключений: сбой загрузки — `false`.
+/// Итог добавления профиля по ссылке.
+enum AddRemoteResult {
+  /// Скачан, проверен и сохранён.
+  stored,
+
+  /// Не вышло (сеть, сервер, проверка ядра): ссылка остаётся в очереди, повтор позже.
+  failed,
+
+  /// Ссылка уводит перенаправлением на чужой адрес (R-6): не качаем, из очереди убираем, считаем как «не перенеслось».
+  blocked,
+}
+
+/// Профили приложения. Реализация не бросает исключений: сбой загрузки — [AddRemoteResult.failed].
 abstract interface class MigrationProfiles {
   Future<List<ExistingProfile>> list();
 
-  /// Скачать, проверить и сохранить профиль. `true` — сохранён. Новый профиль в хранилище становится активным.
-  /// Через [timeout] загрузка отменяется (`false`): поздно пришедший профиль не должен перехватить «активный».
-  Future<bool> addRemote(String url, {required Duration timeout});
+  /// Скачать, проверить и сохранить профиль. Новый профиль в хранилище становится активным.
+  /// Через [timeout] загрузка отменяется ([AddRemoteResult.failed]): поздно пришедший профиль не должен перехватить «активный».
+  Future<AddRemoteResult> addRemote(String url, {required Duration timeout});
 
   /// Сделать активным профиль с этой ссылкой (если он есть).
   Future<void> activate(String url);
@@ -215,6 +227,10 @@ class MigrationImporter {
       'get_bundle',
       () async => MigrationGetBundle.jsonFromReply(await peer.getBundle()),
     );
+    // R-2: вложенность проверяется до разбора (настоящий пакет — 3 уровня): чужой «мост» не должен гнать разбор в глубину.
+    if (MigrationPolicy.jsonDepth(json) > MigrationPolicy.maxJsonDepth) {
+      throw const MigrationBundleException(MigrationErrors.badJson, 'depth');
+    }
     final bundle = MigrationBundle.parse(json, expectedBridgePackage: bridgePackage);
     if (!bundle.hasContent) return const MigrationNothingToMove();
 
@@ -262,14 +278,21 @@ class MigrationImporter {
     }
     if (skippedOther > 0) _event('migration.foreign_host', {'count': skippedOther});
 
-    // 3. Настройки из белого списка нужного типа; ссылку пробного — по тому же правилу о наших адресах.
+    // 3. Настройки из белого списка нужного типа И допустимого значения (R-7); ссылка пробного — по тому же правилу об адресах
+    // (R-4). Что не прошло — пропускается; пропущенная ссылка считается, остальное — только в журнал числом.
+    var rejectedPrefs = 0;
     for (final e in bundle.allowedPrefs().entries) {
-      if (e.key == MigrationKeys.trialUrl && !MigrationPolicy.isOwnSubscriptionUrl(e.value as String)) {
-        skippedOther++;
+      if (!MigrationPolicy.acceptPrefValue(e.key, e.value)) {
+        if (e.key == MigrationKeys.trialUrl) {
+          skippedOther++;
+        } else {
+          rejectedPrefs++;
+        }
         continue;
       }
       await _writePref(e.key, e.value);
     }
+    if (rejectedPrefs > 0) _event('migration.pref_rejected', {'count': rejectedPrefs});
     if (accepted.isNotEmpty || installId != null) {
       // Приветствие и автоматический пробный не должны вмешаться, пока профили ещё грузятся.
       await prefs.setBool(MigrationKeys.welcomeShown, true);
@@ -281,9 +304,12 @@ class MigrationImporter {
     if (pa != null) await perApp.apply(pa);
 
     // 5. Профили: сначала очередь (на диск), потом сеть. Дубли пропускаем.
-    final bundleActive = accepted.where((p) => p.active).firstOrNull ?? accepted.firstOrNull;
-    // Адрес подписки перенесённого профиля нужен серверу (`sub_token`), чтобы найти давнюю запись; стирается после ответа.
-    await flags.setLinkSubUrl(bundleActive?.url);
+    // R-5: был активный профиль, но он отброшен (чужой адрес) — активным автоматически не становится никакой другой;
+    // активного в пакете не было вовсе — берётся первый принятый.
+    final activeInBundle = bundle.profiles.where((p) => p.active).firstOrNull;
+    final preferred = activeInBundle != null
+        ? accepted.where((p) => p.url == activeInBundle.url).firstOrNull
+        : accepted.firstOrNull;
     final existing = await profiles.list();
     final existingUrls = {for (final p in existing) p.url};
     final ownTrialProfile = ownTrialBefore != null && existingUrls.contains(ownTrialBefore) ? ownTrialBefore : null;
@@ -295,32 +321,49 @@ class MigrationImporter {
 
     final deadline = _now().add(inlineBudget);
     final ordered = [...toAdd.where((p) => !p.active), ...toAdd.where((p) => p.active)];
+    final blocked = <String>{};
     for (final p in ordered) {
       if (!_now().isBefore(deadline)) break;
       final left = deadline.difference(_now());
-      final ok = await profiles.addRemote(p.url, timeout: left).timeout(left + const Duration(seconds: 2), onTimeout: () => false);
-      if (ok) {
+      final result = await profiles
+          .addRemote(p.url, timeout: left)
+          .timeout(left + const Duration(seconds: 2), onTimeout: () => AddRemoteResult.failed);
+      if (result == AddRemoteResult.stored) {
+        queue.removeWhere((q) => q.url == p.url);
+        await flags.setPending(queue);
+      } else if (result == AddRemoteResult.blocked) {
+        blocked.add(p.url);
         queue.removeWhere((q) => q.url == p.url);
         await flags.setPending(queue);
       }
     }
+    if (blocked.isNotEmpty) {
+      skippedOther += blocked.length;
+      _event('migration.redirect_blocked', {'count': blocked.length});
+    }
+    final acceptedCount = accepted.length - blocked.length;
+
+    // Адрес подписки перенесённого профиля нужен серверу (`sub_token`), чтобы найти давнюю запись; стирается после
+    // ответа. Заблокированный адрес не отправляем.
+    final linkProfile = [?preferred, ...accepted].where((p) => !blocked.contains(p.url)).firstOrNull;
+    await flags.setLinkSubUrl(linkProfile?.url);
 
     // 6. Какой профиль активен: выбор человека не трогаем; автоматический пробный заменяем профилем из моста.
     await _chooseActive(
       before: existing,
       ownTrialUrl: ownTrialProfile,
-      preferredUrl: bundleActive?.url,
+      preferredUrl: preferred != null && !blocked.contains(preferred.url) ? preferred.url : null,
     );
 
     await flags.markDone(
       bridgeVersion: bundle.bridge.version,
-      imported: accepted.length,
+      imported: acceptedCount,
       skippedLocal: bundle.skippedLocalProfiles,
       skippedOther: skippedOther,
       ackPending: false,
-      screen: accepted.isNotEmpty || installId != null,
+      screen: acceptedCount > 0 || installId != null,
     );
-    return (accepted: accepted.length, skippedOther: skippedOther, installIdMoved: installId != null);
+    return (accepted: acceptedCount, skippedOther: skippedOther, installIdMoved: installId != null);
   }
 
   Future<void> _writePref(String key, Object value) async {
@@ -371,11 +414,15 @@ class MigrationImporter {
         if (item.active) preferred = item.url;
         continue;
       }
-      final ok = await profiles.addRemote(item.url, timeout: retryTimeout);
-      if (ok) {
-        if (item.active) preferred = item.url;
-      } else {
-        remaining.add(item);
+      final result = await profiles.addRemote(item.url, timeout: retryTimeout);
+      switch (result) {
+        case AddRemoteResult.stored:
+          if (item.active) preferred = item.url;
+        case AddRemoteResult.blocked:
+          await flags.bumpSkippedOther(); // уводит на чужой адрес: из очереди убрана, считается «не перенеслось»
+          if (flags.linkSubUrl == item.url) await flags.setLinkSubUrl(null);
+        case AddRemoteResult.failed:
+          remaining.add(item);
       }
     }
     await flags.setPending(remaining);

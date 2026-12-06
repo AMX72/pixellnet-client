@@ -14,16 +14,14 @@ import 'package:hiddify/features/migration/startup_gate.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  group('наши адреса для ссылок подписки (решение 2)', () {
-    test('наши принимаются, в том числе поддомены и порт', () {
+  group('наши адреса для ссылок подписки (решение 2, R-3)', () {
+    test('наши принимаются: точные имена хоста, любой регистр, порт 443 или без порта', () {
       for (final ok in [
         'https://pixellnet.com/sub/AbCd',
         'https://download.pixellnet.com/sub/xyz?x=1#f',
-        'https://sub.pixellnet.com/s',
         'https://pixell.ru/sub/a',
-        'https://apk.pixell.ru/sub/a',
         'https://PIXELLNET.COM/sub/a',
-        'https://download.pixellnet.com:8443/sub/xyz',
+        'https://pixellnet.com:443/sub/a',
       ]) {
         expect(MigrationPolicy.isOwnSubscriptionUrl(ok), isTrue, reason: ok);
       }
@@ -40,6 +38,16 @@ void main() {
         'https://pixellnet.com@evil.io/sub/a',
         'https://user:pw@pixellnet.com/sub/a',
         'https://pixellnet.io/sub/a',
+        'https://sub.pixellnet.com/s', // поддомены — только поимённо, не «всё, что оканчивается»
+        'https://apk.pixell.ru/sub/a',
+        'https://www.pixellnet.com/sub/a',
+        'https://pixellnet.com:8443/sub/a', // порт только 443
+        'https://download.pixellnet.com:8443/sub/xyz',
+        'https://pixellnet.com:80/sub/a',
+        'https://127.0.0.1/sub/a', // правило договора пропускает любой хост — список обязателен
+        'https://localhost/sub/a',
+        'https://192.168.1.10/sub/a',
+        'https://pixellnet.com.:443/sub/a',
         'ftp://pixellnet.com/a',
         'pixellnet.com/sub/a',
         '',
@@ -69,6 +77,15 @@ void main() {
       expect(MigrationPolicy.bridgePackageFor('com.pxllnet.app.mig'), 'com.pixellnet.vpn.mig');
       expect(MigrationPolicy.bridgePackageFor('com.pixellnet.vpn'), isNull);
       expect(MigrationPolicy.bridgePackageFor(null), isNull);
+    });
+  });
+
+  group('раздельное подключение (R-10)', () {
+    test('включается сразу только «эти приложения — мимо»; «только эти — через защиту» молча не включается', () {
+      expect(MigrationPolicy.perAppModeToEnable('exclude'), 'exclude');
+      expect(MigrationPolicy.perAppModeToEnable('include'), isNull);
+      expect(MigrationPolicy.perAppModeToEnable('off'), isNull);
+      expect(MigrationPolicy.perAppModeToEnable('что-то'), isNull);
     });
   });
 
