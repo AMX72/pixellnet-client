@@ -116,5 +116,29 @@ class EntrypointTests(unittest.TestCase):
         self.assertGreaterEqual(found, 3, "ожидали не меньше трёх сборок (Android, smoke, Windows), нашли %d" % found)
 
 
+class VerifyApkCallTests(unittest.TestCase):
+    """Проверка манифеста пары (ci_verify_apk.sh, пятый аргумент `manifest`) просится только там, где APK собираем сейчас."""
+
+    def _calls(self, name):
+        import re
+        with open(os.path.join(p.ROOT, ".github", "workflows", name), encoding="utf-8") as f:
+            text = f.read()
+        logical = re.sub(r"\\\r?\n\s*", " ", text)
+        return [m.group(0) for m in re.finditer(r"bash scripts/ci_verify_apk\.sh[^\n]*", logical)]
+
+    def test_build_android_asks_for_the_manifest_check(self):
+        calls = self._calls("build-android.yml")
+        self.assertTrue(calls, "в build-android.yml нет вызова ci_verify_apk.sh")
+        for c in calls:
+            self.assertRegex(c, r'"\$EXPECT_LABEL"\s+manifest\b', "сборка обязана просить проверку манифеста пары: " + c)
+
+    def test_published_0_1_105_is_checked_without_the_manifest(self):
+        # в выпущенном 0.1.105 нет ни <queries> на новое приложение, ни провайдера выдачи ключа: манифест у него не проверяем
+        calls = self._calls("android-gradle-smoke.yml")
+        self.assertGreaterEqual(len(calls), 2)
+        for c in calls:
+            self.assertNotRegex(c, r"\bmanifest\b", "выпущенное 0.1.105 не имеет частей моста: " + c)
+
+
 if __name__ == "__main__":
     unittest.main()

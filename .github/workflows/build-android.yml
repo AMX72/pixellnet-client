@@ -299,7 +299,7 @@ jobs:
           EXPECT_LABEL: ${{ matrix.expect_label }}
         run: |
           rc=0
-          bash scripts/ci_verify_apk.sh out "$EXPECT_PACKAGE" "$EXPECT_CERT" "$EXPECT_LABEL" > verify.log 2>&1 || rc=$?
+          bash scripts/ci_verify_apk.sh out "$EXPECT_PACKAGE" "$EXPECT_CERT" "$EXPECT_LABEL" manifest > verify.log 2>&1 || rc=$?
           cat verify.log
           { echo "### APK: ${{ matrix.id }}"; echo '```'; cat verify.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $rc

@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # T-027 / А2.5 — проверка готовых APK: подпись, пакет, метка. Падает при любом расхождении.
 #
-# usage: ci_verify_apk.sh <каталог с APK> <ожидаемый пакет> <bridge|app> <ожидаемая метка>
+# usage: ci_verify_apk.sh <каталог с APK> <ожидаемый пакет> <bridge|app> <ожидаемая метка> [manifest]
 #   bridge → отпечаток ключа v2, app → отпечаток ключа v3 (android/pixellnet-identities.properties).
+#   Пятый аргумент `manifest` (T-027, шаг 3) — ещё и проверить манифест пары: <queries> с обоими пакетами, REQUEST_DELETE_PACKAGES,
+#   провайдер выдачи ключа (у моста включён и exported, у нового приложения выключен). Его просит только «Build Android» — для
+#   APK, которые собираем сейчас. Без него проверка прежняя (подпись, пакет, метка): выпущенное 0.1.105 этих частей не имеет и иметь не может.
 # Нужны apksigner и aapt2 из Android build-tools (на ubuntu-latest лежат в $ANDROID_HOME/build-tools/*).
 # Печатает для каждого APK: SHA-256 сертификата подписи, схемы подписи, пакет, versionCode/versionName, метку.
 set -euo pipefail
@@ -11,6 +14,8 @@ DIR="${1:?каталог с APK}"
 EXPECT_PACKAGE="${2:?ожидаемый пакет}"
 CERT_KEY="${3:?bridge|app}"
 EXPECT_LABEL="${4:?ожидаемая метка}"
+CHECK_MANIFEST="${5:-}"
+case "$CHECK_MANIFEST" in ""|manifest) ;; *) echo "::error::пятый аргумент — только «manifest» или пусто, получено '$CHECK_MANIFEST'" >&2; exit 1 ;; esac
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IDENT="$HERE/../android/pixellnet-identities.properties"
 
@@ -66,7 +71,12 @@ for apk in "${apks[@]}"; do
     echo "::error::$name: метка '$label', ожидалась '$EXPECT_LABEL' (ни основная, ни одна из языковых не совпала)"; bad=1
   fi
 
-  # T-027, шаг 3: манифест пары. Оба приложения видят друг друга (<queries>), есть REQUEST_DELETE_PACKAGES, а служба выдачи
+  # T-027, шаг 3: манифест пары — только если попросили (`manifest`): у выпущенных до моста APK (0.1.105) этих частей нет.
+  if [ "$CHECK_MANIFEST" != "manifest" ]; then
+    echo "  манифест пары: не проверяется (пятый аргумент «manifest» не задан)"
+    continue
+  fi
+  # Манифест пары. Оба приложения видят друг друга (<queries>), есть REQUEST_DELETE_PACKAGES, а служба выдачи
   # ключа (MigrationProvider) включена у моста и выключена у нового приложения. Читаем `aapt2 dump xmltree`; если аапт не смог
   # показать манифест — только предупреждение (формат вывода менялся между версиями build-tools), а не отказ.
   tree=$("$AAPT2" dump xmltree --file AndroidManifest.xml "$apk" 2>/dev/null || "$AAPT2" dump xmltree "$apk" --file AndroidManifest.xml 2>/dev/null || true)
