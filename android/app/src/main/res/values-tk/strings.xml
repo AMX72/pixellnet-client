@@ -9,4 +9,5 @@
     <string name="update_channel_description">Täze wersiýany ýükläp almagyň barşy</string>
     <string name="update_download_title">PIXELLNET %1$s ýüklenýär</string>
     <string name="update_download_connecting">Birikdirilýär…</string>
+    <string name="app_label_old">PIXELLNET (köne)</string>
 </resources>

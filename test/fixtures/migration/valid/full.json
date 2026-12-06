@@ -26,6 +26,8 @@
     "service-mode": "vpn",
     "update_mode": 1,
     "update_check_hour": 3,
+    "profile_refresh_mode": 0,
+    "profile_refresh_hour": 3,
     "pixellnet.welcome.shown": true,
     "pixellnet.device.id_hash": "9f9f5111f7b27a781f1f1ddde5ebc2dd2b796bfc7365c9c28b548e564176929f",
     "pixellnet.trial.subscription_url": "https://pixellnet.com/sub/AbCdEf0123456789",

@@ -12,6 +12,7 @@ import 'package:dio/dio.dart';
 import 'package:hiddify/core/preferences/general_preferences.dart';
 import 'package:hiddify/features/diagnostics/diagnostics_service.dart';
 import 'package:hiddify/features/migration/migration_bundle.dart';
+import 'package:hiddify/features/migration/bridge/bridge_build_info.dart';
 import 'package:hiddify/features/migration/migration_channel_peer.dart';
 import 'package:hiddify/features/migration/migration_date.dart';
 import 'package:hiddify/features/migration/migration_flags.dart';
@@ -36,7 +37,7 @@ final migrationFlagsProvider = FutureProvider<MigrationFlags>((ref) => Migration
 final migrationIsNewAppProvider = FutureProvider<bool>((ref) async {
   if (!ref.watch(migrationEnabledProvider)) return false;
   try {
-    return MigrationPolicy.isNewAppPackage((await PackageInfo.fromPlatform()).packageName);
+    return (await BuildInfo.read()).isApp; // режим сборки задаёт Gradle; другим источникам не верим
   } catch (_) {
     return false;
   }
@@ -141,13 +142,15 @@ class AppPerAppWriter implements MigrationPerAppWriter {
 final migrationImporterProvider = FutureProvider<MigrationImporter>((ref) async {
   final prefs = await SharedPreferences.getInstance();
   final info = await PackageInfo.fromPlatform();
+  final build = await BuildInfo.read();
   return MigrationImporter(
     peer: ref.read(migrationPeerProvider),
     prefs: prefs,
     flags: MigrationFlags(prefs),
     profiles: RepoMigrationProfiles(ref),
     perApp: AppPerAppWriter(ref),
-    ownPackage: info.packageName,
+    // Не новое приложение (мост, Windows, нет ответа) — пустой пакет: перенос не начинается.
+    ownPackage: build.isApp ? build.applicationId : '',
     appVersion: info.version.split('+').first,
     onEvent: (name, [data]) => DiagnosticsService.instance.event(name, data),
     afterPrefsWritten: () async {

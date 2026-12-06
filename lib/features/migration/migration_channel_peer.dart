@@ -1,8 +1,4 @@
-/// T-027, шаг 4 — звонки мосту через платформенный канал нового приложения (договор §5, имена методов те же).
-///
-/// Имя канала — `com.hiddify.app/migration_peer`, а не `com.hiddify.app/migration` из договора: на втором лежат методы
-/// моста (`publish_bundle`, `migration_state`, `tombstone_release`), а два плагина на одном имени канала перезаписывают
-/// друг друга.
+/// T-027, шаг 4 — звонки мосту через платформенный канал `com.hiddify.app/migration` (договор §5).
 ///
 /// Kotlin проверяет мост (пакет, подпись, владельца провайдера) и звонит ему сам; сюда возвращается готовый словарь
 /// `ok`/`error`. Любой сбой самого канала превращается в код договора: `timeout`, `unavailable`.
@@ -40,10 +36,7 @@ enum PeerRemoval {
 }
 
 class ChannelMigrationPeer implements MigrationPeer {
-  ChannelMigrationPeer({MethodChannel? channel}) : _channel = channel ?? const MethodChannel(channelName);
-
-  /// Канал нового приложения (Kotlin: `MigrationPeerHandler.CHANNEL`).
-  static const String channelName = 'com.hiddify.app/migration_peer';
+  ChannelMigrationPeer({MethodChannel? channel}) : _channel = channel ?? const MethodChannel(MigrationContract.channel);
 
   final MethodChannel _channel;
 

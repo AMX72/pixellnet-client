@@ -7,9 +7,9 @@ import 'package:crypto/crypto.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:hiddify/features/migration/bridge/bridge_build_info.dart';
 import 'package:hiddify/features/migration/migration_policy.dart';
 import 'package:hiddify/features/updater/android_manifest_section.dart';
-import 'package:hiddify/features/updater/apk_verifier.dart';
 import 'package:hiddify/gen/translations.g.dart' show Translations;
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:http/http.dart' as http;
@@ -27,7 +27,12 @@ class InstallPermissionDeniedException implements Exception {
 }
 
 /// Причина сбоя обновления. Экран выбирает по ней текст на языке приложения (`UpdateException.present`).
-enum UpdateFailure { checksum, sizeMismatch, tooSmall, installerFailed, timeout, otherFile, partial, unpackFailed, notOurs }
+enum UpdateFailure { checksum, sizeMismatch, tooSmall, installerFailed, timeout, otherFile, partial, unpackFailed, notOurFile }
+
+/// T-027: человек нажал «Отменить» во время скачивания (экран перехода моста). Не ошибка и не повод пробовать следующий источник.
+class UpdateCancelled implements Exception {
+  const UpdateCancelled();
+}
 
 class UpdateException implements Exception {
   const UpdateException(this.kind, {this.a, this.b, this.detail});
@@ -49,7 +54,7 @@ class UpdateException implements Exception {
         UpdateFailure.otherFile => t.ui.update.errOtherFile(length: a ?? 0, expected: b ?? 0),
         UpdateFailure.partial => t.ui.update.errPartial(actual: a ?? 0, total: b ?? 0),
         UpdateFailure.unpackFailed => t.ui.update.errUnpack(message: detail ?? ''),
-        UpdateFailure.notOurs => t.ui.update.errChecksum, // файл не прошёл проверку (пакет или подпись не наши)
+        UpdateFailure.notOurFile => t.ui.update.errNotOurFile,
       };
 
   @override
@@ -270,6 +275,10 @@ class UpdaterService {
     // v0.1.16: поддержка Windows (кроме Android) — качаем portable zip
     if (!Platform.isAndroid && !Platform.isWindows) return null;
 
+    // T-027 (А2.7): мост 0.1.106 не обновляет себя по секции `android` — там лежит он сам; переход на новое приложение идёт
+    // через экран перехода (lib/features/migration/bridge). Иначе он «нашёл бы» то же самое и ставил бы себя же.
+    if (Platform.isAndroid && (await BuildInfo.read()).isBridge) return null;
+
     // Primary source: our own server. Reachable without a working VPN and
     // cheap (a ~1 KB JSON), so it is not throttled.
     final site = await _checkLatestJson();
@@ -291,7 +300,7 @@ class UpdaterService {
     //   return rolloutInfo;
     // }
 
-    final newApp = Platform.isAndroid && MigrationPolicy.isNewAppPackage((await PackageInfo.fromPlatform()).packageName);
+    final newApp = Platform.isAndroid && (await BuildInfo.read()).isApp;
     try {
       // v0.1.18: /releases/latest возвращает ТОЛЬКО что запушенный тег,
       // build которого может ещё не завершиться (нет assets). Итерируемся
@@ -470,24 +479,6 @@ class UpdaterService {
     }
   }
 
-  /// T-027: новое приложение перед установкой сверяет у скачанного файла имя пакета и подпись со своими
-  /// (проект переезда §3.3 п. 3). Не сошлось или проверить не удалось — файл удаляется, установщик не открывается.
-  Future<void> _verifyApkIsOurs(File file) async {
-    if (!Platform.isAndroid) return;
-    final newApp = MigrationPolicy.isNewAppPackage((await PackageInfo.fromPlatform()).packageName);
-    await ensureApkIsOurs(file, newApp: newApp, verifier: ApkVerifier());
-  }
-
-  /// Само решение вынесено для теста: не наш файл или проверить не удалось — файл удаляется, ошибка `notOurs`.
-  @visibleForTesting
-  static Future<void> ensureApkIsOurs(File file, {required bool newApp, required ApkVerifier verifier}) async {
-    if (!newApp) return;
-    final verdict = await verifier.verify(file.path);
-    if (verdict == ApkVerdict.ok) return;
-    if (file.existsSync()) await file.delete();
-    throw UpdateException(UpdateFailure.notOurs, detail: verdict.name);
-  }
-
   /// Maps the device's preferred ABI to latest.json keys / GitHub asset names.
   Future<({String key, String ghName})> _androidAbi() async {
     try {
@@ -543,6 +534,128 @@ class UpdaterService {
     } catch (e) {
       if (kDebugMode) debugPrint('[Updater] rollout manifest check failed: $e');
       return null;
+    }
+  }
+
+  // ── T-027 (А2.7): то, что нужно экрану перехода моста ────────────────────────────────────────────────
+
+  /// Каталоги с файлами: зеркало (Aeza, без Cloudflare), потом сайт. Новое приложение берётся оттуда же, где `latest.json`.
+  static const List<String> downloadBases = [_kMirrorDownloads, _kSiteDownloads];
+
+  /// `latest.json` как есть (первый ответивший из двух адресов). null — ни один не ответил. Разбор секций — в BridgeManifest.
+  Future<Map<String, dynamic>?> fetchLatestJson() async {
+    for (final base in downloadBases) {
+      try {
+        final response = await http.get(Uri.parse('$base/latest.json')).timeout(const Duration(seconds: 8));
+        if (response.statusCode != 200) continue;
+        final data = jsonDecode(response.body);
+        if (data is Map<String, dynamic>) return data;
+      } catch (e) {
+        if (kDebugMode) debugPrint('[Updater] latest.json at $base failed: $e');
+      }
+    }
+    return null;
+  }
+
+  /// Ключ ABI телефона в `latest.json`: `arm64` / `armv7` / `x86_64`.
+  Future<String> androidAbiKey() async => (await _androidAbi()).key;
+
+  Future<bool> canRequestPackageInstalls() => _canRequestPackageInstalls();
+
+  /// Каталог `updates` (создаётся).
+  Future<Directory> updatesDir() async {
+    final dir = await getExternalStorageDirectory() ?? await getApplicationDocumentsDirectory();
+    final downloadDir = Directory('${dir.path}/updates');
+    if (!await downloadDir.exists()) await downloadDir.create(recursive: true);
+    return downloadDir;
+  }
+
+  /// Скачивает APK без установки (новое приложение для моста): те же зеркала, докачка и сторож скорости, что у обновления;
+  /// проверка размера и SHA-256 из `latest.json`. Другие `pxllnet-*.apk` в каталоге стираются. Отмена — [UpdateCancelled].
+  Future<File> downloadApkOnly(
+    UpdateInfo info, {
+    required String fileName,
+    void Function(double progress)? onProgress,
+    bool Function()? isCancelled,
+  }) async {
+    final downloadDir = await updatesDir();
+    final file = File('${downloadDir.path}/$fileName');
+    try {
+      await for (final entity in downloadDir.list()) {
+        if (entity is File) {
+          final name = entity.path.split(Platform.pathSeparator).last;
+          if (name.startsWith('pxllnet-') && name.endsWith('.apk') && entity.path != file.path) {
+            try {
+              await entity.delete();
+            } catch (_) {}
+          }
+        }
+      }
+    } catch (_) {}
+
+    final urls = info.allSources;
+    Exception? lastError;
+    var totalSize = 0;
+    var knownTotal = 0;
+    var lastNotifiedPercent = -1;
+    void wrappedProgress(double p) {
+      onProgress?.call(p);
+      final percent = (p * 100).toInt();
+      if (percent != lastNotifiedPercent) {
+        lastNotifiedPercent = percent;
+        _notifUpdate(info.version, percent);
+      }
+    }
+
+    await _notifStart(info.version);
+    try {
+      for (var i = 0; i < urls.length; i++) {
+        try {
+          totalSize = await _downloadWithResume(
+            url: urls[i],
+            file: file,
+            onProgress: wrappedProgress,
+            expectedTotal: knownTotal,
+            onTotal: (t) => knownTotal = t,
+            isCancelled: isCancelled,
+          );
+          lastError = null;
+          break;
+        } on Exception catch (e) {
+          if (e is UpdateCancelled) rethrow;
+          lastError = e;
+        }
+      }
+    } finally {
+      await _notifDone();
+    }
+    if (lastError != null) throw lastError;
+
+    final actualSize = await file.length();
+    if (totalSize > 0 && actualSize != totalSize) {
+      await file.delete();
+      throw UpdateException(UpdateFailure.sizeMismatch, a: actualSize, b: totalSize);
+    }
+    if (actualSize < 10 * 1024 * 1024) {
+      await file.delete();
+      throw UpdateException(UpdateFailure.tooSmall, a: actualSize);
+    }
+    await _verifySha256(file, info.sha256);
+    return file;
+  }
+
+  /// Пакет и подпись скачанного APK — СВОИ (метод `verify_apk`, `target=self`; Kotlin удаляет файл, если не так).
+  /// Любая ошибка вызова — «не прошёл»: проверка не должна молча превращаться в пропуск.
+  Future<bool> _verifyOwnApk(String path) async {
+    try {
+      final reply = await _platformChannel.invokeMethod<Object?>('verify_apk', {'path': path, 'target': 'self'});
+      return reply is Map && reply['ok'] == true;
+    } catch (e) {
+      if (kDebugMode) debugPrint('[Updater] verify_apk failed: $e');
+      try {
+        await File(path).delete();
+      } catch (_) {}
+      return false;
     }
   }
 
@@ -655,7 +768,6 @@ class UpdaterService {
       throw UpdateException(UpdateFailure.tooSmall, a: actualSize);
     }
     await _verifySha256(file, info.sha256);
-    await _verifyApkIsOurs(file);
 
     // v0.1.26: метка установки для post-update banner на Home.
     // Android install через PackageInstaller — юзер подтверждает вручную,
@@ -663,6 +775,11 @@ class UpdaterService {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt('update_last_installed_at', DateTime.now().millisecondsSinceEpoch);
     await prefs.setString('update_last_installed_version', info.version);
+
+    // T-027 (А2.7): до установщика — пакет и подпись файла: СВОИ (закрывает подмену файла на зеркале). Не наш — файл удалён, установки нет.
+    if (!await _verifyOwnApk(file.path)) {
+      throw const UpdateException(UpdateFailure.notOurFile);
+    }
 
     final result = await OpenFile.open(file.path, type: 'application/vnd.android.package-archive');
     if (result.type != ResultType.done) {
@@ -683,6 +800,7 @@ class UpdaterService {
     void Function(double progress)? onProgress,
     int expectedTotal = 0,
     void Function(int total)? onTotal,
+    bool Function()? isCancelled,
   }) async {
     // v0.1.104: [expectedTotal] — размер, который назвал прошлый источник: при смене источника
     // частичный файл больше не стирается, а докачивается, если размер у нового тот же (файлы
@@ -765,6 +883,7 @@ class UpdaterService {
         });
         try {
           await response.stream.map((chunk) {
+            if (isCancelled?.call() ?? false) throw const UpdateCancelled(); // T-027: «Отменить» на экране перехода
             received += chunk.length;
             windowBytes += chunk.length;
             if (totalSize > 0) onProgress?.call(received / totalSize);
@@ -794,7 +913,8 @@ class UpdaterService {
           }
         }
         return totalSize; // success
-      } on Exception {
+      } on Exception catch (e) {
+        if (e is UpdateCancelled) rethrow; // T-027: отмена не повод пробовать ещё раз
         // Обрыв стрима — сохраняем позицию, retry с Range.
         received = await file.exists() ? await file.length() : 0;
         // Almost nothing arrived: the source is being throttled, retrying it

@@ -15,6 +15,9 @@ object MigrationPrefs {
         MigrationPrefSpec("service-mode", MigrationPrefType.STRING),
         MigrationPrefSpec("update_mode", MigrationPrefType.INTEGER),
         MigrationPrefSpec("update_check_hour", MigrationPrefType.INTEGER),
+        // 06.12, решение 4 брифа T-027 (§12): как часто обновлять список каналов — человек не должен заметить перемены
+        MigrationPrefSpec("profile_refresh_mode", MigrationPrefType.INTEGER),
+        MigrationPrefSpec("profile_refresh_hour", MigrationPrefType.INTEGER),
         MigrationPrefSpec("pixellnet.welcome.shown", MigrationPrefType.BOOLEAN),
         MigrationPrefSpec("pixellnet.device.id_hash", MigrationPrefType.STRING),
         MigrationPrefSpec("pixellnet.trial.subscription_url", MigrationPrefType.HTTPS_URL),

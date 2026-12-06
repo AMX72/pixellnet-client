@@ -8,10 +8,52 @@ class PreferencesMigration with InfraLogger {
 
   static const versionKey = "preferences_version";
 
+  /// T-027 (А2.7, находка 1а, пункт «в»): ключи, которые НЕ стираются, даже если миграция настроек упала. Это идентификатор установки
+  /// (`install_id`), по которому сервер находит пробный период, и то, что нужно для ключа доступа и пробного периода: без них человек
+  /// получил бы второй пробный период (риск R-20) или потерял бы ссылку. Профили лежат в базе и очисткой настроек не затрагиваются.
+  static const protectedKeys = <String>{
+    "pixellnet.install_id",
+    "pixellnet.device.id_hash",
+    "pixellnet.welcome.shown",
+  };
+  static const protectedPrefixes = <String>["pixellnet.trial.", "pixellnet.referral."];
+
+  static bool isProtected(String key) => protectedKeys.contains(key) || protectedPrefixes.any(key.startsWith);
+
+  /// Сбой миграции в рабочем режиме: вместо `clear()` (стирал ВСЁ, включая `install_id` и пробную ссылку) стираем всё, кроме [isProtected].
+  /// Остальные настройки (регион, порты, режимы) вернутся к значениям по умолчанию — как и раньше.
+  static Future<void> clearKeepingIdentity(SharedPreferences prefs) async {
+    final keep = <String, Object>{};
+    for (final key in prefs.getKeys()) {
+      if (!isProtected(key)) continue;
+      final value = prefs.get(key);
+      if (value != null) keep[key] = value;
+    }
+    await prefs.clear();
+    for (final e in keep.entries) {
+      final v = e.value;
+      switch (v) {
+        case final String s:
+          await prefs.setString(e.key, s);
+        case final bool b:
+          await prefs.setBool(e.key, b);
+        case final int i:
+          await prefs.setInt(e.key, i);
+        case final double d:
+          await prefs.setDouble(e.key, d);
+        case final List<String> l:
+          await prefs.setStringList(e.key, l);
+      }
+    }
+  }
+
   Future<void> migrate() async {
     final currentVersion = sharedPreferences.getInt(versionKey) ?? 0;
 
-    final migrationSteps = [PreferencesVersion1Migration(sharedPreferences)];
+    final List<PreferencesMigrationStep> migrationSteps = [
+      PreferencesVersion1Migration(sharedPreferences),
+      PreferencesVersion2Migration(sharedPreferences),
+    ];
 
     if (currentVersion == migrationSteps.length) {
       loggy.debug("already using the latest version (v$currentVersion)");
@@ -27,6 +69,27 @@ class PreferencesMigration with InfraLogger {
     }
     stopWatch.stop();
     loggy.debug("migration took [${stopWatch.elapsedMilliseconds}]ms");
+  }
+}
+
+/// T-027 (А2.7, находка 1а, пункты «а» и «б»). Один раз при первом запуске мостового выпуска.
+///
+/// а) `debug_mode`: Kotlin при каждом `setup`/`start` записывает в `flutter.debug_mode` то, что передал Dart, а выпуски до 0.1.105 собирались
+///    в режиме разработки и передавали `true`. Рабочая сборка прочитала бы это `true` и оставила бы отладку: порт `pprof` на 127.0.0.1:6060,
+///    подробный журнал. Удаляем значение — Dart возьмёт по умолчанию `false` (Environment.prod) и сам перезапишет.
+/// б) уровень журнала ядра `debug`/`trace`: на таком уровне ядро пишет в журнал весь собранный конфиг каналов (ключи в открытом виде,
+///    hiddify-core `start.go:202-208`). Возвращаем `info`. Только `remove`/`setString` по значению любого типа: на неожиданном типе не падает.
+class PreferencesVersion2Migration extends PreferencesMigrationStep with InfraLogger {
+  PreferencesVersion2Migration(super.sharedPreferences);
+
+  @override
+  Future<void> migrate() async {
+    await sharedPreferences.remove("debug_mode");
+    final level = sharedPreferences.get("log-level");
+    if (level is String && (level == "debug" || level == "trace")) {
+      loggy.debug("changing log-level from [$level] to [info]");
+      await sharedPreferences.setString("log-level", "info");
+    }
   }
 }
 

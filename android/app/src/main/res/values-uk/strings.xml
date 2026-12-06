@@ -9,4 +9,5 @@
     <string name="update_channel_description">Хід завантаження нової версії</string>
     <string name="update_download_title">Завантажуємо PIXELLNET %1$s</string>
     <string name="update_download_connecting">Підключення…</string>
+    <string name="app_label_old">PIXELLNET (старий)</string>
 </resources>

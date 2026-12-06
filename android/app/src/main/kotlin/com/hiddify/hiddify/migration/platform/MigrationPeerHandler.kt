@@ -13,8 +13,6 @@ import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import com.hiddify.hiddify.BuildConfig
 import com.hiddify.hiddify.MainActivity
-import com.hiddify.hiddify.migration.ApkCheck
-import com.hiddify.hiddify.migration.ApkVerdict
 import com.hiddify.hiddify.migration.MigrationContract
 import com.hiddify.hiddify.migration.MigrationErrors
 import com.hiddify.hiddify.migration.PeerClient
@@ -27,9 +25,10 @@ import io.flutter.plugin.common.MethodChannel
 import java.util.concurrent.Executors
 
 /**
- * T-027, шаг 4 — платформенный канал нового приложения `com.hiddify.app/migration_peer` (имена методов — договор §5):
+ * T-027, шаг 4 — платформенный канал нового приложения `com.hiddify.app/migration` (договор §5):
  * `peer_status`, `peer_hello`, `peer_get_bundle`, `peer_ack` (звонки мосту) и три действия, которых в договоре нет:
- * `uninstall_peer` (окно удаления моста), `open_peer` (открыть мост), `verify_apk` (проверка скачанного файла обновления).
+ * `uninstall_peer` (окно удаления моста), `open_peer` (открыть мост). Проверка скачанного файла обновления — общая, у моста
+ * (`verify_apk`, канал `com.hiddify.app/platform`).
  *
  * Пакет моста и его отпечаток берутся ТОЛЬКО из сборки (BuildConfig.PEER_APP_ID / PEER_CERT_SHA256): Dart пакет не называет.
  * На устройстве не проверено: PackageManager, ContentResolver, окно удаления (шаг 7).
@@ -83,10 +82,6 @@ class MigrationPeerHandler : FlutterPlugin, MethodChannel.MethodCallHandler {
             }
             "open_peer" -> async(result) { openPeer(ctx) }
             "uninstall_peer" -> uninstallPeer(ctx, result)
-            "verify_apk" -> {
-                val path = call.argument<String>("path")
-                async(result) { verifyApk(ctx, path) }
-            }
             else -> result.notImplemented()
         }
     }
@@ -162,31 +157,14 @@ class MigrationPeerHandler : FlutterPlugin, MethodChannel.MethodCallHandler {
         true // не знаем — считаем, что стоит (не объявляем «удалено» наугад)
     }
 
-    // ------------------------------------------------------------------------ проверка скачанного APK (п. 8 §3.4)
-
-    /** Пакет файла = наш пакет; у файла один подписант, и это текущий подписант установленного приложения. */
-    private fun verifyApk(ctx: Context, path: String?): Map<String, Any?> {
-        if (path.isNullOrEmpty()) return ApkCheck.reply(ApkVerdict.NOT_READABLE)
-        val source = PackageManagerPeerSource(ctx.packageManager)
-        val archive = ArchiveApkSource.read(ctx.packageManager, path)
-        val verdict = ApkCheck.verdict(
-            archivePackage = archive?.packageName,
-            archiveSigners = archive?.signerSha256,
-            expectedPackage = ctx.packageName,
-            installedSigners = source.signerSha256(ctx.packageName),
-        )
-        return ApkCheck.reply(verdict)
-    }
-
     companion object {
         private const val TAG = "A/MigrationPeer"
 
         /**
-         * Канал НОВОГО приложения. Отдельное имя от `com.hiddify.app/migration` (там методы моста: publish_bundle,
-         * migration_state, tombstone_release): два плагина на одном имени канала перезаписывают друг друга.
-         * Имена методов `peer_*` — те же, что в договоре §5.
+         * Канал договора §5. В каждом режиме сборки на нём ровно один обработчик (MainActivity): у моста —
+         * BridgeMigrationHandler (publish_bundle, migration_state, tombstone_release), у нового приложения — этот (peer_*).
          */
-        const val CHANNEL = "com.hiddify.app/migration_peer"
+        const val CHANNEL = MigrationContract.CHANNEL
     }
 }
 

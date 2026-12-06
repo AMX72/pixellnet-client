@@ -26,6 +26,8 @@ import 'package:hiddify/features/chain/notifier/chain_profile_notifier.dart';
 import 'package:hiddify/features/log/data/log_data_providers.dart';
 import 'package:hiddify/features/migration/migration_autoconnect.dart';
 import 'package:hiddify/features/migration/migration_providers.dart';
+import 'package:hiddify/features/migration/bridge/bridge_bundle_sync.dart';
+import 'package:hiddify/features/migration/bridge/bridge_services.dart';
 import 'package:hiddify/features/profile/data/profile_data_providers.dart';
 import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
 import 'package:hiddify/features/proxy/active/active_proxy_notifier.dart';
@@ -66,8 +68,9 @@ Future<void> lazyBootstrap(WidgetsBinding widgetsBinding, Environment env, {List
     } catch (e, stackTrace) {
       Logger.bootstrap.error("preferences migration failed", e, stackTrace);
       if (env == Environment.dev) rethrow;
-      Logger.bootstrap.info("clearing preferences");
-      await container.read(sharedPreferencesProvider).requireValue.clear();
+      // T-027 (А2.7, «в»): не стираем ключ доступа и идентификатор установки (иначе второй пробный период, риск R-20)
+      Logger.bootstrap.info("clearing preferences, keeping the identity and the trial key");
+      await PreferencesMigration.clearKeepingIdentity(container.read(sharedPreferencesProvider).requireValue);
     }
   });
 
@@ -97,6 +100,13 @@ Future<void> lazyBootstrap(WidgetsBinding widgetsBinding, Environment env, {List
   Logger.bootstrap.info(appInfo.format());
 
   await _init("profile repository", () => container.read(profileRepositoryProvider.future));
+
+  // T-027 (А2.7): мост — «надгробие» или обычное приложение (читаем ДО первого экрана и до автоподключения); пакет передачи ключа —
+  // в файл при запуске и при каждом изменении профилей. В новом приложении и на ПК это пустые вызовы.
+  if (PlatformUtils.isAndroid) {
+    await _safeInit("bridge state", () => container.read(bridgeStateProvider.notifier).load(), timeout: 2000);
+    unawaited(BridgeBundleSync(container).start());
+  }
 
   await _init("translations", () => container.read(translationsProvider.future));
 
@@ -149,7 +159,8 @@ Future<void> lazyBootstrap(WidgetsBinding widgetsBinding, Environment env, {List
   // start the VPN once providers are ready and there is an active profile.
   if (PlatformUtils.isMobile) {
     final autoConnect = await AutoStartNotifier.isMobileAutoConnectEnabled();
-    if (autoConnect) {
+    // T-027: «надгробие» связь не поднимает (служба и сама откажется, но не гоняем зря)
+    if (autoConnect && !container.read(bridgeTombstoneProvider)) {
       Future.delayed(const Duration(milliseconds: 800), () async {
         try {
           // T-027 (п. 7 §3.4): автоподключение — только после завершения переноса ключа от моста (не дольше 30 с).

@@ -4,8 +4,10 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.Manifest
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
+import android.os.Bundle
 import android.util.Log
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.ActivityCompat
@@ -19,6 +21,8 @@ import com.hiddify.hiddify.constant.Alert
 import com.hiddify.hiddify.constant.ServiceMode
 import com.hiddify.hiddify.constant.Status
 import com.hiddify.hiddify.migration.platform.MigrationPeerHandler
+import com.hiddify.hiddify.migration.TombstoneLinks
+import com.hiddify.hiddify.migration.platform.BridgeRuntime
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import kotlinx.coroutines.Dispatchers
@@ -44,6 +48,33 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
     val serviceStatus = MutableLiveData(Status.Stopped)
     val serviceAlerts = MutableLiveData<ServiceEvent?>(null)
 
+    // T-027 (А2.7): в режиме «надгробие» ссылки pixellnet:// (и остальные наши схемы) уходят новому приложению явным Intent.
+    // Обычные ссылки мост обрабатывает сам. Возвращает true, если ссылка переслана (тогда экран не нужен).
+    private fun forwardLinkIfTombstone(i: Intent?): Boolean {
+        if (i == null) return false
+        val data = i.dataString
+        if (!TombstoneLinks.shouldForward(BridgeRuntime.isTombstone(this), i.action, data)) return false
+        return try {
+            startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(data)).setPackage(BuildConfig.PEER_APP_ID).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "forward to the new app failed: ${e.javaClass.simpleName}")
+            false // не вышло — остаётся экран «надгробия»: человек откроет новое приложение кнопкой
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (forwardLinkIfTombstone(intent)) finish()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        if (forwardLinkIfTombstone(intent)) return
+        super.onNewIntent(intent)
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         instance = this
@@ -52,8 +83,13 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
         flutterEngine.plugins.add(PlatformSettingsHandler())
         flutterEngine.plugins.add(EventHandler())
         flutterEngine.plugins.add(LogHandler())
-        // T-027, шаг 4: канал com.hiddify.app/migration — перенос ключа от моста, окно удаления моста, проверка APK обновления.
-        flutterEngine.plugins.add(MigrationPeerHandler())
+        // T-027: канал com.hiddify.app/migration. В каждом режиме сборки ровно один обработчик: у моста — его методы
+        // (publish_bundle, migration_state, tombstone_release…), у нового приложения — peer_* (звонки мосту, окно удаления).
+        if (BridgeRuntime.isBridgeMode()) {
+            flutterEngine.plugins.add(com.hiddify.hiddify.migration.platform.BridgeMigrationHandler())
+        } else {
+            flutterEngine.plugins.add(MigrationPeerHandler())
+        }
         // v0.1.102: спросить уведомления один раз при запуске, а не посреди первого подключения
         lifecycleScope.launch {
             delay(1500)
@@ -93,6 +129,11 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
 
     @SuppressLint("NewApi")
     fun startService() {
+        // T-027: «надгробие» — связь не запускаем, даже если Dart попросил
+        if (BridgeRuntime.isTombstone(this)) {
+            Log.w(TAG, "startService refused: the bridge is a tombstone")
+            return
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !ServiceNotification.checkPermission() &&
             !notificationsAskedBefore()
         ) {

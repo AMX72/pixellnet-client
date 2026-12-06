@@ -9,4 +9,5 @@
     <string name="update_channel_description">Yeni versiyanın endirilmə gedişi</string>
     <string name="update_download_title">PIXELLNET %1$s endirilir</string>
     <string name="update_download_connecting">Qoşulur…</string>
+    <string name="app_label_old">PIXELLNET (köhnə)</string>
 </resources>
