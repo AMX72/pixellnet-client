@@ -202,7 +202,7 @@ class _BridgeOfferPageState extends ConsumerState<BridgeOfferPage> with WidgetsB
           ..add(primary(t.ui.update.again, notifier.start))
           ..add(secondary(b.openSite, openSite))
           ..add(secondary(t.ui.prolong.support, openSupport))
-          ..add(Center(child: Text(b.supportHuman, style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant))))
+          // Строку «Отвечает живой человек» владелец убрал 06.12: её нет ни на экране, ни в переводах (держит bridge_texts_test)
           ..add(secondary(t.common.later, _close));
     }
 
