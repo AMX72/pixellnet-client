@@ -25,6 +25,7 @@ import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
 import 'package:hiddify/features/auto_start/notifier/auto_start_notifier.dart';
 import 'package:hiddify/features/background_guard/background_guard.dart';
 import 'package:hiddify/features/background_guard/channel_recheck.dart';
+import 'package:hiddify/features/migration/bridge/bridge_offer_banner.dart';
 import 'package:hiddify/features/profile/model/profile_entity.dart';
 import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
 import 'package:hiddify/features/profile/notifier/profile_notifier.dart';
@@ -121,6 +122,7 @@ class HomePage extends HookConsumerWidget {
               constraints: BoxConstraints(maxWidth: Platform.isWindows || Platform.isLinux || Platform.isMacOS ? 480 : 640),
               child: CustomScrollView(
                 slivers: [
+                  const SliverToBoxAdapter(child: BridgeOfferBanner()),
                   const SliverToBoxAdapter(child: _UpdateAvailableBanner()),
                   const SliverToBoxAdapter(child: _PostUpdateBanner()),
                   const SliverToBoxAdapter(child: BackgroundGuardBanner()),

@@ -45,12 +45,29 @@ permissions:
 jobs:
   plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      # T-027, шаг 3 (бриф §12, п. 5): тесты договора передачи ключа и моста — ВОРОТА сборки. Падают — сборок (job build) нет,
+      # потому что build ждёт plan. Kotlin без Android SDK: те же файлы, что компилирует приложение (android/contract-tests).
+      - name: Setup Java 17 (contract tests)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - name: Setup Gradle 8.7 (contract tests)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Kotlin contract tests (bridge, key provider, manifest) - gate
+        working-directory: android/contract-tests
+        run: gradle --console=plain test
 
       - name: Plan builds
         id: plan
@@ -155,6 +172,10 @@ jobs:
       # список языков, запасной английский, множественное число. Падает — сборки нет.
       - name: Translation tests (12 languages)
         run: flutter test test/core/localization
+
+      # T-027, шаг 3: договор передачи ключа и мост — Dart-часть тех же ворот (пакет, расписание К-2, путь установки, миграции настроек).
+      - name: Migration tests (key handover contract, bridge, preferences migration) - gate
+        run: flutter test test/features/migration test/core/preferences
 
       - name: Setup Go
         uses: actions/setup-go@v5

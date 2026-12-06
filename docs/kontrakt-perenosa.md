@@ -88,7 +88,7 @@ T-027, шаг 2 (А2.7 и А2.8 строятся на нём). Версия до
 2. `call(method, arg, extras)` переопределяется в трёхаргументном виде (работает на всех API; с API 29 система сама перенаправляет четырёхаргументный).
 3. Ответ — `Bundle` из словаря `MigrationDispatcher.handle`: булевы — `putBoolean`, числа — `putInt`, строки — `putString`. Аргументы `Bundle` → `Map` (`proto` и др.) — числа как `Int`.
 4. Файл пакета — `noBackupFilesDir/migration/bundle.json`, `MODE_PRIVATE`, запись атомарная (временный файл + переименование). Перед записью `publish_bundle` разбирает текст `MigrationBundle.parse(text, <свой applicationId>)`; не прошёл — файл не пишется.
-5. Манифест моста: `<provider android:name=".migration.MigrationProvider" android:authorities="${applicationId}.migration" android:exported="true" android:grantUriPermissions="false"/>` и `<queries><package android:name="${pixellnetPeerAppId}"/></queries>`.
+5. Манифест (**сделано в шаге 3**, один на оба режима сборки): `<provider android:name=".migration.platform.MigrationProvider" android:authorities="${applicationId}.migration" android:enabled="${pixellnetMigrationProviderEnabled}" android:exported="true" android:grantUriPermissions="false"/>` — включён только у моста (`pixellnetMode=bridge`), у нового приложения `enabled=false`; класс лежит в `migration/platform/` (ему нужен Android, поэтому не рядом с чистыми файлами); и `<queries>` с обоими пакетами пары: `<package android:name="${pixellnetQueryBridgeId}"/>`, `<package android:name="${pixellnetQueryAppId}"/>` (у пары β — с суффиксом `.mig`). Плюс `REQUEST_DELETE_PACKAGES` (удаление старого приложения).
 6. `ack`: записать `migrated_to`/`migrated_at`, остановить связь и ядро, ответить, **затем** завершить процесс (через ~0,5 с).
 
 Новое приложение (шаг 4):
@@ -225,6 +225,13 @@ T-027, шаг 2 (А2.7 и А2.8 строятся на нём). Версия до
 | `publish_bundle` | `json` — текст пакета от Dart; Kotlin разбирает `MigrationBundle.parse(text, <свой пакет>)` и пишет файл; ответ `ok` или код разбора |
 | `migration_state` | состояние: перешёл ли, куда и когда (для экрана «надгробие») |
 | `tombstone_release` | «Вернуться в старое»: снимает «надгробие» до удаления |
+| `peer_info` (с шага 3) | `installed`, `trusted` (подпись v3), `version_name` — слежение за появлением нового приложения |
+| `open_peer` (с шага 3) | открыть новое приложение (только если подпись наша) |
+| `uninstall_self` (с шага 3) | системное окно удаления СВОЕГО пакета (чужой пакет не принимается) |
+| `free_space` (с шага 3) | `path` → `free_bytes` (место под скачивание) |
+| `always_on_info`, `open_vpn_settings` (с шага 3) | риск Р-6: «Постоянная сеть» с блокировкой у моста; открыть экран сетевых подключений |
+
+Канал платформы (`com.hiddify.app/platform`, оба режима, шаг 3): `build_info` → `{mode, application_id, peer_app_id, version_name, app_label}`; `verify_apk {path, target: self|peer}` → `{ok, verdict, version_name, deleted}` — пакет и подпись скачанного файла по `getPackageArchiveInfo(…, GET_SIGNING_CERTIFICATES)`. Что ждём, зашито в сборку (`peer` — `PEER_APP_ID` и `PEER_CERT_SHA256`; `self` — свой пакет и своя подпись); из Dart приходит только выбор «self» или «peer». Не `ok` — файл удалён.
 
 Коды Kotlin → Dart на стороне нового приложения: пакет не стоит — `peer_not_installed`; подпись не та или провайдер чужой — `peer_untrusted`; провайдера нет — `peer_too_old`; мост ответил `SecurityException` (наш отпечаток им не принят) — `denied`; нет ответа вовремя — `timeout`; процесс моста недоступен (`DeadObjectException`, провайдер не найден после проверки) — `unavailable`; чужая версия вызовов — `proto_mismatch`; ответ не того вида — `bad_reply`.
 
@@ -295,7 +302,9 @@ cd android/contract-tests && gradle test
 | Значения не попадают в текст (`toString`, исключения) | обе стороны |
 | Отпечатки в `android/pixellnet-identities.properties` годятся для проверки, v2 ≠ v3; испорченный отпечаток не даёт запустить проверку | `PeerVerifierTest` |
 
-Итого на 29.11.2026: Kotlin — 237 проверок (`DartParityTest` 5, `MigrationBundleTest` 176, `MigrationDispatcherTest` 39, `PeerVerifierTest` 17), Dart — 227.
+Шаг 3 (06.12.2026) добавил проверки моста: `BridgeStateTest`, `BundleFileTest`, `BundleFallbackTest`, `BridgeBackendTest` (провайдер целиком: `ack` пишет состояние первым, потом останавливает ядро; сбой записи — `internal` и ядро не трогаем), `ApkVerificationTest`, `TombstoneLinksTest`, `ManifestAndProviderGuardTest` (манифест, Gradle, первая строка каждого входа провайдера, защита службы, метки значка) и Dart `test/features/migration/bridge/*` (пакет, расписание К-2, путь установки, режим сборки) и `test/core/preferences`. В «Build Android» они — ворота (job `plan` для Kotlin, шаг «Migration tests» для Dart).
+
+Итого на 29.11.2026 (до шага 3): Kotlin — 237 проверок (`DartParityTest` 5, `MigrationBundleTest` 176, `MigrationDispatcherTest` 39, `PeerVerifierTest` 17), Dart — 227.
 
 Что **не** проверено этими тестами: настоящий `PackageManager` и `ContentProvider` (`platform/PackageManagerPeerSource.kt` компилируется в основной сборке, на устройстве — шаг 7); видимость пакетов на Android 11+; MIUI. Тесты проекта переезда 7, 8, 15: на уровне логики покрыты, на устройстве — нет.
 

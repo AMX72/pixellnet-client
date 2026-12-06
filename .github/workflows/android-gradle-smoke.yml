@@ -120,7 +120,7 @@ jobs:
           check "pixellnet.peerCertSha256=$V3" id-bridge.txt
           check "pixellnet.signing=v2 (key.properties)" id-bridge.txt
           # T-027 шаг 3: метка моста на значке — строка-ресурс с переводами; оба приложения в <queries>; служба выдачи ключа включена
-          check "pixellnet.manifestLabel=@string/bridge_label" id-bridge.txt
+          check "pixellnet.manifestLabel=@string/app_label_old" id-bridge.txt
           check "pixellnet.queries=com.pixellnet.vpn,com.pxllnet.app" id-bridge.txt
           check "pixellnet.migrationProviderEnabled=true" id-bridge.txt
 

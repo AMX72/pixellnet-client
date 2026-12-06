@@ -331,6 +331,12 @@ class PlatformSettingsHandler : FlutterPlugin, MethodChannel.MethodCallHandler, 
                         "application_id" to BuildConfig.APPLICATION_ID,
                         "peer_app_id" to BuildConfig.PEER_APP_ID,
                         "version_name" to BuildConfig.VERSION_NAME,
+                        // Подпись значка так, как её показывает телефон (по языку телефона): в текстах `$oldName`
+                        "app_label" to (try {
+                            Application.packageManager.getApplicationLabel(Application.application.applicationInfo).toString()
+                        } catch (e: Exception) {
+                            ""
+                        }),
                     ),
                 )
             }

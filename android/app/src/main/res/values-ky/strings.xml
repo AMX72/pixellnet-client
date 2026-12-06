@@ -9,5 +9,5 @@
     <string name="update_channel_description">Жаңы нускасын жүктөп алуу жүрүшү</string>
     <string name="update_download_title">PIXELLNET %1$s жүктөлүүдө</string>
     <string name="update_download_connecting">Кошулууда…</string>
-    <string name="bridge_label">PIXELLNET (old)</string>
+    <string name="app_label_old">PIXELLNET (эски)</string>
 </resources>

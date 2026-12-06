@@ -12,6 +12,9 @@ import 'package:hiddify/features/about/widget/about_page.dart';
 import 'package:hiddify/features/developer/widget/developer_page.dart';
 import 'package:hiddify/features/home/widget/home_page.dart';
 import 'package:hiddify/features/intro/widget/intro_page.dart';
+import 'package:hiddify/features/migration/bridge/bridge_offer_page.dart';
+import 'package:hiddify/features/migration/bridge/bridge_services.dart';
+import 'package:hiddify/features/migration/bridge/bridge_tombstone_page.dart';
 import 'package:hiddify/features/log/overview/logs_page.dart';
 import 'package:hiddify/features/per_app_proxy/overview/per_app_proxy_page.dart';
 import 'package:hiddify/features/profile/details/profile_details_page.dart';
@@ -67,8 +70,15 @@ class RoutingConfigNotifier extends _$RoutingConfigNotifier {
       showProfilesAction = ref.watch(hasAnyProfileProvider).value ?? false;
     }
     if (isMobileBreakpoint == null) return loadingConfig;
+    // T-027 (А2.7): состояние «надгробие» моста меняется — конфиг маршрутов пересчитывается и человека уводят на один экран.
+    ref.watch(bridgeTombstoneProvider);
     return RoutingConfig(
       redirect: (context, state) {
+        // «Надгробие»: любой путь (в том числе ссылка pixellnet:// — её уже переслал Kotlin) ведёт на один экран; сняли — домой.
+        if (ref.read(bridgeTombstoneProvider)) {
+          return state.matchedLocation == '/tombstone' ? null : '/tombstone';
+        }
+        if (state.matchedLocation == '/tombstone') return '/home';
         // fix path-parameters for deep link
         String? url;
         if (LinkParser.protocols.contains(state.uri.scheme)) {
@@ -316,6 +326,9 @@ class RoutingConfigNotifier extends _$RoutingConfigNotifier {
           ],
         ),
         GoRoute(name: 'intro', path: '/intro', builder: (_, _) => const IntroPage()),
+        // T-027 (А2.7): экран перехода на новое приложение и «надгробие» (только мост показывает их; в новом приложении путей не открывают)
+        GoRoute(name: 'bridgeOffer', path: '/bridge-offer', builder: (_, _) => const BridgeOfferPage()),
+        GoRoute(name: 'tombstone', path: '/tombstone', builder: (_, _) => const BridgeTombstonePage()),
       ],
     );
   }

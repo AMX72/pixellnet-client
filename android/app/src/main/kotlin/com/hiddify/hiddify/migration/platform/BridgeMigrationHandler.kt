@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.StatFs
+import android.provider.Settings
 import android.util.Log
 import com.hiddify.hiddify.BuildConfig
 import com.hiddify.hiddify.migration.ApkFacts
@@ -119,6 +120,27 @@ class BridgeMigrationHandler : FlutterPlugin, MethodChannel.MethodCallHandler {
                 try {
                     val intent = Intent(Intent.ACTION_DELETE, Uri.parse("package:" + ctx.packageName)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     ctx.startActivity(intent)
+                    ok()
+                } catch (e: Exception) {
+                    err(MigrationErrors.UNAVAILABLE)
+                }
+            }
+
+            // Р-6 (проект переезда §5): у моста включена «Постоянная сеть» — после «надгробия» служба не поднимется, и при включённой
+            // блокировке Android не пустит в интернет совсем. Читаем настройки системы; не прочиталось — «не включена».
+            // blocking = мост назначен «постоянной сетью» и блокировка не выключена явно ("0"); неизвестное считаем включённой.
+            "always_on_info" -> runIo(result) {
+                val cr = ctx.contentResolver
+                val app = try { Settings.Secure.getString(cr, "always_on_vpn_app") } catch (e: Exception) { null }
+                val lockdown = try { Settings.Secure.getString(cr, "always_on_vpn_lockdown") } catch (e: Exception) { null }
+                val ours = app != null && app == ctx.packageName
+                ok("always_on" to ours, "blocking" to (ours && lockdown != "0"))
+            }
+
+            // Открыть системный экран сетевых подключений (там «Постоянная сеть» выключается у приложения).
+            "open_vpn_settings" -> runIo(result) {
+                try {
+                    ctx.startActivity(Intent(Settings.ACTION_VPN_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                     ok()
                 } catch (e: Exception) {
                     err(MigrationErrors.UNAVAILABLE)

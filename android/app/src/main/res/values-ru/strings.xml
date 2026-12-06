@@ -9,5 +9,5 @@
     <string name="update_channel_description">Прогресс скачивания новой версии</string>
     <string name="update_download_title">Скачиваем PIXELLNET %1$s</string>
     <string name="update_download_connecting">Подключаемся...</string>
-    <string name="bridge_label">PIXELLNET (старое)</string>
+    <string name="app_label_old">PIXELLNET (старое)</string>
 </resources>

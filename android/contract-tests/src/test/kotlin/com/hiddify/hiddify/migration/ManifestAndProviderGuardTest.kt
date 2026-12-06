@@ -81,7 +81,7 @@ class ManifestAndProviderGuardTest {
         assertTrue(
             Regex("""labelFromResource\s*=\s*pixellnetMode\s*==\s*'bridge'\s*&&\s*!pixellnetIdSuffixValue\s*&&\s*!project\.findProperty\('pixellnetLabel'\)""").containsMatchIn(gradle),
         )
-        assertTrue(gradle.contains("labelFromResource ? '@string/bridge_label' : pixellnetLabelValue"))
+        assertTrue(gradle.contains("labelFromResource ? '@string/app_label_old' : pixellnetLabelValue"))
     }
 
     // ------------------------------------------------------------ исходник провайдера: правила договора 2.5
@@ -149,7 +149,9 @@ class ManifestAndProviderGuardTest {
     fun `channel - the bridge handler answers every method of the contract and is registered only in the bridge mode`() {
         val handler = src("migration/platform/BridgeMigrationHandler.kt")
         for (m in listOf("CH_PUBLISH_BUNDLE", "CH_MIGRATION_STATE", "CH_TOMBSTONE_RELEASE")) assertTrue(handler.contains("MigrationContract.$m"), m)
-        for (m in listOf("peer_info", "open_peer", "uninstall_self", "free_space")) assertTrue(handler.contains("\"$m\""), m)
+        for (m in listOf("peer_info", "open_peer", "uninstall_self", "free_space", "always_on_info", "open_vpn_settings")) {
+            assertTrue(handler.contains("\"$m\""), m)
+        }
         assertTrue(handler.contains("BridgeRuntime.isBridgeMode()"))
         val main = src("MainActivity.kt")
         assertTrue(main.substringAfter("if (BridgeRuntime.isBridgeMode()) {").substringBefore("}").contains("BridgeMigrationHandler()"))
@@ -173,26 +175,38 @@ class ManifestAndProviderGuardTest {
     // ------------------------------------------------------------ метка на значке
 
     @Test
-    fun `label - bridge_label exists in the default and in all 11 language folders, no Russian in the English one`() {
-        val langs = listOf("ru", "kk", "ky", "uk", "be", "az", "hy", "ka", "tg", "tk", "uz")
-        val folders = listOf("values") + langs.map { "values-$it" }
-        val re = Regex("""<string name="bridge_label">([^<]*)</string>""")
-        val labels = folders.associateWith { d ->
+    fun `label - app_label_old is in the default and in all 11 language folders, English by default, native words per language`() {
+        // подписи значка из чистовика мастера слов (06.12, ключ app_label_old); ждут «да» владельца — при смене правят и здесь
+        val expected = mapOf(
+            "values" to "PIXELLNET (old)",
+            "values-ru" to "PIXELLNET (старое)",
+            "values-kk" to "PIXELLNET (ескі)",
+            "values-ky" to "PIXELLNET (эски)",
+            "values-uk" to "PIXELLNET (старий)",
+            "values-be" to "PIXELLNET (старая)",
+            "values-az" to "PIXELLNET (köhnə)",
+            "values-hy" to "PIXELLNET (հին)",
+            "values-ka" to "PIXELLNET (ძველი)",
+            "values-tg" to "PIXELLNET (кӯҳна)",
+            "values-tk" to "PIXELLNET (köne)",
+            "values-uz" to "PIXELLNET (eski)",
+        )
+        val re = Regex("""<string name="app_label_old">([^<]*)</string>""")
+        for ((d, want) in expected) {
             val f = File(res, "$d/strings.xml")
             assertTrue(f.isFile, "$d/strings.xml")
-            re.find(f.readText(Charsets.UTF_8))?.groupValues?.get(1) ?: error("нет bridge_label в $d")
+            val got = re.find(f.readText(Charsets.UTF_8))?.groupValues?.get(1) ?: error("нет app_label_old в $d")
+            assertEquals(want, got, d)
+            assertTrue(got.startsWith("PIXELLNET (") && got.endsWith(")"), d)
         }
-        assertEquals("PIXELLNET (старое)", labels["values-ru"])
-        assertFalse(Regex("[А-Яа-яЁё]").containsMatchIn(labels["values"]!!), "у английской системы на значке не должно быть русского")
-        // пока не переведено — английская строка, не русская (решение психолога текстов, 06.12)
-        for (d in folders.filter { it != "values-ru" }) assertFalse(Regex("[А-Яа-яЁё]").containsMatchIn(labels[d]!!), d)
-        for ((d, t) in labels) assertTrue(t.startsWith("PIXELLNET"), "$d: имя приложения PIXELLNET в метке моста")
+        // у английской и «запасной» системы на значке не должно быть русского слова
+        assertFalse(Regex("[А-Яа-яЁё]").containsMatchIn(expected["values"]!!))
     }
 
     @Test
     fun `label - the Russian label in the resources is the one the CI expects`() {
         val ids = Properties().apply { File(System.getProperty("identities.file")).reader(Charsets.UTF_8).use { load(it) } }
-        val ru = Regex("""<string name="bridge_label">([^<]*)</string>""").find(File(res, "values-ru/strings.xml").readText(Charsets.UTF_8))!!.groupValues[1]
+        val ru = Regex("""<string name="app_label_old">([^<]*)</string>""").find(File(res, "values-ru/strings.xml").readText(Charsets.UTF_8))!!.groupValues[1]
         assertEquals(ids.getProperty("bridge.label"), ru)
     }
 }

@@ -9,5 +9,5 @@
     <string name="update_channel_description">ახალი ვერსიის ჩამოტვირთვის პროგრესი</string>
     <string name="update_download_title">იტვირთება PIXELLNET %1$s</string>
     <string name="update_download_connecting">მიმდინარეობს დაკავშირება…</string>
-    <string name="bridge_label">PIXELLNET (old)</string>
+    <string name="app_label_old">PIXELLNET (ძველი)</string>
 </resources>

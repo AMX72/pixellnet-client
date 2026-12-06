@@ -57,12 +57,12 @@ def modeLabel = identities.getProperty("${pixellnetMode}.label")
 // Метка: явная pixellnetLabel (CI для .core5) или метка режима; у пробной копии с суффиксом — с « β».
 def pixellnetLabelValue = project.findProperty('pixellnetLabel')?.toString() ?:
         (pixellnetIdSuffixValue ? "${modeLabel} β" : modeLabel)
-// Метка на значке (android:label). У МОСТА без суффикса и без явной метки — строка-ресурс @string/bridge_label с переводами
+// Метка на значке (android:label). У МОСТА без суффикса и без явной метки — строка-ресурс @string/app_label_old с переводами
 // (res/values/strings.xml — английский, values-ru, values-<язык>): у человека с английской или казахской системой на значке
 // не должно быть русского слова «старое» (психолог текстов, 06.12). У пробных копий (суффикс, явная метка) и у нового
 // приложения — одна строка на всех языках: это тестовые сборки и имя PXLLNET, которое не переводится.
 def labelFromResource = pixellnetMode == 'bridge' && !pixellnetIdSuffixValue && !project.findProperty('pixellnetLabel')
-def pixellnetManifestLabel = labelFromResource ? '@string/bridge_label' : pixellnetLabelValue
+def pixellnetManifestLabel = labelFromResource ? '@string/app_label_old' : pixellnetLabelValue
 def peerApplicationId = identities.getProperty("${peerMode}.package") + pixellnetIdSuffixValue
 // <queries> в манифесте: оба пакета пары (у β — с суффиксом), каждый ровно один раз.
 def queryBridgeId = identities.getProperty("bridge.package") + pixellnetIdSuffixValue

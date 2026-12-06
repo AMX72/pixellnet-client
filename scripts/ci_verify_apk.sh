@@ -56,7 +56,7 @@ for apk in "${apks[@]}"; do
   vcode=$(printf '%s\n' "$badging" | sed -n "s/^package: .*versionCode='\([^']*\)'.*/\1/p" | sed -n 1p)
   vname=$(printf '%s\n' "$badging" | sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p" | sed -n 1p)
   label=$(printf '%s\n' "$badging" | sed -n "s/^application-label:'\(.*\)'$/\1/p" | sed -n 1p)
-  # T-027: у моста метка — строка-ресурс с переводами (@string/bridge_label): aapt2 печатает основную `application-label:'…'`
+  # T-027: у моста метка — строка-ресурс с переводами (@string/app_label_old): aapt2 печатает основную `application-label:'…'`
   # (английская) и по строке на язык `application-label-ru:'…'`. Ожидаемая метка может быть любой из них.
   all_labels=$(printf '%s\n' "$badging" | sed -n "s/^application-label\(-[A-Za-z0-9_-]*\)\{0,1\}:'\(.*\)'$/\2/p")
   echo "  пакет: $pkg; versionCode=$vcode; versionName=$vname; метка: '$label'"
