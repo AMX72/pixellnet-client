@@ -40,13 +40,16 @@ def read_properties(path):
 
 
 def read_variant_file(path=VARIANT_FILE):
-    cfg = {"variant": "legacy", "publish": "live"}
+    cfg = {"variant": "legacy", "publish": "hold"}
     if os.path.isfile(path):
         cfg.update(read_properties(path))
     if cfg["variant"] not in KINDS:
         raise SystemExit("android-release-variant: variant=%r, ожидалось одно из %s" % (cfg["variant"], KINDS))
-    if cfg["publish"] not in ("live", "hold"):
-        raise SystemExit("android-release-variant: publish=%r, ожидалось live или hold" % cfg["publish"])
+    if cfg["publish"] == "live":
+        raise SystemExit("android-release-variant: publish=live больше нет — по умолчанию выпуск идёт «на склад» (hold); "
+                         "записать latest.json сразу — только явно publish=now")
+    if cfg["publish"] not in ("hold", "now"):
+        raise SystemExit("android-release-variant: publish=%r, ожидалось hold или now" % cfg["publish"])
     return cfg
 
 
@@ -97,8 +100,8 @@ def plan(env, variant_cfg, identities):
 
     def pair():
         return [
-            entry("bridge", ".mig", False, "live", identities),
-            entry("app", ".mig", False, "live", identities),
+            entry("bridge", ".mig", False, "hold", identities),
+            entry("app", ".mig", False, "hold", identities),
         ]
 
     if event == "workflow_dispatch" and dispatch_variant != "auto":
@@ -106,16 +109,16 @@ def plan(env, variant_cfg, identities):
             return pair()
         if dispatch_variant not in ("bridge", "app"):
             raise SystemExit("INPUT_VARIANT=%r не понят" % dispatch_variant)
-        return [entry(dispatch_variant, ".mig" if side_by_side else "", False, "live", identities)]
+        return [entry(dispatch_variant, ".mig" if side_by_side else "", False, "hold", identities)]
     if is_tag:
         return [entry(file_kind, "", True, publish, identities)]
     if ref.startswith("refs/heads/rc/"):
-        return [entry(file_kind if file_kind != "legacy" else "bridge", "", False, "live", identities)]
+        return [entry(file_kind if file_kind != "legacy" else "bridge", "", False, "hold", identities)]
     if ref.startswith("refs/heads/feat/") and PAIR_BRANCH.match(name):
         return pair()
     if ref.startswith("refs/heads/feat/") or side_by_side:
-        return [entry("legacy", ".core5", False, "live", identities)]
-    return [entry("legacy", "", False, "live", identities)]
+        return [entry("legacy", ".core5", False, "hold", identities)]
+    return [entry("legacy", "", False, "hold", identities)]
 
 
 def main():
