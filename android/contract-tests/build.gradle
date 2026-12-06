@@ -47,6 +47,15 @@ test {
     systemProperty 'kotlin.dir', file('../app/src/main/kotlin/com/hiddify/hiddify').absolutePath
     systemProperty 'app.gradle', file('../app/build.gradle').absolutePath
     systemProperty 'res.dir', file('../app/src/main/res').absolutePath
+    // Тесты читают эти файлы как текст (манифест, Gradle, исходники службы и Application, ресурсы, эталоны). Gradle об этом не знает,
+    // поэтому без объявления правка, например, Application.kt оставляла бы тесты «UP-TO-DATE» и они не запускались бы (нашла мутация).
+    inputs.file('../app/src/main/AndroidManifest.xml')
+    inputs.file('../app/build.gradle')
+    inputs.file('../pixellnet-identities.properties')
+    inputs.dir('../app/src/main/kotlin')
+    inputs.dir('../app/src/main/res')
+    inputs.dir('../../test/fixtures/migration')
+    inputs.file('../../lib/features/migration/migration_contract.dart')
     testLogging {
         events 'failed', 'skipped'
         exceptionFormat 'full'
