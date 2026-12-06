@@ -177,6 +177,11 @@ jobs:
       - name: Migration tests (key handover contract, bridge, preferences migration) - gate
         run: flutter test test/features/migration test/core/preferences
 
+      # T-027, шаг 4: новое приложение — приём ключа от моста (экраны, порядок запуска, связь /api/trial/link, обновлятор
+      # android_app, User-Agent). Этим тестам нужен сгенерированный код, поэтому они здесь, а не в «Migration contract tests».
+      - name: New app tests (key import screens, start order, trial link, updater section, user agent) - gate
+        run: flutter test test/features/migration_ui test/features/trial test/features/updater test/core/user_agent_test.dart
+
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
