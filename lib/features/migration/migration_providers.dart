@@ -138,8 +138,9 @@ class RepoMigrationProfiles implements MigrationProfiles {
   }
 }
 
-/// Раздельное подключение (решение 3): режим включаем, только если у человека в новом приложении он ещё «выключен»;
-/// списки пакетов добавляем как «выбрано вручную».
+/// Раздельное подключение переносится как есть (решение 3 брифа, решение владельца 06.12 по R-10): списки пакетов
+/// добавляются как «выбрано вручную», режим из пакета (`exclude` и `include`) включается сразу, без подтверждения — если у
+/// человека в новом приложении режим ещё «выключен» (собственный выбор в новом приложении не затираем).
 class AppPerAppWriter implements MigrationPerAppWriter {
   AppPerAppWriter(this._ref);
 
@@ -147,9 +148,9 @@ class AppPerAppWriter implements MigrationPerAppWriter {
 
   @override
   Future<void> apply(MigrationPerApp perApp) async {
-    // R-10: режим `include` молча не включаем (списки при этом переносятся) — см. `MigrationPolicy.perAppModeToEnable`.
     final mode = switch (MigrationPolicy.perAppModeToEnable(perApp.mode)) {
       'exclude' => PerAppProxyMode.exclude,
+      'include' => PerAppProxyMode.include,
       _ => PerAppProxyMode.off,
     };
     if (perApp.include.isNotEmpty || perApp.exclude.isNotEmpty) {

@@ -81,11 +81,12 @@ void main() {
   });
 
   group('раздельное подключение (R-10)', () {
-    test('включается сразу только «эти приложения — мимо»; «только эти — через защиту» молча не включается', () {
+    test('решение владельца 06.12: режим из пакета включается сразу — и «эти — мимо», и «только эти — через защиту»', () {
       expect(MigrationPolicy.perAppModeToEnable('exclude'), 'exclude');
-      expect(MigrationPolicy.perAppModeToEnable('include'), isNull);
+      expect(MigrationPolicy.perAppModeToEnable('include'), 'include');
       expect(MigrationPolicy.perAppModeToEnable('off'), isNull);
       expect(MigrationPolicy.perAppModeToEnable('что-то'), isNull);
+      expect(MigrationPolicy.perAppModeToEnable('INCLUDE'), isNull, reason: 'незнакомая запись режима ничего не включает');
     });
   });
 

@@ -877,4 +877,63 @@ void main() {
       expect(rig.profiles.urls, isEmpty, reason: 'профиль появляется только из ссылки или от сервера');
     });
   });
+
+  group('раздельное подключение — как есть, сразу (решение владельца 06.12 по R-10)', () {
+    test('include («только эти — через защиту») передаётся писателю как есть: режим и список', () async {
+      final peer = FakePeer(
+        bundleReplies: [
+          bundleOk(bundleJson(perApp: {'mode': 'include', 'include': ['org.telegram.messenger', 'com.whatsapp'], 'exclude': <String>[]})),
+        ],
+      );
+      final rig = await _Rig.make(peer: peer);
+      await rig.importer.run();
+      expect(rig.perApp.applied, hasLength(1));
+      expect(rig.perApp.applied.single.mode, 'include');
+      expect(rig.perApp.applied.single.include, ['org.telegram.messenger', 'com.whatsapp']);
+    });
+
+    test('exclude передаётся как раньше', () async {
+      final peer = FakePeer(
+        bundleReplies: [
+          bundleOk(bundleJson(perApp: {'mode': 'exclude', 'include': <String>[], 'exclude': ['ru.ozon.app.android']})),
+        ],
+      );
+      final rig = await _Rig.make(peer: peer);
+      await rig.importer.run();
+      expect(rig.perApp.applied.single.mode, 'exclude');
+      expect(rig.perApp.applied.single.exclude, ['ru.ozon.app.android']);
+    });
+
+    test('предел списка — ровно 1000 имён принимается', () async {
+      final names = [for (var i = 0; i < 1000; i++) 'com.app.n$i'];
+      final peer = FakePeer(bundleReplies: [bundleOk(bundleJson(perApp: {'mode': 'include', 'include': names, 'exclude': <String>[]}))]);
+      final rig = await _Rig.make(peer: peer);
+      expect(await rig.importer.run(), isA<MigrationImported>());
+      expect(rig.perApp.applied.single.include, hasLength(1000));
+    });
+
+    Future<void> expectWholeBundleRejected(Object? perApp, {String label = ''}) async {
+      final peer = FakePeer(bundleReplies: [bundleOk(bundleJson(perApp: perApp))]);
+      final rig = await _Rig.make(peer: peer);
+      final out = await rig.importer.run();
+      expect(out, isA<MigrationFailed>(), reason: label);
+      expect((out as MigrationFailed).code, 'bad_per_app', reason: label);
+      expect(out.retryable, isFalse, reason: label);
+      // пакет отвергнут ЦЕЛИКОМ: ни раздельного подключения, ни ключа, ни личности; ack мосту не уходит, мост работает как раньше
+      expect(rig.perApp.applied, isEmpty, reason: label);
+      expect(rig.profiles.urls, isEmpty, reason: label);
+      expect(rig.prefs.getString('pixellnet.install_id'), isNull, reason: label);
+      expect(rig.flags.done, isFalse, reason: label);
+      expect(peer.calls, ['status', 'hello', 'get_bundle'], reason: label);
+    }
+
+    test('битый список отвергает весь пакет: имя не по формату', () => expectWholeBundleRejected({'mode': 'include', 'include': ['Ozon app'], 'exclude': <String>[]}, label: 'пробел'));
+    test('битый список: имя из одного сегмента', () => expectWholeBundleRejected({'mode': 'exclude', 'include': <String>[], 'exclude': ['ozon']}, label: 'одно слово'));
+    test('битый список: слишком длинное имя', () => expectWholeBundleRejected({'mode': 'exclude', 'include': <String>[], 'exclude': ['a.${'b' * 260}']}, label: '260 знаков'));
+    test('битый список: элемент не строка', () => expectWholeBundleRejected({'mode': 'exclude', 'include': <Object>[5], 'exclude': <String>[]}, label: 'число'));
+    test('битый список: 1001 имя', () => expectWholeBundleRejected({'mode': 'include', 'include': [for (var i = 0; i < 1001; i++) 'com.app.n$i'], 'exclude': <String>[]}, label: '1001'));
+    test('битый список: список не массив', () => expectWholeBundleRejected({'mode': 'include', 'include': 'a.b', 'exclude': <String>[]}, label: 'строка'));
+    test('битый режим', () => expectWholeBundleRejected({'mode': 'all', 'include': <String>[], 'exclude': <String>[]}, label: 'all'));
+    test('per_app — не объект', () => expectWholeBundleRejected(['a.b'], label: 'массив'));
+  });
 }

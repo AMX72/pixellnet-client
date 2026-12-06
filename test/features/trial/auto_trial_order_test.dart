@@ -193,6 +193,19 @@ void main() {
     expect(rig.trial.linkCalls, 0);
   });
 
+  test('битое раздельное подключение в пакете: пакет отвергнут целиком, но запуск и связь не страдают (пробный идёт как обычно, К-7а)', () async {
+    final rig = await _rig(
+      peer: (log) => FakePeer(
+        bundleReplies: [bundleOk(bundleJson(perApp: {'mode': 'include', 'include': ['Ozon app'], 'exclude': <String>[]}))],
+      ),
+    );
+    final info = await rig.autoTrial;
+    expect(info, isNotNull, reason: 'ворота открылись, ничего не зависло');
+    expect(rig.trial.obtainCalls, 1);
+    expect(rig.trial.linkCalls, 0, reason: 'перенесено ничего не было');
+    expect(rig.profiles.urls.where((u) => u == subA), isEmpty);
+  });
+
   test('профиль из моста ещё докачивается: пробный не создаётся (иначе их будет два)', () async {
     final rig = await _rig(peer: (log) => FakePeer(), profiles: FakeProfiles(failing: {subA}));
     final result = await rig.autoTrial;
