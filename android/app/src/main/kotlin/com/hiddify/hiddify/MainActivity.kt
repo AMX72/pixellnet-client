@@ -18,6 +18,7 @@ import com.hiddify.hiddify.bg.ServiceNotification
 import com.hiddify.hiddify.constant.Alert
 import com.hiddify.hiddify.constant.ServiceMode
 import com.hiddify.hiddify.constant.Status
+import com.hiddify.hiddify.migration.platform.MigrationPeerHandler
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import kotlinx.coroutines.Dispatchers
@@ -51,6 +52,8 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
         flutterEngine.plugins.add(PlatformSettingsHandler())
         flutterEngine.plugins.add(EventHandler())
         flutterEngine.plugins.add(LogHandler())
+        // T-027, шаг 4: канал com.hiddify.app/migration — перенос ключа от моста, окно удаления моста, проверка APK обновления.
+        flutterEngine.plugins.add(MigrationPeerHandler())
         // v0.1.102: спросить уведомления один раз при запуске, а не посреди первого подключения
         lifecycleScope.launch {
             delay(1500)
