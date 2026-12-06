@@ -5,6 +5,8 @@
     {"key": "service-mode", "type": "string"},
     {"key": "update_mode", "type": "int"},
     {"key": "update_check_hour", "type": "int"},
+    {"key": "profile_refresh_mode", "type": "int"},
+    {"key": "profile_refresh_hour", "type": "int"},
     {"key": "pixellnet.welcome.shown", "type": "bool"},
     {"key": "pixellnet.device.id_hash", "type": "string"},
     {"key": "pixellnet.trial.subscription_url", "type": "https_url"},

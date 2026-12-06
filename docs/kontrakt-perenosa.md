@@ -165,6 +165,7 @@ T-027, шаг 2 (А2.7 и А2.8 строятся на нём). Версия до
 |---|---|
 | `region`, `service-mode` | строка |
 | `update_mode`, `update_check_hour` | целое |
+| `profile_refresh_mode`, `profile_refresh_hour` | целое (с 06.12: решение 4 брифа T-027, как часто обновлять список каналов) |
 | `pixellnet.welcome.shown` | булево |
 | `pixellnet.device.id_hash` | строка |
 | `pixellnet.trial.subscription_url` | ссылка по правилу 3.4 |
