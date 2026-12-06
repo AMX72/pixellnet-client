@@ -7,6 +7,9 @@ import 'package:crypto/crypto.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:hiddify/features/migration/migration_policy.dart';
+import 'package:hiddify/features/updater/android_manifest_section.dart';
+import 'package:hiddify/features/updater/apk_verifier.dart';
 import 'package:hiddify/gen/translations.g.dart' show Translations;
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:http/http.dart' as http;
@@ -24,7 +27,7 @@ class InstallPermissionDeniedException implements Exception {
 }
 
 /// Причина сбоя обновления. Экран выбирает по ней текст на языке приложения (`UpdateException.present`).
-enum UpdateFailure { checksum, sizeMismatch, tooSmall, installerFailed, timeout, otherFile, partial, unpackFailed }
+enum UpdateFailure { checksum, sizeMismatch, tooSmall, installerFailed, timeout, otherFile, partial, unpackFailed, notOurs }
 
 class UpdateException implements Exception {
   const UpdateException(this.kind, {this.a, this.b, this.detail});
@@ -46,6 +49,7 @@ class UpdateException implements Exception {
         UpdateFailure.otherFile => t.ui.update.errOtherFile(length: a ?? 0, expected: b ?? 0),
         UpdateFailure.partial => t.ui.update.errPartial(actual: a ?? 0, total: b ?? 0),
         UpdateFailure.unpackFailed => t.ui.update.errUnpack(message: detail ?? ''),
+        UpdateFailure.notOurs => t.ui.update.errChecksum, // файл не прошёл проверку (пакет или подпись не наши)
       };
 
   @override
@@ -287,6 +291,7 @@ class UpdaterService {
     //   return rolloutInfo;
     // }
 
+    final newApp = Platform.isAndroid && MigrationPolicy.isNewAppPackage((await PackageInfo.fromPlatform()).packageName);
     try {
       // v0.1.18: /releases/latest возвращает ТОЛЬКО что запушенный тег,
       // build которого может ещё не завершиться (нет assets). Итерируемся
@@ -326,7 +331,9 @@ class UpdaterService {
         } else {
           for (final asset in assets) {
             final name = asset['name'] as String;
-            if (name.contains('arm64') && name.endsWith('.apk')) {
+            // T-027: новое приложение берёт только свои файлы (`pxllnet-*`), прежние сборки — только прежние:
+            // иначе «обновление» поставило бы другое приложение рядом.
+            if (name.contains('arm64') && name.endsWith('.apk') && name.startsWith('pxllnet-') == newApp) {
               url = asset['browser_download_url'] as String;
               break;
             }
@@ -396,21 +403,34 @@ class UpdaterService {
           .timeout(const Duration(seconds: 8));
       if (response.statusCode != 200) return (reachable: false, info: null);
       final data = jsonDecode(response.body) as Map<String, dynamic>;
-      final version = (data['version'] as String).replaceFirst('v', '');
+      final packageInfo = await PackageInfo.fromPlatform();
 
       final Map<String, dynamic>? entry;
       final String ghAsset;
+      final String version;
       if (Platform.isWindows) {
+        version = (data['version'] as String).replaceFirst('v', '');
         entry = (data['windows'] as Map<String, dynamic>?)?['zip'] as Map<String, dynamic>?;
         ghAsset = 'pixellnet-windows-x64-$version.zip';
       } else {
+        // T-027: новое приложение читает секцию `android_app` (и только свой пакет), остальные — `android`, как раньше.
         final abi = await _androidAbi();
-        entry = (data['android'] as Map<String, dynamic>?)?[abi.key] as Map<String, dynamic>?;
-        ghAsset = 'pixellnet-$version-app-${abi.ghName}-release.apk';
+        final pick = AndroidManifestPick.from(
+          data,
+          ownPackage: packageInfo.packageName,
+          abiKey: abi.key,
+          abiGithubName: abi.ghName,
+        );
+        if (pick == null) {
+          // У нового приложения манифест виден, но своей секции в нём нет — это «обновлений нет», а не повод идти в GitHub.
+          return (reachable: MigrationPolicy.isNewAppPackage(packageInfo.packageName), info: null);
+        }
+        version = pick.version;
+        entry = {'file': pick.file, 'sha256': pick.sha256};
+        ghAsset = pick.githubAsset;
       }
       if (entry == null) return (reachable: false, info: null);
 
-      final packageInfo = await PackageInfo.fromPlatform();
       final current = Version.parse(packageInfo.version.split('+').first);
       if (Version.parse(version) <= current) return (reachable: true, info: null);
 
@@ -448,6 +468,24 @@ class UpdaterService {
       await file.delete();
       throw const UpdateException(UpdateFailure.checksum);
     }
+  }
+
+  /// T-027: новое приложение перед установкой сверяет у скачанного файла имя пакета и подпись со своими
+  /// (проект переезда §3.3 п. 3). Не сошлось или проверить не удалось — файл удаляется, установщик не открывается.
+  Future<void> _verifyApkIsOurs(File file) async {
+    if (!Platform.isAndroid) return;
+    final newApp = MigrationPolicy.isNewAppPackage((await PackageInfo.fromPlatform()).packageName);
+    await ensureApkIsOurs(file, newApp: newApp, verifier: ApkVerifier());
+  }
+
+  /// Само решение вынесено для теста: не наш файл или проверить не удалось — файл удаляется, ошибка `notOurs`.
+  @visibleForTesting
+  static Future<void> ensureApkIsOurs(File file, {required bool newApp, required ApkVerifier verifier}) async {
+    if (!newApp) return;
+    final verdict = await verifier.verify(file.path);
+    if (verdict == ApkVerdict.ok) return;
+    if (file.existsSync()) await file.delete();
+    throw UpdateException(UpdateFailure.notOurs, detail: verdict.name);
   }
 
   /// Maps the device's preferred ABI to latest.json keys / GitHub asset names.
@@ -617,6 +655,7 @@ class UpdaterService {
       throw UpdateException(UpdateFailure.tooSmall, a: actualSize);
     }
     await _verifySha256(file, info.sha256);
+    await _verifyApkIsOurs(file);
 
     // v0.1.26: метка установки для post-update banner на Home.
     // Android install через PackageInstaller — юзер подтверждает вручную,
