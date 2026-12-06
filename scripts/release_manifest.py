@@ -19,7 +19,10 @@ MIN_TOP_VERSION (0.1.106), иначе клиенты 0.1.104/0.1.105 перес�
 указатель текущего снимка каждой секции, список замороженных секций, журнал. Манифест всегда собирается из текущих снимков.
 
 Команды:
-    publish --kind legacy|bridge|app --version X.Y.Z [--hold] [--no-windows] [--force] [--allow-downgrade]
+    publish --kind legacy|bridge|app --version X.Y.Z [--now] [--no-windows] [--force] [--allow-downgrade]
+                              по умолчанию — «на склад» (hold): снимки и файлы сохранены, latest.json и ссылки НЕ тронуты;
+                              записать сразу — только явным --now; потом включить: activate. --hold оставлен для совместимости
+                              (то же, что по умолчанию); --hold вместе с --now — ошибка
     activate <секция|all> <версия>        сделать снимок текущим (для held-выпуска; all = все секции этой версии)
     rollback <секция> [<версия>|previous|none]   откат ОДНОЙ секции (none — только android_app: снять новое приложение)
     migration [--enabled true|false] [--min-bridge-version X] [--remind-from ДАТА | --remind-in-days N | --remind-clear]
@@ -450,6 +453,8 @@ def check_publish_rules(st, kind, ver, allow_downgrade=False, no_windows=False):
 def cmd_publish(a):
     root, sd = args_paths(a)
     ver = a.version
+    if a.now and a.hold:
+        die("--hold и --now вместе: противоречие (по умолчанию и так «на склад»; записать сразу — только --now)")
     with Locked(sd):
         st = load_state(root, sd)
         check_publish_rules(st, a.kind, ver, a.allow_downgrade, a.no_windows)
@@ -467,7 +472,8 @@ def cmd_publish(a):
                     "Если так и задумано — --force" % (ver, sec))
             st["sections"][sec][ver] = {"version": ver, "kind": kind, "saved_at": now(), "data": data}
             say("  snapshot %s %s (%s): %s" % (sec, ver, kind, ", ".join(e["file"] for e in file_entries(data))))
-        if a.hold:
+        if not a.now:
+            # по умолчанию безусловно «на склад»: любой тег, любая ветка, любая команда без явного --now
             log(st, "stage", sections=sorted(new), version=ver, kind=a.kind)
             save_state(st, sd)
             say("  HOLD: файлы и снимки сохранены, latest.json и ссылки НЕ тронуты. Включить: activate all %s" % ver)
@@ -674,7 +680,8 @@ def build_parser():
     p = sub.add_parser("publish")
     p.add_argument("--kind", required=True, choices=["legacy", "bridge", "app"])
     p.add_argument("--version", required=True)
-    p.add_argument("--hold", action="store_true")
+    p.add_argument("--now", action="store_true", help="сразу записать latest.json и ссылки (по умолчанию — «на склад»)")
+    p.add_argument("--hold", action="store_true", help="«на склад» (это и так по умолчанию; оставлено для совместимости)")
     p.add_argument("--no-windows", action="store_true")
     p.add_argument("--force", action="store_true")
     p.add_argument("--allow-downgrade", action="store_true")

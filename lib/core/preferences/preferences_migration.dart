@@ -78,7 +78,9 @@ class PreferencesMigration with InfraLogger {
 ///    в режиме разработки и передавали `true`. Рабочая сборка прочитала бы это `true` и оставила бы отладку: порт `pprof` на 127.0.0.1:6060,
 ///    подробный журнал. Удаляем значение — Dart возьмёт по умолчанию `false` (Environment.prod) и сам перезапишет.
 /// б) уровень журнала ядра `debug`/`trace`: на таком уровне ядро пишет в журнал весь собранный конфиг каналов (ключи в открытом виде,
-///    hiddify-core `start.go:202-208`). Возвращаем `info`. Только `remove`/`setString` по значению любого типа: на неожиданном типе не падает.
+///    hiddify-core `start.go:202-208`). Возвращаем `warn` — умолчание проекта (ревью безопасности Р-6: `info` пишет строку на каждое
+///    соединение с адресом назначения). Подробность для поддержки — только через включаемый человеком режим отладки.
+///    Только `remove`/`setString` по значению любого типа: на неожиданном типе не падает.
 class PreferencesVersion2Migration extends PreferencesMigrationStep with InfraLogger {
   PreferencesVersion2Migration(super.sharedPreferences);
 
@@ -87,8 +89,8 @@ class PreferencesVersion2Migration extends PreferencesMigrationStep with InfraLo
     await sharedPreferences.remove("debug_mode");
     final level = sharedPreferences.get("log-level");
     if (level is String && (level == "debug" || level == "trace")) {
-      loggy.debug("changing log-level from [$level] to [info]");
-      await sharedPreferences.setString("log-level", "info");
+      loggy.debug("changing log-level from [$level] to [warn]");
+      await sharedPreferences.setString("log-level", "warn");
     }
   }
 }

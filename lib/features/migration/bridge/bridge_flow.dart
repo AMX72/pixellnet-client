@@ -99,9 +99,13 @@ final class BridgePeer {
 
 @immutable
 final class ApkCheck {
-  const ApkCheck({required this.ok, this.verdict = ''});
+  const ApkCheck({required this.ok, this.verdict = '', this.versionName});
   final bool ok;
   final String verdict;
+
+  /// `versionName` из самого файла (по данным системы). Должна совпасть с версией в `latest.json`: иначе это не тот файл
+  /// (например, настоящий, но старый — откат на прежний выпуск с нашей же подписью).
+  final String? versionName;
 }
 
 /// Всё, что нужно потоку от телефона.
@@ -261,22 +265,31 @@ class BridgeFlow extends StateNotifier<BridgeFlowState> {
       return;
     }
 
-    // 5. ПРОВЕРКА ФАЙЛА до установщика: пакет и подпись. Не прошёл — установщик не открывается никогда.
-    final ApkCheck check;
-    try {
-      check = await platform.verifyApk(path);
-    } catch (_) {
-      await _safeDelete(path);
-      _emit(const BridgeFlowState(BridgeStep.failed, failure: BridgeFailure.badFile));
-      return;
-    }
-    if (!check.ok) {
-      await _safeDelete(path); // Kotlin уже удалил; повторное удаление безвредно
+    // 5. ПРОВЕРКА ФАЙЛА до установщика: пакет, подпись и версия. Не прошёл — установщик не открывается никогда.
+    if (!await _fileIsOurs(path)) {
       _emit(const BridgeFlowState(BridgeStep.failed, failure: BridgeFailure.badFile));
       return;
     }
     _verifiedPath = path;
     _emit(const BridgeFlowState(BridgeStep.ready));
+  }
+
+  /// Пакет и подпись файла — наши (проверяет Kotlin по `getPackageArchiveInfo`), и версия внутри файла равна версии в `latest.json`
+  /// (ревью безопасности Р-3: без этого настоящий, но старый файл с нашей подписью прошёл бы как «новое приложение»).
+  /// Любая ошибка — «не наш»; плохой файл удаляется (Kotlin удаляет сам, здесь повторно на случай ошибки вызова).
+  Future<bool> _fileIsOurs(String path) async {
+    final ApkCheck check;
+    try {
+      check = await platform.verifyApk(path);
+    } catch (_) {
+      await _safeDelete(path);
+      return false;
+    }
+    if (!check.ok || check.versionName != offer.version) {
+      await _safeDelete(path);
+      return false;
+    }
+    return true;
   }
 
   /// «Установить» на экране П8 (и «Установить снова» на П9): открываем системное окно и следим за пакетом.
@@ -286,6 +299,13 @@ class BridgeFlow extends StateNotifier<BridgeFlowState> {
       // файла нет (удалили, очистили память): начинаем с начала, это безопасно
       _verifiedPath = null;
       return start();
+    }
+    // Ревью безопасности Р-3: между «файл проверен» и нажатием «Установить» проходят минуты (человек читает предупреждение).
+    // Проверяем ЕЩЁ РАЗ, прямо перед окном установки: подменённый за это время файл установщик не увидит.
+    if (!await _fileIsOurs(path)) {
+      _verifiedPath = null;
+      _emit(const BridgeFlowState(BridgeStep.failed, failure: BridgeFailure.badFile));
+      return;
     }
     final launched = await platform.launchInstaller(path);
     if (!launched) {

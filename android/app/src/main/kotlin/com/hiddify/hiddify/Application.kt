@@ -23,6 +23,10 @@ class Application : Application() {
     override fun onCreate() {
         super.onCreate()
 
+        // T-027, ревью безопасности Р-5: сохранённый `flutter.debug_mode` стираем ДО всего остального — службу связи может поднять
+        // не Dart, и она передала бы ядру отладку из прежних выпусков (pprof, весь конфиг в журнале). Один раз, по метке.
+        com.hiddify.hiddify.migration.platform.DebugModeResetRunner.run(this)
+
         Seq.setContext(this)
 
         registerReceiver(AppChangeReceiver(), IntentFilter().apply {

@@ -13,6 +13,9 @@ class _Phone implements BridgeFlowPlatform {
   int? free = 1000 * 1024 * 1024;
   bool verifyOk = true;
   bool verifyThrows = false;
+
+  /// Версия из самого файла (по данным системы); по умолчанию — та, что в `latest.json`.
+  String? verifyVersion = '0.1.107';
   bool launchOk = true;
   BridgePeer peerNow = const BridgePeer(installed: false, trusted: false);
   final files = <String>{};
@@ -39,7 +42,7 @@ class _Phone implements BridgeFlowPlatform {
     calls.add('verify');
     if (verifyThrows) throw StateError('boom');
     if (!verifyOk) files.remove(path); // Kotlin удаляет плохой файл
-    return ApkCheck(ok: verifyOk, verdict: verifyOk ? 'ok' : 'wrong_signature');
+    return ApkCheck(ok: verifyOk, verdict: verifyOk ? 'ok' : 'wrong_signature', versionName: verifyVersion);
   }
 
   @override
@@ -203,6 +206,17 @@ void main() {
       expect(r.flow.state, const BridgeFlowState(BridgeStep.failed, failure: BridgeFailure.download));
     });
 
+    test('Р-3: версия внутри файла не та, что в latest.json (настоящий, но старый файл) — не принимаем, установщик не открывается', () async {
+      for (final v in <String?>['0.1.100', '0.1.107-rc1', '', null]) {
+        final r = _make()..phone.verifyVersion = v;
+        await r.flow.start();
+        expect(r.flow.state, const BridgeFlowState(BridgeStep.failed, failure: BridgeFailure.badFile), reason: '$v');
+        await r.flow.install();
+        expect(r.phone.calls.where((c) => c == 'installer'), isEmpty, reason: '$v');
+        expect(r.phone.files, isEmpty, reason: 'плохой файл удалён: $v');
+      }
+    });
+
     test('«Отменить» во время скачивания возвращает на экран предложения; проверка файла и установщик не запускаются', () async {
       final r = _make();
       r.net.midway = r.flow.cancelDownload; // человек нажал «Отменить», когда качалось
@@ -253,6 +267,33 @@ void main() {
       expect(r.flow.state.step, BridgeStep.ready);
       return r;
     }
+
+    test('Р-3: перед окном установки файл проверяется ЕЩЁ РАЗ; подмена за время чтения предупреждения не доходит до установщика', () async {
+      final r = await ready();
+      expect(r.phone.calls, ['verify']);
+      r.phone.verifyOk = false; // между «файл проверен» и «Установить» файл подменили
+      await r.flow.install();
+      expect(r.flow.state, const BridgeFlowState(BridgeStep.failed, failure: BridgeFailure.badFile));
+      expect(r.phone.calls.where((c) => c == 'installer'), isEmpty);
+      expect(r.phone.files, isEmpty);
+    });
+
+    test('Р-3: вторая проверка идёт каждый раз — и при «Установить снова» после отмены', () async {
+      final r = await ready();
+      await r.flow.install();
+      await r.flow.onResumed();
+      expect(r.flow.state.step, BridgeStep.cancelled);
+      r.phone.verifyVersion = '0.1.100'; // пока человек думал, подсунули старый настоящий файл
+      await r.flow.install();
+      expect(r.flow.state.failure, BridgeFailure.badFile);
+      expect(r.phone.calls.where((c) => c == 'installer').length, 1, reason: 'второй раз установщик не открыт');
+    });
+
+    test('Р-3: проверка перед окном установки, а не вместо проверки после скачивания: порядок verify, verify, installer', () async {
+      final r = await ready();
+      await r.flow.install();
+      expect(r.phone.calls, ['verify', 'verify', 'installer']);
+    });
 
     test('окно установки открыто → пакет появился → «установлен», скачанный файл удалён', () async {
       final r = await ready();

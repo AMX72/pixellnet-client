@@ -15,8 +15,11 @@
 # Упал хост-зеркало — его манифест не трогаем (остаётся прежний, согласованный с его файлами).
 #
 # Использование:
-#   upload_release_to_server.sh [--hold] vX.Y.Z            выпуск (тег строго X.Y.Z: теги с дефисом, v0.1.106-rc1, не заливаются никогда)
-#   upload_release_to_server.sh activate <секция|all> <версия>   включить подготовленный (--hold) выпуск
+#   upload_release_to_server.sh [--hold|--publish-now] vX.Y.Z   выпуск (тег строго X.Y.Z: теги с дефисом, v0.1.106-rc1, не заливаются никогда)
+#       ПО УМОЛЧАНИЮ — «на склад» (hold), для любого тега и любой ветки: файлы на серверах и проверены, latest.json и ссылки latest-* НЕ
+#       тронуты. Сразу записать latest.json — только явно: маркер publish=now в android-kind.json релиза (CI берёт его из
+#       .github/android-release-variant тега), флаг --publish-now или PUBLISH_NOW=1 (в CI — галочка publish_now при ручном запуске).
+#   upload_release_to_server.sh activate <секция|all> <версия>   записать подготовленный (hold) выпуск в latest.json — только явной командой
 #   upload_release_to_server.sh rollback <секция> [<версия>|previous|none] [--force]   откат ОДНОЙ секции
 #   upload_release_to_server.sh migration [--enabled true|false] [--min-bridge-version X] [--remind-from ДАТА|--remind-in-days N|--remind-clear]
 #   upload_release_to_server.sh freeze|unfreeze <секция> | rotate | verify | show
@@ -28,7 +31,9 @@
 #   KEEP_LAST              по умолчанию 3 (версий в ротации; мост и файлы активных/откатных снимков не удаляются)
 #   MIRROR_HOSTS           зеркала через пробел, по умолчанию 178.236.254.45 (download.pixellnet.com, Aeza MSK)
 #   CLOUDFLARE_MASTER_KEY, CLOUDFLARE_EMAIL   необязательно, для очистки кэша
-#   HOLD=1                 как --hold: файлы на серверах, latest.json и ссылки не трогаем
+#   HOLD=1                 как --hold: файлы на серверах, latest.json и ссылки не трогаем (сильнее маркера now)
+#   PUBLISH_NOW=1          как --publish-now: сразу записать latest.json (вместе с HOLD=1/--hold — отказ: противоречие)
+#   MANUAL_RUN=1           ручной запуск (CI ставит при workflow_dispatch): маркер now в релизе просьбой не считается — нужна PUBLISH_NOW=1
 #   FORCE_REPLACE=1        разрешить перезаписать на сервере файл с тем же именем, но другим SHA-256 (по умолчанию — отказ)
 # Только для проверок (сухой прогон, сервер не нужен):
 #   DRY_RUN_DIR=<папка>    «серверы» — подпапки primary/www и mirror/www; ssh/scp/Cloudflare не вызываются
@@ -149,9 +154,14 @@ case "${1:-}" in
 esac
 
 # ---- выпуск ---------------------------------------------------------------------------------------------------------
-HOLD_FLAG="${HOLD:-}"
-if [ "${1:-}" = "--hold" ]; then HOLD_FLAG=1; shift; fi
-TAG="${1:?usage: $0 [--hold] vX.Y.Z | activate|rollback|migration|freeze|unfreeze|rotate|verify|show ...}"
+# Режим публикации — «на склад» (hold) ВСЕГДА, кроме явной просьбы записать latest.json сразу (см. шапку).
+HOLD_REQ="${HOLD:-}"; NOW_REQ="${PUBLISH_NOW:-}"
+while [ "${1:-}" = "--hold" ] || [ "${1:-}" = "--publish-now" ]; do
+  case "$1" in --hold) HOLD_REQ=1 ;; --publish-now) NOW_REQ=1 ;; esac
+  shift
+done
+[ -z "$HOLD_REQ" ] || [ -z "$NOW_REQ" ] || die "--hold (HOLD=1) и --publish-now (PUBLISH_NOW=1) вместе: противоречие; по умолчанию и так «на склад»"
+TAG="${1:?usage: $0 [--hold|--publish-now] vX.Y.Z | activate|rollback|migration|freeze|unfreeze|rotate|verify|show ...}"
 if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   die "тег '$TAG' не вида vX.Y.Z: предварительные теги (v0.1.106-rc1, -beta) на серверы не заливаем"
 fi
@@ -188,22 +198,39 @@ fetch_asset() { # <id> <name> -> $TMP/<name>
 }
 
 # Вид выпуска: android-kind.json кладёт CI вместе с APK (мост / новое приложение / как раньше).
-KIND="legacy"; MARKER_PUBLISH="live"
+KIND="legacy"; MARKER_PUBLISH="hold"      # нет маркера (тег на коде без нового CI) — тоже hold
 marker_id=$(awk -F'\t' '$2=="android-kind.json"{print $1}' "$TMP/assets.tsv" | head -1)
 if [ -n "$marker_id" ]; then
   fetch_asset "$marker_id" android-kind.json
   marker_out=$(python3 -c "
 import json
 d = json.load(open('$(pypath "$TMP")/android-kind.json', encoding='utf-8'))
-k = d.get('kind', 'legacy'); p = d.get('publish', 'live')
+k = d.get('kind', 'legacy'); p = d.get('publish', 'hold')
 assert k in ('legacy', 'bridge', 'app'), k
-assert p in ('live', 'hold'), p
+assert p in ('hold', 'now', 'live'), p   # live — устаревшее значение прежнего CI, ниже трактуется как hold
 print('KIND=%s; MARKER_PUBLISH=%s' % (k, p))
 ") || die "android-kind.json в релизе не разобран — не гадаем, какой это выпуск"
   eval "$marker_out"
 fi
-[ "$MARKER_PUBLISH" = "hold" ] && HOLD_FLAG=1
-echo "  kind=$KIND publish=$([ -n "$HOLD_FLAG" ] && echo hold || echo live)"
+if [ "$MARKER_PUBLISH" = "live" ]; then
+  echo "WARNING: в android-kind.json устаревшее publish=live: считаем hold (записать сразу — publish=now или --publish-now)" >&2
+  MARKER_PUBLISH="hold"
+fi
+HOLD_FLAG=1; PUBLISH_WHY="по умолчанию — на склад"
+if [ -n "$HOLD_REQ" ]; then
+  PUBLISH_WHY="явно: --hold / HOLD=1"
+elif [ -n "$NOW_REQ" ]; then
+  HOLD_FLAG=""; PUBLISH_WHY="явно: --publish-now / PUBLISH_NOW=1"
+elif [ "$MARKER_PUBLISH" = "now" ]; then
+  if [ -n "${MANUAL_RUN:-}" ]; then
+    PUBLISH_WHY="ручной запуск без publish_now: маркер publish=now не считается, нужна галочка"
+  else
+    HOLD_FLAG=""; PUBLISH_WHY="маркер publish=now в релизе"
+  fi
+elif [ -n "$marker_id" ]; then
+  PUBLISH_WHY="маркер publish=hold в релизе"
+fi
+echo "  kind=$KIND publish=$([ -n "$HOLD_FLAG" ] && echo hold || echo now) ($PUBLISH_WHY)"
 
 case "$KIND" in
   app) GH_PREFIX="pxllnet" ;;
@@ -311,7 +338,7 @@ done
 
 # ---- 3) манифест, ссылки, ротация — только там, где файлы на месте -------------------------------------------------------
 PUBLISH_ARGS=(publish --kind "$KIND" --version "$VER")
-[ -z "$HOLD_FLAG" ] || PUBLISH_ARGS+=(--hold)
+if [ -n "$HOLD_FLAG" ]; then PUBLISH_ARGS+=(--hold); else PUBLISH_ARGS+=(--now); fi
 [ -z "${FORCE_REPLACE:-}" ] || PUBLISH_ARGS+=(--force)
 for h in "${READY[@]}"; do
   echo "==> publish on $h ($KIND $VER$([ -n "$HOLD_FLAG" ] && echo ', HOLD'))"
@@ -328,4 +355,4 @@ if [ -n "$HOLD_FLAG" ]; then
 else
   purge_cf
 fi
-echo "==> done, $KIND v$VER $([ -n "$HOLD_FLAG" ] && echo 'staged (hold)' || echo 'live at https://pixellnet.com/download')"
+echo "==> done, $KIND v$VER $([ -n "$HOLD_FLAG" ] && echo 'staged (hold)' || echo 'published (latest.json updated), https://pixellnet.com/download')"

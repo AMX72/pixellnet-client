@@ -58,7 +58,8 @@ class ChannelBridgePlatform implements BridgeFlowPlatform {
   @override
   Future<ApkCheck> verifyApk(String path) async {
     final r = await _call(_platformChannel, 'verify_apk', {'path': path, 'target': 'peer'});
-    return ApkCheck(ok: r['ok'] == true, verdict: '${r['verdict'] ?? ''}');
+    final v = r['version_name'];
+    return ApkCheck(ok: r['ok'] == true, verdict: '${r['verdict'] ?? ''}', versionName: v is String ? v : null);
   }
 
   @override

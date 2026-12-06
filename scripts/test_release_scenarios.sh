@@ -4,7 +4,8 @@
 #
 # Сценарии: 1 обычный выпуск (как раньше) · 2 выпуск моста · 3 выпуск нового (подготовка --hold, включение) · 4 откат только
 # android_app · 5 откат только android · 6 защиты (заморозка, теги -rc, подмена файла) · 7 сервер, где уже лежит старый
-# latest.json (восстановление состояния) и порог версии 0.1.106.
+# latest.json (восстановление состояния) и порог версии 0.1.106 · 8 режим публикации: по умолчанию «на склад» (hold) для любого
+# тега и любой ветки, сразу в latest.json — только явно (маркер publish=now, --publish-now, галочка при ручном запуске, activate).
 # Запуск: bash scripts/test_release_scenarios.sh      Код выхода 0 = все проверки PASS.
 set -euo pipefail
 
@@ -18,9 +19,10 @@ export MIN_APK_BYTES=1000 KEEP_LAST=3 RELEASE_NOW=2026-12-10T12:00:00Z
 export DRY_RUN_DIR="$W/srv"
 FAILED=0
 
-mkassets() { # <каталог> <legacy|bridge|app> <версия> [publish]
-  local d="$1" kind="$2" ver="$3" pub="${4:-live}" pre=pixellnet abi
+mkassets() { # <каталог> <legacy|bridge|app> <версия> [publish в маркере: hold|now|…]  (у legacy без 4-го аргумента маркера нет, как у старого CI)
+  local d="$1" kind="$2" ver="$3" pub="${4-}" pre=pixellnet abi
   [ "$kind" = app ] && pre=pxllnet
+  if [ -z "$pub" ] && [ "$kind" != legacy ]; then pub=now; fi
   rm -rf "$d"; mkdir -p "$d"
   for abi in arm64-v8a armeabi-v7a x86_64; do
     { printf 'PK\003\004'; printf '%s %s %s ' "$kind" "$ver" "$abi"; head -c 1500 /dev/urandom; } > "$d/$pre-$ver-app-$abi-release.apk"
@@ -28,14 +30,14 @@ mkassets() { # <каталог> <legacy|bridge|app> <версия> [publish]
   { printf 'PK\003\004'; head -c 3000 /dev/urandom; } > "$d/$pre-$ver-app-release.apk"   # универсальный: не раздаём
   { printf 'PK\003\004'; printf 'win %s ' "$ver"; head -c 1500 /dev/urandom; } > "$d/pixellnet-windows-x64-$ver.zip"
   { printf 'MZ'; printf 'setup %s ' "$ver"; head -c 1500 /dev/urandom; } > "$d/pixellnet-setup-$ver.exe"
-  if [ "$kind" != legacy ]; then
+  if [ -n "$pub" ]; then
     printf '{"kind":"%s","package":"x","version":"%s","publish":"%s"}\n' "$kind" "$ver" "$pub" > "$d/android-kind.json"
   fi
 }
 
-release() { # <версия> <kind> [аргументы скрипта, например --hold]   (заново создаёт файлы релиза)
+release() { # <версия> <kind> [аргументы скрипта, например --hold]   (заново создаёт файлы релиза; PUB=<значение> — publish в маркере)
   local ver="$1" kind="$2"; shift 2
-  mkassets "$W/assets" "$kind" "$ver"
+  mkassets "$W/assets" "$kind" "$ver" "${PUB-}"
   echo "  \$ upload_release_to_server.sh $* v$ver   (kind=$kind)"
   ASSETS_DIR="$W/assets" bash "$UP" "$@" "v$ver" 2>&1 | sed 's/^/    | /'
 }
@@ -106,9 +108,27 @@ state() { # <primary|mirror>: снимки секций и заморозка и
 heading() { echo; echo "================ $* ================"; }
 sha_of() { python3 -I -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$(pypath "$DRY_RUN_DIR/primary/www/$1")"; }
 
+old_latest_json() { # <каталог www>: старый latest.json версии 0.1.105 (как писал прежний скрипт: без schema) и файлы под него
+  python3 -I -X utf8 - "$(pypath "$1")" <<'PY'
+import hashlib, json, os, sys
+D = sys.argv[1]
+def put(name, data):
+    open(os.path.join(D, name), "wb").write(data)
+    return {"file": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+m = {"version": "0.1.105", "published_at": "2026-11-27T11:58:00Z",
+     "android": {"arm64": put("pixellnet-0.1.105-arm64.apk", b"PK\x03\x04old-arm64" * 200),
+                 "armv7": put("pixellnet-0.1.105-armv7.apk", b"PK\x03\x04old-armv7" * 200),
+                 "x86_64": put("pixellnet-0.1.105-x86_64.apk", b"PK\x03\x04old-x86" * 200)},
+     "windows": {"zip": put("pxl-win-v0.1.105.zip", b"PK\x03\x04winzip" * 200),
+                 "setup": put("pixellnet-setup-0.1.105.exe", b"MZsetup" * 200)}}
+json.dump(m, open(os.path.join(D, "latest.json"), "w"), indent=2)
+print("  подготовлен старый latest.json версии 0.1.105 (как писал прежний скрипт)")
+PY
+}
+
 # ============================================================================================================================
 heading "1. ОБЫЧНЫЙ ВЫПУСК (как раньше): 0.1.102 … 0.1.105, ротация «хранить 3»"
-for v in 0.1.102 0.1.103 0.1.104 0.1.105; do release "$v" legacy | tail -4; done
+for v in 0.1.102 0.1.103 0.1.104 0.1.105; do release "$v" legacy --publish-now | tail -4; done
 show primary
 both "версия 0.1.105, секции только android и windows" "m['version']=='0.1.105' and 'android_app' not in m and 'migration' not in m and 'android' in m and 'windows' in m"
 both "android — формат старых клиентов: только ключи ABI" "abi_only('android') and set(m['android'])=={'arm64','armv7','x86_64'}"
@@ -118,7 +138,7 @@ both "ротация: 0.1.102 удалена, 0.1.103-0.1.105 на месте" "
 both "универсальный APK не раздаётся" "not any('app-release' in f for f in os.listdir(D))"
 
 # ============================================================================================================================
-heading "2. ВЫПУСК МОСТА 0.1.106 (kind=bridge, публикация сразу)"
+heading "2. ВЫПУСК МОСТА 0.1.106 (kind=bridge, в маркере релиза publish=now)"
 release 0.1.106 bridge | tail -6
 show primary
 state primary
@@ -237,6 +257,103 @@ mkassets "$W/assets" app 0.1.107 hold
 DRY_MIRRORS="" ASSETS_DIR="$W/assets" bash "$UP" v0.1.107 2>&1 | grep -E "kind=|HOLD|staged" | sed 's/^/    | /'
 chk primary "маркер hold: файлы нового приложения на сервере, манифест и ссылки не тронуты" "ex('pxllnet-0.1.107-arm64.apk') and m['version']=='0.1.106' and 'android_app' not in m and link('pixellnet-latest-arm64.apk')=='pixellnet-0.1.105-arm64.apk'"
 DRY_MIRRORS="" admin verify | tail -2
+
+# ============================================================================================================================
+heading "8. РЕЖИМ ПУБЛИКАЦИИ: по умолчанию «на склад» для любого тега; сразу в latest.json — только явно (решение 06.12.2026)"
+export DRY_RUN_DIR="$W/srv3"
+mkdir -p "$DRY_RUN_DIR/primary/www" "$DRY_RUN_DIR/mirror/www"
+old_latest_json "$DRY_RUN_DIR/primary/www"
+cp -a "$DRY_RUN_DIR/primary/www/." "$DRY_RUN_DIR/mirror/www/"
+CUR_SHA=$(sha_of latest.json)
+both "исходно: боевой старый latest.json 0.1.105 (без schema), на обоих хостах одинаковый" "m['version']=='0.1.105' and 'schema' not in m and sha('latest.json')=='$CUR_SHA'"
+
+untouched() { both "$1" "sha('latest.json')=='$CUR_SHA'"; }   # манифест не тронут: те же байты, что до выпуска
+published() { # <версия> <описание>: манифест записан, ссылка latest.apk на этой версии
+  CUR_SHA=$(sha_of latest.json)
+  both "$2" "m['version']=='$1' and m['schema']==2 and m['android']['arm64']['file']=='pixellnet-$1-arm64.apk' and link('pixellnet-latest-arm64.apk')=='pixellnet-$1-arm64.apk'"
+}
+on_servers() { both "$2" "ex('pixellnet-$1-arm64.apk') and ex('pxl-win-v$1.zip') and ex('pixellnet-setup-$1.exe')"; }
+said() { # <регулярка в выводе последнего запуска> <описание>
+  if grep -Eq "$1" "$W/last.txt"; then echo "  PASS $2"; else echo "  FAIL $2"; sed 's/^/      /' "$W/last.txt" | tail -5; FAILED=1; fi
+}
+lastlines() { grep -E "$1" "$W/last.txt" || true; }
+
+echo "-- 8.1 тег на main: код без нового CI, в релизе нет android-kind.json, флагов нет -> hold"
+release 0.1.201 legacy > "$W/last.txt"; lastlines "kind=|staged"
+said "kind=legacy publish=hold \(по умолчанию" "8.1 режим — hold «по умолчанию»"
+untouched "8.1 манифест latest.json не тронут (те же байты)"
+on_servers 0.1.201 "8.1 файлы 0.1.201 на обоих серверах, SHA-256 сверены"
+state primary | grep -E "android|windows" || true
+echo "-- 8.2 activate — запись (явной командой)"
+admin activate all 0.1.201 | tail -3
+published 0.1.201 "8.2 activate all 0.1.201: latest.json записан (schema 2), ссылка latest.apk -> 0.1.201"
+
+echo "-- 8.3 маркер publish=hold -> hold"
+PUB=hold release 0.1.202 legacy > "$W/last.txt"; lastlines "kind=|staged"
+said "publish=hold \(маркер publish=hold" "8.3 режим — hold по маркеру"
+untouched "8.3 манифест не тронут"
+
+echo "-- 8.4 маркер publish=now -> запись"
+PUB=now release 0.1.203 legacy > "$W/last.txt"; lastlines "kind=|done"
+said "publish=now \(маркер publish=now" "8.4 режим — now по маркеру"
+published 0.1.203 "8.4 маркер now: latest.json записан сразу, ссылки на 0.1.203"
+
+echo "-- 8.5 ручной запуск БЕЗ галочки (MANUAL_RUN=1) -> hold, даже если в релизе маркер now"
+MANUAL_RUN=1 PUB=now release 0.1.204 legacy > "$W/last.txt"; lastlines "kind=|staged"
+said "publish=hold \(ручной запуск без publish_now" "8.5 режим — hold: ручной запуск без галочки"
+untouched "8.5 манифест не тронут (остался 0.1.203)"
+on_servers 0.1.204 "8.5 файлы 0.1.204 на серверах (на складе)"
+
+echo "-- 8.6 ручной запуск С галочкой (MANUAL_RUN=1 PUBLISH_NOW=1) -> запись, даже если в релизе маркер hold"
+MANUAL_RUN=1 PUBLISH_NOW=1 PUB=hold release 0.1.205 legacy > "$W/last.txt"; lastlines "kind=|done"
+said "publish=now \(явно: --publish-now" "8.6 режим — now по галочке"
+published 0.1.205 "8.6 галочка: latest.json записан"
+
+echo "-- 8.7 флаг --publish-now при маркере hold -> запись"
+PUB=hold release 0.1.206 legacy --publish-now > "$W/last.txt"; lastlines "kind=|done"
+published 0.1.206 "8.7 --publish-now: latest.json записан"
+
+echo "-- 8.8 явное «не публиковать» сильнее маркера now: HOLD=1 и --hold"
+HOLD=1 PUB=now release 0.1.207 legacy > "$W/last.txt"; lastlines "kind=|staged"
+said "publish=hold \(явно: --hold" "8.8 HOLD=1 при маркере now -> hold"
+untouched "8.8 манифест не тронут (HOLD=1)"
+PUB=now release 0.1.208 legacy --hold > "$W/last.txt"; lastlines "kind=|staged"
+said "publish=hold \(явно: --hold" "8.8 --hold при маркере now -> hold"
+untouched "8.8 манифест не тронут (--hold)"
+
+echo "-- 8.9 противоречие: «не публиковать» и «публиковать сразу» вместе -> отказ ДО заливки"
+mkassets "$W/assets" legacy 0.1.209 now
+expect_fail "противоречие" env ASSETS_DIR="$W/assets" bash "$UP" --hold --publish-now v0.1.209
+expect_fail "противоречие" env ASSETS_DIR="$W/assets" HOLD=1 PUBLISH_NOW=1 bash "$UP" v0.1.209
+both "8.9 отказ ДО заливки: файлов 0.1.209 на серверах нет, манифест тот же" "not ex('pixellnet-0.1.209-arm64.apk') and sha('latest.json')=='$CUR_SHA'"
+
+echo "-- 8.10 устаревший маркер publish=live (старый CI) -> hold с предупреждением, не запись"
+PUB=live release 0.1.210 legacy > "$W/last.txt"; lastlines "WARNING|kind=|staged"
+said "устаревшее publish=live" "8.10 предупреждение про устаревшее live"
+said "publish=hold" "8.10 режим — hold"
+untouched "8.10 манифест не тронут"
+
+echo "-- 8.11 непонятное значение в маркере -> отказ (не гадаем)"
+mkassets "$W/assets" legacy 0.1.211 maybe
+expect_fail "не разобран" env ASSETS_DIR="$W/assets" bash "$UP" v0.1.211
+both "8.11 файлов 0.1.211 на серверах нет, манифест тот же" "not ex('pixellnet-0.1.211-arm64.apk') and sha('latest.json')=='$CUR_SHA'"
+
+echo "-- 8.12 RC-теги не выкладываются никогда: ни по умолчанию, ни с --publish-now, ни с галочкой"
+mkassets "$W/assets" legacy 0.1.212 now
+expect_fail "не вида vX.Y.Z" env ASSETS_DIR="$W/assets" bash "$UP" v0.1.212-rc1
+expect_fail "не вида vX.Y.Z" env ASSETS_DIR="$W/assets" bash "$UP" --publish-now v0.1.212-rc1
+expect_fail "не вида vX.Y.Z" env ASSETS_DIR="$W/assets" MANUAL_RUN=1 PUBLISH_NOW=1 bash "$UP" v0.1.212-rc1
+expect_fail "не вида vX.Y.Z" env ASSETS_DIR="$W/assets" bash "$UP" v0.1.212-beta
+both "8.12 файлов RC на серверах нет, манифест тот же" "not ex('pixellnet-0.1.212-arm64.apk') and sha('latest.json')=='$CUR_SHA'"
+
+echo "-- 8.13 сам инструмент manifest: publish без --now = hold; --hold вместе с --now — ошибка; --now записывает"
+RM="$ROOT/scripts/release_manifest.py"; WWW3="$(pypath "$DRY_RUN_DIR/primary/www")"
+python3 -X utf8 "$RM" --root "$WWW3" publish --kind legacy --version 0.1.210 2>&1 | sed 's/^/    | /'
+chk primary "8.13 publish без --now: манифест не тронут (hold)" "sha('latest.json')=='$CUR_SHA'"
+expect_fail "противоречие" python3 -X utf8 "$RM" --root "$WWW3" publish --kind legacy --version 0.1.210 --hold --now
+chk primary "8.13 после отказа манифест не тронут" "sha('latest.json')=='$CUR_SHA'"
+python3 -X utf8 "$RM" --root "$WWW3" publish --kind legacy --version 0.1.210 --now 2>&1 | sed 's/^/    | /'
+chk primary "8.13 publish --now: манифест записан" "m['version']=='0.1.210' and m['android']['arm64']['file']=='pixellnet-0.1.210-arm64.apk'"
 
 echo
 if [ "$FAILED" = 0 ]; then echo "ИТОГ: все проверки PASS"; else echo "ИТОГ: ЕСТЬ FAIL"; exit 1; fi
