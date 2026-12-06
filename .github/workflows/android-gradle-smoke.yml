@@ -49,6 +49,11 @@ jobs:
           distribution: 'zulu'
           java-version: '17'
 
+      # Сам скрипт проверки APK — на подставных apksigner и aapt2 (без SDK): когда он смотрит манифест пары, а когда нет
+      # (выпущенный 0.1.105 манифеста моста не имеет — его без пятого аргумента `manifest` не проверяем).
+      - name: ci_verify_apk.sh scenarios on stub tools (manifest checks only on request)
+        run: bash scripts/test_ci_verify_apk.sh
+
       # Скрипт проверки APK (scripts/ci_verify_apk.sh) — на настоящем выпущенном APK 0.1.105 (публичный релиз GitHub):
       # проверяет и сам скрипт (разбор вывода apksigner/aapt2), и то, что отпечаток v2 в android/pixellnet-identities.properties
       # — это ровно тот сертификат, которым подписано то, что стоит у людей (мост 0.1.106 встанет поверх только с ним).
