@@ -26,6 +26,7 @@ import androidx.core.app.NotificationManagerCompat
 import com.google.gson.Gson
 import com.google.gson.annotations.SerializedName
 import com.hiddify.hiddify.Application.Companion.packageManager
+import com.hiddify.hiddify.migration.platform.ApkInspector
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
@@ -81,6 +82,10 @@ class PlatformSettingsHandler : FlutterPlugin, MethodChannel.MethodCallHandler, 
             // 0.1.105: ANDROID_ID для device_id пробного периода (раньше был Build.ID —
             // одинаков у всех телефонов одной прошивки). Имя метода — ровно "getAndroidId".
             GetAndroidId("getAndroidId"),
+            // T-027: какой это режим сборки (мост или новое приложение) и кто второй в паре. Читается из BuildConfig.
+            BuildInfo("build_info"),
+            // T-027: проверка скачанного APK до установки: пакет и подпись. target = "self" (обновлятор) | "peer" (мост → новое).
+            VerifyApk("verify_apk"),
         }
 
         // MIUI: скрытая операция AppOps «Автозапуск» (видна как MIUIOP(10008)).
@@ -316,6 +321,43 @@ class PlatformSettingsHandler : FlutterPlugin, MethodChannel.MethodCallHandler, 
                     null
                 }
                 result.success(androidId)
+            }
+
+            // T-027 (А2.7): режим сборки из BuildConfig — Dart по нему решает, мост это или новое приложение.
+            Trigger.BuildInfo.method -> {
+                result.success(
+                    mapOf(
+                        "mode" to BuildConfig.PIXELLNET_MODE,
+                        "application_id" to BuildConfig.APPLICATION_ID,
+                        "peer_app_id" to BuildConfig.PEER_APP_ID,
+                        "version_name" to BuildConfig.VERSION_NAME,
+                    ),
+                )
+            }
+
+            // T-027 (А2.7): getPackageArchiveInfo(..., GET_SIGNING_CERTIFICATES) → пакет и подпись файла. Что ждём — зашито в сборку
+            // (target выбирает только «своё» или «второе приложение пары»). Не прошло — файл удаляется. Ответ: ok, verdict, version_name, deleted.
+            Trigger.VerifyApk.method -> {
+                val path = call.argument<String>("path")
+                val target = ApkInspector.Target.fromWire(call.argument<String>("target"))
+                if (path == null || target == null) {
+                    result.success(mapOf("ok" to false, "verdict" to "bad_arguments"))
+                } else {
+                    GlobalScope.launch {
+                        val reply = try {
+                            val r = ApkInspector.verifyAndDelete(activity?.applicationContext ?: Application.application, path, target)
+                            mapOf(
+                                "ok" to (r.verdict.wire == "ok"),
+                                "verdict" to r.verdict.wire,
+                                "version_name" to r.versionName,
+                                "deleted" to r.deleted,
+                            )
+                        } catch (e: Exception) {
+                            mapOf("ok" to false, "verdict" to "internal")
+                        }
+                        android.os.Handler(android.os.Looper.getMainLooper()).post { result.success(reply) }
+                    }
+                }
             }
 
             else -> result.notImplemented()

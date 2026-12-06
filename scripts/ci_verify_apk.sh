@@ -56,9 +56,41 @@ for apk in "${apks[@]}"; do
   vcode=$(printf '%s\n' "$badging" | sed -n "s/^package: .*versionCode='\([^']*\)'.*/\1/p" | sed -n 1p)
   vname=$(printf '%s\n' "$badging" | sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p" | sed -n 1p)
   label=$(printf '%s\n' "$badging" | sed -n "s/^application-label:'\(.*\)'$/\1/p" | sed -n 1p)
+  # T-027: у моста метка — строка-ресурс с переводами (@string/bridge_label): aapt2 печатает основную `application-label:'…'`
+  # (английская) и по строке на язык `application-label-ru:'…'`. Ожидаемая метка может быть любой из них.
+  all_labels=$(printf '%s\n' "$badging" | sed -n "s/^application-label\(-[A-Za-z0-9_-]*\)\{0,1\}:'\(.*\)'$/\2/p")
   echo "  пакет: $pkg; versionCode=$vcode; versionName=$vname; метка: '$label'"
+  echo "  все метки по языкам: $(printf '%s' "$all_labels" | tr '\n' '|')"
   [ "$pkg" = "$EXPECT_PACKAGE" ] || { echo "::error::$name: пакет '$pkg', ожидался '$EXPECT_PACKAGE'"; bad=1; }
-  [ "$label" = "$EXPECT_LABEL" ] || { echo "::error::$name: метка '$label', ожидалась '$EXPECT_LABEL'"; bad=1; }
+  if [ "$label" != "$EXPECT_LABEL" ] && ! printf '%s\n' "$all_labels" | grep -qxF -- "$EXPECT_LABEL"; then
+    echo "::error::$name: метка '$label', ожидалась '$EXPECT_LABEL' (ни основная, ни одна из языковых не совпала)"; bad=1
+  fi
+
+  # T-027, шаг 3: манифест пары. Оба приложения видят друг друга (<queries>), есть REQUEST_DELETE_PACKAGES, а служба выдачи
+  # ключа (MigrationProvider) включена у моста и выключена у нового приложения. Читаем `aapt2 dump xmltree`; если аапт не смог
+  # показать манифест — только предупреждение (формат вывода менялся между версиями build-tools), а не отказ.
+  tree=$("$AAPT2" dump xmltree --file AndroidManifest.xml "$apk" 2>/dev/null || "$AAPT2" dump xmltree "$apk" --file AndroidManifest.xml 2>/dev/null || true)
+  if [ -z "$tree" ]; then
+    echo "::warning::$name: aapt2 не показал AndroidManifest.xml — проверка <queries> и провайдера пропущена"
+  else
+    suffix="${EXPECT_PACKAGE#com.pixellnet.vpn}"; suffix="${suffix#com.pxllnet.app}"
+    printf '%s\n' "$tree" | grep -q 'android.permission.REQUEST_DELETE_PACKAGES' || { echo "::error::$name: нет разрешения REQUEST_DELETE_PACKAGES"; bad=1; }
+    printf '%s\n' "$tree" | grep -q "\"com.pixellnet.vpn$suffix\"" || { echo "::error::$name: в манифесте нет com.pixellnet.vpn$suffix (<queries>)"; bad=1; }
+    printf '%s\n' "$tree" | grep -q "\"com.pxllnet.app$suffix\"" || { echo "::error::$name: в манифесте нет com.pxllnet.app$suffix (<queries>)"; bad=1; }
+    block=$(printf '%s\n' "$tree" | grep -A10 'migration.platform.MigrationProvider' | head -14 || true)
+    echo "  провайдер выдачи ключа: $(printf '%s' "$block" | grep -c 'MigrationProvider') описание(й); строки enabled/exported: $(printf '%s\n' "$block" | grep -E 'enabled|exported' | sed 's/^ *//' | tr '\n' ' ')"
+    if [ "$CERT_KEY" = "bridge" ]; then
+      [ -n "$block" ] || { echo "::error::$name: у моста нет провайдера MigrationProvider"; bad=1; }
+      if printf '%s\n' "$block" | grep -E 'android:enabled' | grep -qE '=false|0x0$'; then
+        echo "::error::$name: у моста провайдер MigrationProvider ВЫКЛЮЧЕН"; bad=1
+      fi
+      printf '%s\n' "$block" | grep -E 'android:exported' | grep -qE '=true|0xffffffff' || { echo "::error::$name: у провайдера моста нет exported=true"; bad=1; }
+    else
+      if [ -n "$block" ] && ! printf '%s\n' "$block" | grep -E 'android:enabled' | grep -qE '=false|0x0$'; then
+        echo "::error::$name: у нового приложения провайдер MigrationProvider не выключен"; bad=1
+      fi
+    fi
+  fi
 done
 [ "$bad" = 0 ] || fail "проверка APK не прошла"
 echo "Проверка APK пройдена: ${#apks[@]} файл(ов), пакет $EXPECT_PACKAGE, ключ $CERT_KEY"

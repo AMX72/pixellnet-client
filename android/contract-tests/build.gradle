@@ -44,7 +44,7 @@ test {
     systemProperty 'identities.file', file('../pixellnet-identities.properties').absolutePath
     // Шаг 3 (мост): манифест, исходник провайдера и Gradle приложения читаются как текст — ворота на то, что их не испортили.
     systemProperty 'manifest.file', file('../app/src/main/AndroidManifest.xml').absolutePath
-    systemProperty 'provider.source', file('../app/src/main/kotlin/com/hiddify/hiddify/migration/platform/MigrationProvider.kt').absolutePath
+    systemProperty 'kotlin.dir', file('../app/src/main/kotlin/com/hiddify/hiddify').absolutePath
     systemProperty 'app.gradle', file('../app/build.gradle').absolutePath
     systemProperty 'res.dir', file('../app/src/main/res').absolutePath
     testLogging {

@@ -9,4 +9,5 @@
     <string name="update_channel_description">Yangi versiyani yuklab olish jarayoni</string>
     <string name="update_download_title">PIXELLNET %1$s yuklab olinmoqda</string>
     <string name="update_download_connecting">Ulanmoqda…</string>
+    <string name="bridge_label">PIXELLNET (old)</string>
 </resources>

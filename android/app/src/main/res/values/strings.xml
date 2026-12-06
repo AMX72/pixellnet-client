@@ -12,4 +12,7 @@
     <string name="update_channel_description">New version download progress</string>
     <string name="update_download_title">Downloading PIXELLNET %1$s</string>
     <string name="update_download_connecting">Connecting…</string>
+    <!-- Name under the icon of the BRIDGE build (the old app, T-027): android/app/build.gradle puts @string/bridge_label
+         into android:label for pixellnetMode=bridge. Language follows the phone. Other languages: English until translated. -->
+    <string name="bridge_label">PIXELLNET (old)</string>
 </resources>

@@ -57,7 +57,18 @@ def modeLabel = identities.getProperty("${pixellnetMode}.label")
 // Метка: явная pixellnetLabel (CI для .core5) или метка режима; у пробной копии с суффиксом — с « β».
 def pixellnetLabelValue = project.findProperty('pixellnetLabel')?.toString() ?:
         (pixellnetIdSuffixValue ? "${modeLabel} β" : modeLabel)
+// Метка на значке (android:label). У МОСТА без суффикса и без явной метки — строка-ресурс @string/bridge_label с переводами
+// (res/values/strings.xml — английский, values-ru, values-<язык>): у человека с английской или казахской системой на значке
+// не должно быть русского слова «старое» (психолог текстов, 06.12). У пробных копий (суффикс, явная метка) и у нового
+// приложения — одна строка на всех языках: это тестовые сборки и имя PXLLNET, которое не переводится.
+def labelFromResource = pixellnetMode == 'bridge' && !pixellnetIdSuffixValue && !project.findProperty('pixellnetLabel')
+def pixellnetManifestLabel = labelFromResource ? '@string/bridge_label' : pixellnetLabelValue
 def peerApplicationId = identities.getProperty("${peerMode}.package") + pixellnetIdSuffixValue
+// <queries> в манифесте: оба пакета пары (у β — с суффиксом), каждый ровно один раз.
+def queryBridgeId = identities.getProperty("bridge.package") + pixellnetIdSuffixValue
+def queryAppId = identities.getProperty("app.package") + pixellnetIdSuffixValue
+// Служба выдачи ключа (MigrationProvider) включена ТОЛЬКО в режиме моста.
+def migrationProviderEnabled = pixellnetMode == 'bridge' ? 'true' : 'false'
 def peerCertSha256 = identities.getProperty("${peerMode}.cert.sha256").replace(':', '').toLowerCase()
 
 // Ключ v2 (мост): android/key.properties + android/app/pixellnet.keystore, лежат в git (публичный, скомпрометирован;
@@ -138,9 +149,14 @@ android {
             applicationIdSuffix pixellnetIdSuffixValue
         }
         manifestPlaceholders += [
-                pixellnetLabel      : pixellnetLabelValue,
-                // Пакет второго приложения пары (для <queries> и проверок; у пробной копии — с тем же суффиксом).
+                pixellnetLabel      : pixellnetManifestLabel,
+                // Пакет второго приложения пары (для проверок; у пробной копии — с тем же суффиксом).
                 pixellnetPeerAppId  : peerApplicationId,
+                // <queries>: оба пакета пары, у β с суффиксом (T-027: оба приложения должны видеть друг друга)
+                pixellnetQueryBridgeId : queryBridgeId,
+                pixellnetQueryAppId    : queryAppId,
+                // android:enabled у <provider ...MigrationProvider>: true — мост, false — новое приложение
+                pixellnetMigrationProviderEnabled : migrationProviderEnabled,
         ]
         // Для кода моста и нового приложения (А2.7/А2.8): кто я и кого проверять при передаче ключа.
         buildConfigField 'String', 'PIXELLNET_MODE', "\"${pixellnetMode}\""
@@ -234,7 +250,10 @@ tasks.register('pixellnetIdentity') {
         println "pixellnet.mode=${pixellnetMode}"
         println "pixellnet.applicationId=${modeApplicationId}${pixellnetIdSuffixValue}"
         println "pixellnet.label=${pixellnetLabelValue}"
+        println "pixellnet.manifestLabel=${pixellnetManifestLabel}"
         println "pixellnet.peerAppId=${peerApplicationId}"
+        println "pixellnet.queries=${queryBridgeId},${queryAppId}"
+        println "pixellnet.migrationProviderEnabled=${migrationProviderEnabled}"
         println "pixellnet.peerCertSha256=${peerCertSha256}"
         println "pixellnet.signing=${pixellnetMode == 'bridge' ? (hasKeyStore ? 'v2 (key.properties)' : 'debug') : (hasV3Key ? 'v3 (ANDROID_V3_*)' : 'NONE (release build will fail)')}"
     }

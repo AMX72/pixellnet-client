@@ -24,6 +24,7 @@ import com.hiddify.hiddify.Settings
 import com.hiddify.hiddify.constant.Action
 import com.hiddify.hiddify.constant.Alert
 import com.hiddify.hiddify.constant.Status
+import com.hiddify.hiddify.migration.platform.BridgeRuntime
 import com.hiddify.core.mobile.SetupOptions
 
 import go.Seq
@@ -90,6 +91,11 @@ class BoxService(
         }
 
         fun start() {
+            // T-027: мост в режиме «надгробие» связь не поднимает (плитка, автозапуск после перезагрузки и т. п.)
+            if (BridgeRuntime.isTombstone(Application.application)) {
+                Log.w(TAG, "start refused: the bridge is a tombstone")
+                return
+            }
             val intent = runBlocking {
                 withContext(Dispatchers.IO) {
                     Intent(Application.application, Settings.serviceClass())
@@ -331,6 +337,13 @@ class BoxService(
     @OptIn(DelicateCoroutinesApi::class)
     @Suppress("SameReturnValue")
     internal fun onStartCommand(): Int {
+        // T-027, «надгробие»: служба сразу останавливается и не просит перезапуска (проект переезда 3.3 п. 6).
+        // Идёт первой строкой: до подписки на события, до ядра, до уведомления. Пустой intent от системы («Постоянная сеть») тоже сюда.
+        if (BridgeRuntime.isTombstone(service)) {
+            Log.w(TAG, "start refused: the bridge is a tombstone")
+            service.stopSelf()
+            return Service.START_NOT_STICKY
+        }
         if (status.value != Status.Stopped) return Service.START_NOT_STICKY
         status.value = Status.Starting
 

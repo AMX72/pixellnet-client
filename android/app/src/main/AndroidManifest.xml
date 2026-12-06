@@ -23,6 +23,9 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- T-027 (переезд пакета): удалить старое приложение (мост: «Удалить это»; новое: «Удалить старое») — окно удаления
+         чужого пакета с API 28 требует этого разрешения. Одинаково в обоих режимах сборки. -->
+    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
 
     <!-- v0.1.33: diagnostic only, требует runtime request. Позволяет
          отличить "оператор выключил вышку" (СВО, мост/нефтебаза) от
@@ -34,6 +37,11 @@
             <action android:name="android.intent.action.VIEW" />
             <data android:mimeType="application/vnd.android.package-archive" />
         </intent>
+        <!-- T-027: оба приложения пары видны друг другу (Android 11+ иначе скрывает чужой пакет: getPackageInfo, getPackagesForUid,
+             resolveContentProvider вернут «нет», и проверка вызывающего станет отказом). Имена подставляет Gradle по режиму сборки
+             (у пары β с суффиксом .mig): мост com.pixellnet.vpn и новое com.pxllnet.app. Раздел 2.5 договора. -->
+        <package android:name="${pixellnetQueryBridgeId}" />
+        <package android:name="${pixellnetQueryAppId}" />
     </queries>
 
     <application
@@ -169,6 +177,18 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+
+        <!-- T-027 (А2.7): служба выдачи ключа новому приложению. ТОЛЬКО в режиме моста: pixellnetMigrationProviderEnabled
+             = true у `pixellnetMode=bridge`, false у `app` (android/app/build.gradle). exported=true нужен, чтобы новое приложение
+             дозвонилось; защита — явная сверка вызывающего (пакет + подпись v3) первой строкой каждого входа, а не permission:
+             у моста ключ v2, у нового v3, разрешение уровня signature не выдастся никогда (договор 2.2). Без grantUriPermissions,
+             без readPermission/writePermission; данных по Uri нет, только call(). -->
+        <provider
+            android:name=".migration.platform.MigrationProvider"
+            android:authorities="${applicationId}.migration"
+            android:enabled="${pixellnetMigrationProviderEnabled}"
+            android:exported="true"
+            android:grantUriPermissions="false" />
 
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
