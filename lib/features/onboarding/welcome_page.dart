@@ -3,6 +3,8 @@ import 'package:flutter/services.dart';
 import 'package:hiddify/core/brand/pixellnet_brand.dart';
 import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/core/router/bottom_sheets/bottom_sheets_notifier.dart';
+import 'package:hiddify/features/migration/migration_ui_state.dart';
+import 'package:hiddify/features/migration/widget/migration_widgets.dart';
 import 'package:hiddify/features/trial/auto_trial_provider.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -91,6 +93,9 @@ class _WelcomePageState extends ConsumerState<WelcomePage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              // T-027, Н9: на телефоне есть старое приложение без моста (0.1.105 и ниже) — подсказка обновить его.
+              if (ref.watch(migrationNoticeProvider) is MigrationNoticeTooOld && !ref.watch(migrationNoticeDismissedProvider))
+                const MigrationOldAppCard(),
               SizedBox(height: isCompact ? 16 : 48),
               Center(
                 child: Container(

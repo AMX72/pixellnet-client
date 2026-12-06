@@ -24,6 +24,8 @@ import 'package:hiddify/features/chain/model/chain_enum.dart';
 import 'package:hiddify/features/chain/notifier/chain_profile_notifier.dart';
 
 import 'package:hiddify/features/log/data/log_data_providers.dart';
+import 'package:hiddify/features/migration/migration_autoconnect.dart';
+import 'package:hiddify/features/migration/migration_providers.dart';
 import 'package:hiddify/features/profile/data/profile_data_providers.dart';
 import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
 import 'package:hiddify/features/proxy/active/active_proxy_notifier.dart';
@@ -113,6 +115,12 @@ Future<void> lazyBootstrap(WidgetsBinding widgetsBinding, Environment env, {List
   // avoiding lazy build-phase flushes and sibling dependency collisions on the Home page.
   container.listen(activeProxyNotifierProvider, (previous, next) {});
 
+  // T-027: перенос ключа от моста (только Android) начинается сразу после запуска ядра и профилей и идёт раньше
+  // приветствия, автоматического пробного периода и автоподключения (все трое ждут `migrationGateProvider`).
+  if (PlatformUtils.isAndroid) {
+    container.listen(migrationGateProvider, (previous, next) {});
+  }
+
   // v0.1.102 Windows: DNS только через VPN, пока VPN включён (NRPT) — иначе при IPv6 от роутера
   // каждый новый сайт ждёт ~11 с. Заодно снимает правило, оставшееся от прошлого запуска.
   if (PlatformUtils.isWindows) {
@@ -144,11 +152,17 @@ Future<void> lazyBootstrap(WidgetsBinding widgetsBinding, Environment env, {List
     if (autoConnect) {
       Future.delayed(const Duration(milliseconds: 800), () async {
         try {
-          final activeProfile = await container.read(activeProfileProvider.future);
-          if (activeProfile != null) {
-            Logger.bootstrap.info("mobile auto-connect: starting VPN for ${activeProfile.name}");
-            await container.read(connectionNotifierProvider.notifier).mayConnect();
-          }
+          // T-027 (п. 7 §3.4): автоподключение — только после завершения переноса ключа от моста (не дольше 30 с).
+          await connectAfterMigration(
+            gate: container.read(migrationGateProvider.future),
+            connect: () async {
+              final activeProfile = await container.read(activeProfileProvider.future);
+              if (activeProfile != null) {
+                Logger.bootstrap.info("mobile auto-connect: starting VPN for ${activeProfile.name}");
+                await container.read(connectionNotifierProvider.notifier).mayConnect();
+              }
+            },
+          );
         } catch (e, st) {
           Logger.bootstrap.warning("mobile auto-connect failed", e, st);
         }

@@ -14,6 +14,7 @@ import 'package:hiddify/core/widget/adaptive_icon.dart';
 import 'package:hiddify/features/app_update/notifier/app_update_notifier.dart';
 import 'package:hiddify/features/app_update/notifier/app_update_state.dart';
 import 'package:hiddify/features/diagnostics/diagnostics_service.dart';
+import 'package:hiddify/features/migration/widget/migration_widgets.dart';
 import 'package:hiddify/features/updater/update_dialog.dart';
 import 'package:hiddify/features/updater/updater_service.dart';
 import 'package:hiddify/gen/assets.gen.dart';
@@ -166,6 +167,8 @@ class AboutPage extends HookConsumerWidget {
             delegate: SliverChildListDelegate([
               ...conditionalTiles,
               if (conditionalTiles.isNotEmpty) const Divider(),
+              // T-027: «PXLLNET — раньше PIXELLNET» и, пока старое приложение стоит, «Удалить старое». Только в новом приложении.
+              const MigrationAboutSection(),
               ListTile(
                 title: Text(t.ui.about.shareApp),
                 subtitle: Text(t.ui.about.shareAppHint),

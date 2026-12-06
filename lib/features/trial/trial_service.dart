@@ -7,6 +7,8 @@ import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:hiddify/features/diagnostics/diagnostics_service.dart';
+import 'package:hiddify/features/migration/migration_flags.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -39,6 +41,10 @@ class TrialService {
 
   static const _platformChannel = MethodChannel('com.hiddify.app/platform');
 
+  /// Только для тестов: подмена `hw_id` (на ПК нет `ANDROID_ID`).
+  @visibleForTesting
+  static Future<String?> Function()? debugHwIdHash;
+
   /// Случайный UUID v4 этой установки. Создаётся один раз и хранится в
   /// SharedPreferences. Без пакета uuid: 16 байт из Random.secure().
   Future<String> _installId() async {
@@ -68,6 +74,8 @@ class TrialService {
   /// исходник, что и у `device_id`). null, если получить не удалось: тогда
   /// поле `hw_id` в запрос не кладём.
   Future<String?> _hwIdHash() async {
+    final override = debugHwIdHash;
+    if (override != null) return override();
     try {
       String? raw;
       if (Platform.isAndroid) {
@@ -101,12 +109,90 @@ class TrialService {
     }
   }
 
+  /// Прежний `hw_id` (хеш `ANDROID_ID` старого пакета), перенесённый от моста (T-027, шаг 4). Служебное значение:
+  /// нужно серверу, чтобы связать новый `hw_id` с прежней записью, и не стирается, пока сервер не подтвердит связь.
+  /// Имя поля для сервера — `legacy_hw_id` (предварительное: серверная часть А2.6 уточнит).
+  Future<String?> _legacyHwId() async {
+    final prefs = await SharedPreferences.getInstance();
+    final v = prefs.getString(MigrationKeys.legacyHwId);
+    return v == null || v.isEmpty ? null : v;
+  }
+
+  /// Адрес подписки перенесённого профиля (`sub_token` для сервера); `null` — переноса не было или связь уже учтена.
+  Future<String?> _linkSubUrl() async {
+    final prefs = await SharedPreferences.getInstance();
+    final v = prefs.getString(MigrationKeys.linkSubUrl);
+    return v == null || v.isEmpty ? null : v;
+  }
+
+  /// Сервер ответил 200 — служебные значения переноса больше не нужны (договор переноса §3.2, сервер: T-027_shag-5-server
+  /// §4 п. 3): прежний `hw_id` и адрес подписки для `sub_token` стираются, связь считается учтённой.
+  Future<void> _dropLegacyHwId() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.containsKey(MigrationKeys.legacyHwId)) await prefs.remove(MigrationKeys.legacyHwId);
+    if (prefs.containsKey(MigrationKeys.linkSubUrl)) {
+      await prefs.remove(MigrationKeys.linkSubUrl);
+      await prefs.setBool(MigrationKeys.linkDone, true);
+    }
+  }
+
+  /// T-027, шаг 4: после переноса ключа от моста (в приложении есть профиль) — ровно один запрос `POST /api/trial/link`:
+  /// сервер связывает новый `hw_id` с прежней записью по `install_id` из моста и/или `legacy_hw_id`. Ничего не создаёт,
+  /// подписку не отдаёт. `POST /api/trial` в этом случае НЕ вызывается (его зовёт автоматический пробный, только когда
+  /// профиля нет). `true` — получен ответ 200 (`found:false` тоже нормально: давняя запись без `hw_id`); тогда прежний
+  /// `hw_id` стирается. Любой сбой — `false` без исключения: человеку на экране ничего не показываем, повтор — позже.
+  /// В журнал — только числа и слова-коды, без идентификаторов.
+  ///
+  /// [subUrl] — адрес подписки перенесённого профиля; уходит как `sub_token` (сервер сам выделит токен): третий путь
+  /// поиска давних записей без `hw_id`. Это секрет человека: ни в журнал, ни в события, ни в отчёты о сбоях он не пишется.
+  Future<bool> linkMigratedDevice({String? subUrl}) async {
+    try {
+      final hwId = await _hwIdHash();
+      if (hwId == null) {
+        DiagnosticsService.instance.event('trial.link_skipped', {'reason': 'no_hw_id'});
+        return false;
+      }
+      final legacyHwId = await _legacyHwId();
+      final resp = await http
+          .post(
+            Uri.parse('$_apiBase/trial/link'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'install_id': await _installId(),
+              'hw_id': hwId,
+              if (legacyHwId != null) 'legacy_hw_id': legacyHwId,
+              if (subUrl != null && subUrl.isNotEmpty) 'sub_token': subUrl,
+            }),
+          )
+          .timeout(const Duration(seconds: 15));
+      if (resp.statusCode != 200) {
+        DiagnosticsService.instance.event('trial.link_failed', {'status': resp.statusCode});
+        return false;
+      }
+      var found = false;
+      try {
+        final data = jsonDecode(resp.body);
+        found = data is Map && data['found'] == true;
+      } catch (_) {}
+      await _dropLegacyHwId();
+      DiagnosticsService.instance.event('trial.link', {'found': found});
+      return true;
+    } catch (e) {
+      DiagnosticsService.instance.event('trial.link_failed', {'error': e.runtimeType.toString()});
+      return false;
+    }
+  }
+
   /// Поля, которые идут в тело `POST /api/trial` вместе с `device_id`.
   Future<Map<String, dynamic>> _identityFields() async {
     final hwId = await _hwIdHash();
+    final legacyHwId = await _legacyHwId();
+    final subToken = await _linkSubUrl();
     return {
       'install_id': await _installId(),
       if (hwId != null) 'hw_id': hwId,
+      if (legacyHwId != null) 'legacy_hw_id': legacyHwId,
+      if (subToken != null) 'sub_token': subToken,
       'os': Platform.operatingSystem, // android | windows | ios | ...
       'app_version': await _appVersion(),
       'device_model': await _deviceModel(),
@@ -197,6 +283,7 @@ class TrialService {
     }
 
     final data = jsonDecode(resp.body) as Map<String, dynamic>;
+    await _dropLegacyHwId(); // сервер ответил 200 на запрос с legacy_hw_id — связь он учёл
     final url = data['sub_url'] as String?;
     final expires = data['expires_at'] as String?;
     final tid = data['trial_id']?.toString() ?? '';
@@ -243,6 +330,9 @@ class TrialService {
     }
   }
 }
+
+/// Сервис пробного периода. Подменяется в тестах (порядок запуска проверяется без сети).
+final trialServiceProvider = Provider<TrialService>((ref) => TrialService.instance);
 
 class TrialInfo {
   const TrialInfo({

@@ -42,6 +42,10 @@ import 'package:hiddify/features/updater/update_dialog.dart';
 import 'package:hiddify/core/preferences/general_preferences.dart';
 import 'package:hiddify/hiddifycore/generated/v2/hcore/hcore.pb.dart';
 import 'package:hiddify/features/connection/notifier/vpn_permission_recovery.dart';
+import 'package:hiddify/features/migration/migration_providers.dart';
+import 'package:hiddify/features/migration/migration_ui_state.dart';
+import 'package:hiddify/features/migration/startup_gate.dart';
+import 'package:hiddify/features/migration/widget/migration_widgets.dart';
 import 'package:hiddify/features/onboarding/welcome_page.dart';
 import 'package:hiddify/features/prolong/prolong_controller.dart';
 import 'package:hiddify/features/prolong/prolong_home_button.dart';
@@ -77,9 +81,19 @@ class HomePage extends HookConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
     final t = ref.watch(translationsProvider).requireValue;
-    final showWelcome = ref.watch(showWelcomeProvider).value ?? false;
+    // T-027: перенос ключа от моста идёт раньше приветствия и автоматического пробного периода. Пока он идёт или пока
+    // неизвестно, нужно ли приветствие, пробный не стартует (раньше `value ?? false` запускал его уже в первом кадре).
+    final welcomeAsync = ref.watch(showWelcomeProvider);
+    final startup = decideStartup(
+      migrating: ref.watch(migrationGateProvider).isLoading,
+      welcomeLoading: welcomeAsync.isLoading,
+      welcomeNeeded: welcomeAsync.value ?? false,
+    );
+    final migrating = startup.showMigrationOverlay;
+    final showWelcome = startup.showWelcome;
     final hasProfile = ref.watch(hasAnyProfileProvider).value ?? false;
-    final autoTrial = showWelcome ? const AsyncValue<TrialInfo?>.data(null) : ref.watch(autoTrialProvider);
+    final autoTrial = startup.startAutoTrial ? ref.watch(autoTrialProvider) : const AsyncValue<TrialInfo?>.data(null);
+    final migrationStage = ref.watch(migrationStageProvider);
     ref.watch(autoUpdateStateProvider);
     // ignore: unused_local_variable
     final profileRefreshState = ref.watch(autoProfileRefreshProvider);
@@ -121,6 +135,7 @@ class HomePage extends HookConsumerWidget {
               constraints: BoxConstraints(maxWidth: Platform.isWindows || Platform.isLinux || Platform.isMacOS ? 480 : 640),
               child: CustomScrollView(
                 slivers: [
+                  const SliverToBoxAdapter(child: MigrationNoticeSliver()),
                   const SliverToBoxAdapter(child: _UpdateAvailableBanner()),
                   const SliverToBoxAdapter(child: _PostUpdateBanner()),
                   const SliverToBoxAdapter(child: BackgroundGuardBanner()),
@@ -137,6 +152,8 @@ class HomePage extends HookConsumerWidget {
           ),
           if (showWelcome && !hasProfile)
             const Positioned.fill(child: WelcomePage()),
+          // T-027: после переноса — «Ключ доступа перенесён» → «Подключить» → только потом «Старое приложение больше не нужно».
+          if (migrationStage != MigrationStage.none) const Positioned.fill(child: MigrationFlowHost()),
           if (autoTrial.isLoading)
             Container(
               color: theme.scaffoldBackgroundColor.withValues(alpha: 0.9),
@@ -192,6 +209,7 @@ class HomePage extends HookConsumerWidget {
               top: 8,
               child: _VpnPermissionBanner(state: vpnPermState),
             ),
+          if (migrating) const Positioned.fill(child: MigrationProgressOverlay()),
         ],
       ),
     );

@@ -15,6 +15,7 @@ import 'package:hiddify/core/brand/pixellnet_brand.dart';
 import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/core/utils/preferences_utils.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
+import 'package:hiddify/features/migration/migration_providers.dart';
 import 'package:hiddify/features/proxy/active/active_proxy_notifier.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
@@ -343,6 +344,14 @@ class _BackgroundGuardSheetState extends ConsumerState<_BackgroundGuardSheet> wi
                   : t.ui.guard.sheetText,
               style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
             ),
+            // T-027, Н4: после переезда телефон спрашивает эти шаги заново — объясняем, что так и должно быть.
+            if (ref.watch(migrationFlagsProvider).valueOrNull?.done ?? false) ...[
+              const Gap(6),
+              Text(
+                t.ui.migration.stepsAgain,
+                style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+              ),
+            ],
             const Gap(16),
             for (var i = 0; i < steps.length; i++) ...[
               _StepRow(index: i + 1, step: steps[i], onPressed: () => _run(steps[i].action)),
