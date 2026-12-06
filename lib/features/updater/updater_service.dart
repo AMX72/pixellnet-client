@@ -544,12 +544,32 @@ class UpdaterService {
 
   Future<bool> canRequestPackageInstalls() => _canRequestPackageInstalls();
 
-  /// Каталог `updates` (создаётся).
+  /// Каталог `updates` (создаётся) — ВНУТРЕННИЙ каталог приложения (`files/updates`), а не `Android/data/<пакет>/files`.
+  /// Ревью безопасности Р-3: до Android 11 приложения с доступом к памяти читают и ЗАМЕНЯЮТ файлы во внешнем каталоге приложения,
+  /// и скачанный APK можно подменить между проверкой и установкой. Установщик читает файл через FileProvider плагина `open_file`
+  /// (у него `files-path` есть). Одноразово стираем остатки прежнего внешнего каталога (`pixellnet-*.apk`, `pxllnet-*.apk`).
   Future<Directory> updatesDir() async {
-    final dir = await getExternalStorageDirectory() ?? await getApplicationDocumentsDirectory();
+    final dir = await getApplicationSupportDirectory();
     final downloadDir = Directory('${dir.path}/updates');
     if (!await downloadDir.exists()) await downloadDir.create(recursive: true);
+    await _cleanLegacyExternalUpdates();
     return downloadDir;
+  }
+
+  Future<void> _cleanLegacyExternalUpdates() async {
+    try {
+      final ext = await getExternalStorageDirectory();
+      if (ext == null) return;
+      final old = Directory('${ext.path}/updates');
+      if (!await old.exists()) return;
+      await for (final e in old.list()) {
+        if (e is File && e.path.endsWith('.apk')) {
+          try {
+            await e.delete();
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
   }
 
   /// Скачивает APK без установки (новое приложение для моста): те же зеркала, докачка и сторож скорости, что у обновления;
@@ -650,16 +670,9 @@ class UpdaterService {
     if (Platform.isWindows) {
       return _downloadAndInstallWindows(info, onProgress: onProgress);
     }
-    // v0.1.30: fallback dir. getExternalStorageDirectory() может вернуть null
-    // на нестандартных Android (некоторые Xiaomi/HyperOS без external storage
-    // разрешения). Documents dir всегда доступен + покрыт FileProvider (see
-    // file_paths.xml files-path).
-    final dir = await getExternalStorageDirectory() ??
-        await getApplicationDocumentsDirectory();
-    final downloadDir = Directory('${dir.path}/updates');
-    if (!await downloadDir.exists()) {
-      await downloadDir.create(recursive: true);
-    }
+    // T-027 (ревью безопасности Р-3): каталог загрузки — внутренний (раньше внешний `Android/data/<пакет>/files`, его до Android 11
+    // читают и подменяют другие приложения); см. updatesDir().
+    final downloadDir = await updatesDir();
     final file = File('${downloadDir.path}/pixellnet-${info.version}.apk');
 
     // v0.1.15: чистим старые APK — не копим архив на диске.

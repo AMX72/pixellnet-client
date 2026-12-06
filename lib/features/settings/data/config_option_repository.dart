@@ -167,7 +167,9 @@ abstract class ConfigOptions {
     mapTo: const IntervalInSecondsConverter().toJson,
   );
 
-  static final enableClashApi = PreferencesNotifier.create<bool, bool>("enable-clash-api", true);
+  // Ревью безопасности Р-4: ядру Clash API не нужен (приложение говорит с ним по gRPC), а с ним открываются /connections — все соединения всех
+  // приложений, и сам порт 16756 виден детекторам. По умолчанию выключен; включить можно только явно (в `lib/` переключателя нет).
+  static final enableClashApi = PreferencesNotifier.create<bool, bool>("enable-clash-api", false);
 
   static final clashApiPort = PreferencesNotifier.create<int, int>(
     "clash-api-port",

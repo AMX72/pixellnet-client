@@ -4,7 +4,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 /// T-027, шаг 3 (находка 1а): настройки при переходе на рабочую сборку.
 ///  (а) сохранённый `debug_mode` (его при каждом запуске ядра писал Kotlin: `true` у всех, кто ставил прежние выпуски) удаляется;
-///  (б) уровень журнала ядра `debug`/`trace` (на нём ядро пишет в журнал весь конфиг каналов) возвращается к `info`;
+///  (б) уровень журнала ядра `debug`/`trace` (на нём ядро пишет в журнал весь конфиг каналов) возвращается к `warn` — умолчанию
+///      проекта (ревью безопасности Р-6: `info` пишет строку на каждое соединение с адресом назначения);
 ///  (в) сбой миграции не стирает `install_id`, пробную ссылку и идентификатор устройства.
 Future<SharedPreferences> _prefs(Map<String, Object> initial) async {
   SharedPreferences.setMockInitialValues(initial);
@@ -44,11 +45,12 @@ void main() {
   });
 
   group('(б) уровень журнала ядра', () {
-    test('debug и trace возвращаются к info', () async {
+    test('Р-6: debug и trace возвращаются к warn (умолчание проекта), а НЕ к info', () async {
       for (final level in ['debug', 'trace']) {
         final p = await _prefs({'log-level': level, 'preferences_version': 1});
         await PreferencesMigration(sharedPreferences: p).migrate();
-        expect(p.getString('log-level'), 'info', reason: level);
+        expect(p.getString('log-level'), 'warn', reason: level);
+        expect(p.getString('log-level'), isNot('info'), reason: level);
       }
     });
 
