@@ -10,6 +10,7 @@ import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/core/model/constants.dart';
 import 'package:hiddify/core/router/bottom_sheets/bottom_sheets_notifier.dart';
 import 'package:hiddify/features/connection/model/connection_failure.dart';
+import 'package:hiddify/features/connection/model/connection_presentation.dart';
 import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
 import 'package:hiddify/features/migration/migration_date.dart';
@@ -212,7 +213,8 @@ class MigrationMovedPage extends ConsumerWidget {
     final t = ref.watch(translationsProvider).requireValue;
     final m = t.ui.migration;
     final dateReady = ref.watch(migrationDateReadyProvider).valueOrNull ?? false;
-    final status = ref.watch(connectionNotifierProvider).valueOrNull;
+    // То же состояние, что в окне («Подключено» — по ответу выбранного канала): пока канал не ответил, кнопка занята.
+    final status = ref.watch(presentedConnectionProvider);
     final profile = ref.watch(activeProfileProvider).valueOrNull;
     final sub = profile is RemoteProfileEntity ? profile.subInfo : null;
     // Срок показываем, только когда он известен (пришёл с подпиской): в пакете переноса даты нет.

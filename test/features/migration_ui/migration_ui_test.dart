@@ -2,6 +2,7 @@
 //   «Ключ доступа перенесён» → «Подключить» → только после первого подключения «Старое приложение больше не нужно»;
 //   «Позже» → баннер ≤ 3 показов → «О приложении»; отмена в системном окне — не ошибка.
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -23,6 +24,8 @@ import 'package:hiddify/features/profile/data/profile_parser.dart';
 import 'package:hiddify/features/profile/model/profile_entity.dart';
 import 'package:intl/intl.dart';
 import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
+import 'package:hiddify/features/proxy/active/active_proxy_notifier.dart';
+import 'package:hiddify/hiddifycore/generated/v2/hcore/hcore.pb.dart' show OutboundInfo;
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -69,16 +72,52 @@ class FakeChannelPeer implements ChannelMigrationPeer {
 }
 
 class FakeConnection extends ConnectionNotifier {
-  FakeConnection(this.controller);
+  FakeConnection(this.controller, {this.initial});
 
   final StreamController<ConnectionStatus> controller;
+
+  /// Состояние, которое уже было к моменту первой подписки (ядро работало до запуска окна).
+  final ConnectionStatus? initial;
   int toggles = 0;
 
   @override
-  Stream<ConnectionStatus> build() => controller.stream;
+  Stream<ConnectionStatus> build() async* {
+    if (initial != null) yield initial!;
+    yield* controller.stream;
+  }
 
   @override
   Future<void> toggleConnection() async => toggles++;
+}
+
+/// Задержка ВЫБРАННОГО канала, какой её отдаёт ядро: 0 — ещё не ответил, 1…64999 — ответил, 65535 — не ответил.
+/// Новому подписчику сразу отдаётся текущее значение (как кэш последних групп у настоящего сервиса).
+class FakeChannelFeed {
+  FakeChannelFeed(this.delay);
+
+  int delay;
+  final StreamController<OutboundInfo> _updates = StreamController<OutboundInfo>.broadcast();
+
+  Stream<OutboundInfo> get stream async* {
+    yield OutboundInfo(tag: 'vega', urlTestDelay: delay);
+    yield* _updates.stream;
+  }
+
+  void answer(int ms) {
+    delay = ms;
+    _updates.add(OutboundInfo(tag: 'vega', urlTestDelay: ms));
+  }
+
+  Future<void> close() => _updates.close();
+}
+
+class FakeActiveProxy extends ActiveProxyNotifier {
+  FakeActiveProxy(this.feed);
+
+  final FakeChannelFeed feed;
+
+  @override
+  Stream<OutboundInfo> build() => feed.stream;
 }
 
 class FakeActive extends ActiveProfile {
@@ -102,12 +141,14 @@ ProfileEntity profileWith({DateTime? expire}) => ProfileEntity.remote(
 const imported = MigrationImported(imported: 1, skippedLocal: 0, skippedOther: 0, ackSent: true, installIdMoved: true);
 
 class _Env {
-  _Env(this.container, this.flags, this.peer, this.status);
+  _Env(this.container, this.flags, this.peer, this.status, this.feed, this.initialStatus);
 
   final ProviderContainer container;
   final MigrationFlags flags;
   final FakeChannelPeer peer;
   final StreamController<ConnectionStatus> status;
+  final FakeChannelFeed feed;
+  final ConnectionStatus? initialStatus;
 
   MigrationStage get stage => container.read(migrationStageProvider);
   MigrationStageNotifier get notifier => container.read(migrationStageProvider.notifier);
@@ -125,25 +166,32 @@ Future<_Env> _env({
   FakeChannelPeer? peer,
   ProfileEntity? profile,
   bool listen = true,
+  // Задержка выбранного канала с самого начала: по умолчанию канал уже ответил («Подключено» = ядро работает и канал отвечает);
+  // 0 — канал ещё молчит (ядро в WAITING, окно говорит «Подключение…»).
+  int channelDelay = 90,
+  ConnectionStatus? initialStatus,
 }) async {
   SharedPreferences.setMockInitialValues(prefs);
   final flags = MigrationFlags(await SharedPreferences.getInstance());
   final fakePeer = peer ?? FakeChannelPeer();
   final status = StreamController<ConnectionStatus>.broadcast();
+  final feed = FakeChannelFeed(channelDelay);
   final container = ProviderContainer(
     overrides: [
       migrationGateProvider.overrideWith((ref) async => outcome),
       migrationFlagsProvider.overrideWith((ref) async => flags),
       migrationPeerProvider.overrideWithValue(fakePeer),
-      connectionNotifierProvider.overrideWith(() => FakeConnection(status)),
+      connectionNotifierProvider.overrideWith(() => FakeConnection(status, initial: initialStatus)),
+      activeProxyNotifierProvider.overrideWith(() => FakeActiveProxy(feed)),
       activeProfileProvider.overrideWith(() => FakeActive(profile)),
     ],
   );
   addTearDown(() async {
     container.dispose();
     await status.close();
+    await feed.close();
   });
-  final env = _Env(container, flags, fakePeer, status);
+  final env = _Env(container, flags, fakePeer, status, feed, initialStatus);
   if (listen) {
     container.listen(migrationStageProvider, (_, _) {});
     container.listen(connectionNotifierProvider, (_, _) {}); // как на главном экране: связь всегда под наблюдением
@@ -191,6 +239,55 @@ void main() {
       await env.settle();
       expect(env.flags.connectedOnce, isTrue);
       expect(env.flags.screenPending, isFalse);
+      expect(env.stage, MigrationStage.removeOld);
+    });
+
+    // T-027 (находки 1–2 каталога состояний В5.9): «связь есть» = выбранный канал ответил, как в окне, а не «ядро работает».
+    test('ядро уже работает (WAITING), а выбранный канал молчит — удаление НЕ предлагается; канал ответил — предлагается', () async {
+      final env = await _env(channelDelay: 0);
+      env.status.add(const ConnectionStatus.connecting());
+      env.status.add(const ConnectionStatus.connected()); // в окне при этом «Подключение…»
+      await env.settle();
+      expect(env.stage, MigrationStage.moved, reason: 'канал ещё не ответил');
+      expect(env.flags.connectedOnce, isFalse);
+      env.feed.answer(65535); // проверка провалилась: это не ответ
+      await env.settle();
+      expect(env.stage, MigrationStage.moved);
+      expect(env.flags.connectedOnce, isFalse);
+      env.feed.answer(131);
+      await env.settle();
+      expect(env.flags.connectedOnce, isTrue);
+      expect(env.flags.screenPending, isFalse);
+      expect(env.stage, MigrationStage.removeOld);
+    });
+
+    test('канал пропал после ответа и ответил снова — предложение всё равно одно', () async {
+      final env = await _env(channelDelay: 0);
+      env.status.add(const ConnectionStatus.connected());
+      env.feed.answer(90);
+      await env.settle();
+      expect(env.stage, MigrationStage.removeOld);
+      await env.notifier.deferRemoval();
+      env.feed.answer(65535);
+      await env.settle();
+      env.feed.answer(70);
+      await env.settle();
+      expect(env.stage, MigrationStage.none);
+    });
+
+    test('при запуске ядро уже работает, канал молчит — предложения нет, «Ключ перенесён» остаётся; ответил — предложение', () async {
+      final env = await _env(outcome: const MigrationAlreadyDone(), channelDelay: 0, initialStatus: const ConnectionStatus.connected());
+      expect(env.flags.connectedOnce, isFalse);
+      expect(env.stage, MigrationStage.moved);
+      env.feed.answer(120);
+      await env.settle();
+      expect(env.flags.connectedOnce, isTrue);
+      expect(env.stage, MigrationStage.removeOld);
+    });
+
+    test('при запуске канал уже ответил (автоподключение, быстрый «Подключить») — предложение не пропущено', () async {
+      final env = await _env(outcome: const MigrationAlreadyDone(), channelDelay: 120, initialStatus: const ConnectionStatus.connected());
+      expect(env.flags.connectedOnce, isTrue);
       expect(env.stage, MigrationStage.removeOld);
     });
 
@@ -388,7 +485,8 @@ void main() {
           migrationGateProvider.overrideWith((ref) async => imported),
           migrationFlagsProvider.overrideWith((ref) async => env.flags),
           migrationPeerProvider.overrideWithValue(env.peer),
-          connectionNotifierProvider.overrideWith(() => FakeConnection(env.status)),
+          connectionNotifierProvider.overrideWith(() => FakeConnection(env.status, initial: env.initialStatus)),
+          activeProxyNotifierProvider.overrideWith(() => FakeActiveProxy(env.feed)),
           activeProfileProvider.overrideWith(() => FakeActive(profile)),
         ],
       );
@@ -481,6 +579,26 @@ void main() {
       expect(find.textContaining('Телефон спросит разрешение'), findsOneWidget, reason: 'подсказка про окно остаётся на месте');
       expect(find.textContaining('Ошибка'), findsNothing);
       expect(find.textContaining('ошибк'), findsNothing);
+    });
+
+    uiTest('ядро работает, а канал ещё молчит: кнопка занята и не нажимается (как «Подключение…» в окне); ответил — «Подключить» снова', (tester) async {
+      final env = (await tester.runAsync(() => _env(listen: false, channelDelay: 0)))!;
+      final c = await container(tester, env, profile: profileWith());
+      await tester.pumpWidget(app(c, const MigrationMovedPage()));
+      await tester.pump();
+      env.status.add(const ConnectionStatus.connected());
+      await tester.pump();
+      await tester.pump();
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      expect(find.text('Подключить'), findsNothing);
+      expect(tester.widget<FilledButton>(find.byType(FilledButton)).onPressed, isNull, reason: 'нажатие на «занято» не должно переключать связь');
+      expect(find.text('Позже'), findsOneWidget, reason: 'выход с экрана остаётся');
+      expect((c.read(connectionNotifierProvider.notifier) as FakeConnection).toggles, 0);
+
+      env.feed.answer(120);
+      await tester.pump();
+      await tester.pump();
+      expect(find.byType(CircularProgressIndicator), findsNothing);
     });
 
     uiTest('«Удалить старое»: объясняет заранее, что телефон переспросит; «Позже» рядом', (tester) async {
@@ -631,5 +749,27 @@ void main() {
       }
       expect(formatAccessDate(date, 'xx', ready: true), '14.12.2026');
     });
+  });
+
+  // «Связь есть» в экранах переноса — одно правило с окном, значком у часов и уведомлением (connection_presentation.dart).
+  // Ворота: исходники читаем как текст (без строк-комментариев) — второго правила «ядро работает = подключено» там быть не должно.
+  group('экраны переноса читают состояние связи из общего правила, а не своё (ворота: исходник как текст)', () {
+    String code(String path) => File(path)
+        .readAsStringSync()
+        .replaceAll('\r\n', '\n')
+        .split('\n')
+        .where((line) => !line.trimLeft().startsWith('//'))
+        .join('\n');
+
+    for (final path in ['lib/features/migration/migration_ui_state.dart', 'lib/features/migration/widget/migration_widgets.dart']) {
+      test(path.split('/').last, () {
+        final src = code(path);
+        expect(src.contains("import 'package:hiddify/features/connection/model/connection_presentation.dart';"), isTrue);
+        expect(src.contains('presentedConnectionProvider'), isTrue);
+        // `ref.watch(connectionNotifierProvider)` / `ref.read(connectionNotifierProvider).valueOrNull` — сырое «ядро работает»;
+        // `connectionNotifierProvider.notifier` (команда «Подключить») — можно
+        expect(RegExp(r'connectionNotifierProvider\s*\)').hasMatch(src), isFalse, reason: 'сырое состояние ядра вместо общего правила');
+      });
+    }
   });
 }

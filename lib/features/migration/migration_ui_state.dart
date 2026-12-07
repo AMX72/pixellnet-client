@@ -10,8 +10,8 @@ library;
 
 import 'dart:async';
 
+import 'package:hiddify/features/connection/model/connection_presentation.dart';
 import 'package:hiddify/features/connection/model/connection_status.dart';
-import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
 import 'package:hiddify/features/migration/migration_channel_peer.dart';
 import 'package:hiddify/features/migration/migration_flags.dart';
 import 'package:hiddify/features/migration/migration_importer.dart';
@@ -47,8 +47,11 @@ class MigrationStageNotifier extends Notifier<MigrationStage> {
   MigrationStage build() {
     final gate = ref.watch(migrationGateProvider);
     // Как только связь поднялась впервые после переноса — можно предлагать удалить старое.
-    ref.listen(connectionNotifierProvider, (_, next) {
-      if (next.valueOrNull is Connected) unawaited(onConnected());
+    // «Связь поднялась» = то же, что видит человек в окне: ВЫБРАННЫЙ канал ответил (connection_presentation.dart), а не
+    // «ядро работает» (оно в WAITING уже `Connected`). Иначе «Старое приложение больше не нужно» появилось бы над окном
+    // с надписью «Подключение…» (каталог состояний В5.9, находки 1–2).
+    ref.listen(presentedConnectionProvider, (_, next) {
+      if (next is Connected) unawaited(onConnected());
     });
 
     final outcome = gate.valueOrNull;
@@ -66,7 +69,7 @@ class MigrationStageNotifier extends Notifier<MigrationStage> {
     final flags = await _flags;
     if (!flags.done) return;
     // Уже подключены к этому моменту (автоподключение, быстрый «Подключить»): событие «подключились» мы пропустили.
-    if (ref.read(connectionNotifierProvider).valueOrNull is Connected && !flags.connectedOnce) {
+    if (ref.read(presentedConnectionProvider) is Connected && !flags.connectedOnce) {
       await onConnected();
       return;
     }
