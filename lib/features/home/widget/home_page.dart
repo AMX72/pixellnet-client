@@ -19,6 +19,7 @@ import 'package:hiddify/core/localization/locale_preferences.dart';
 import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/core/model/constants.dart';
 import 'package:hiddify/gen/translations.g.dart' show Translations;
+import 'package:hiddify/features/connection/model/connection_presentation.dart';
 import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/utils/alerts.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
@@ -126,7 +127,7 @@ class HomePage extends HookConsumerWidget {
                   const SliverToBoxAdapter(child: _UpdateAvailableBanner()),
                   const SliverToBoxAdapter(child: _PostUpdateBanner()),
                   const SliverToBoxAdapter(child: BackgroundGuardBanner()),
-                  const SliverToBoxAdapter(child: _StatusHero()),
+                  const SliverToBoxAdapter(child: StatusHero()),
                   const SliverToBoxAdapter(child: _SubscriptionSection()),
                   const SliverToBoxAdapter(child: ExpirySection()),
                   const SliverToBoxAdapter(child: _TrafficSection()),
@@ -624,13 +625,18 @@ class _Row extends StatelessWidget {
 }
 
 /// Hero секция сверху: dot + статус + sublabel + pill-кнопка.
-class _StatusHero extends ConsumerWidget {
-  const _StatusHero();
+///
+/// T-027 (находки 1–3 каталога состояний В5.9): слово «Подключено» — только когда выбранный канал ответил
+/// (`presentedConnectionProvider`, то же правило, что у значка у часов и уведомления Android); до ответа —
+/// «Подключение…» с кнопкой «Отмена», и «Отмена» действительно отменяет (`cancelConnecting`).
+/// Класс открытый только ради теста.
+class StatusHero extends ConsumerWidget {
+  const StatusHero({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
-    final conn = ref.watch(connectionNotifierProvider).valueOrNull;
+    final conn = ref.watch(presentedConnectionProvider);
     final active = ref.watch(activeProxyNotifierProvider).valueOrNull;
 
     // 4 состояния.
@@ -667,6 +673,10 @@ class _StatusHero extends ConsumerWidget {
       buttonLabel = t.connection.connect;
       buttonFilled = true;
     }
+
+    // «Отмена» при «Подключение…» раньше звала toggleConnection, а он в этом состоянии молча выходил (находка 3).
+    final notifier = ref.read(connectionNotifierProvider.notifier);
+    final VoidCallback onPressed = conn is Connecting ? notifier.cancelConnecting : notifier.toggleConnection;
 
     // Данные для inline-ссылок Сервер/Ключ.
     final serverName = active?.tagDisplay.isNotEmpty == true
@@ -714,13 +724,11 @@ class _StatusHero extends ConsumerWidget {
             height: 42,
             child: buttonFilled
                 ? FilledButton(
-                    onPressed: () =>
-                        ref.read(connectionNotifierProvider.notifier).toggleConnection(),
+                    onPressed: onPressed,
                     child: Text(buttonLabel),
                   )
                 : OutlinedButton(
-                    onPressed: () =>
-                        ref.read(connectionNotifierProvider.notifier).toggleConnection(),
+                    onPressed: onPressed,
                     child: Text(buttonLabel),
                   ),
           ),

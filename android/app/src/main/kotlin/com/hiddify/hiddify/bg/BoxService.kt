@@ -112,6 +112,15 @@ class BoxService(
             )
         }
 
+        /** T-027: приложение сообщает, ответил ли выбранный канал (метод канала `link_state`). Доходит до приёмника ниже. */
+        fun reportLink(answered: Boolean) {
+            Application.application.sendBroadcast(
+                    Intent(Action.LINK_STATE).setPackage(
+                            Application.application.packageName
+                    ).putExtra(Action.EXTRA_LINK_ANSWERED, answered)
+            )
+        }
+
 
     }
 
@@ -120,6 +129,13 @@ class BoxService(
     private val status = MutableLiveData(Status.Stopped)
     private val binder = ServiceBinder(status)
     private val notification = ServiceNotification(status, service)
+    // T-027 (находки 1–2 каталога В5.9): «Работает» в уведомлении — только когда выбранный канал ответил (сообщает Dart).
+    private val link = LinkAnswer()
+    // T-027 (сверка с ядром, п. 19): остановка пришла, пока служба ещё поднималась. Mobile.setup прервать нельзя, и он, закончив
+    // уже после Mobile.close, оставил бы поднятый gRPC-сервер ядра и объявил службу запущенной. Ставится в stopService(),
+    // сбрасывается новым запуском (onStartCommand); проверяется в startService() сразу после setup.
+    @Volatile
+    private var stopRequested = false
 //    private var boxService: BoxService? = null
     private var commandServer: CommandServer? = null
     private var receiverRegistered = false
@@ -128,6 +144,10 @@ class BoxService(
             when (intent.action) {
                 Action.SERVICE_CLOSE -> {
                     stopService()
+                }
+
+                Action.LINK_STATE -> {
+                    onLinkReported(intent.getBooleanExtra(Action.EXTRA_LINK_ANSWERED, false))
                 }
 
                 PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
@@ -197,6 +217,11 @@ class BoxService(
                 stopAndAlert(Alert.CreateService, setupError.message)
                 return
             }
+            if (stopRequested) {
+                Log.w(TAG, "stop requested while the core was being set up: closing it again, not announcing Started")
+                runCatching { Mobile.close(4L) }
+                return
+            }
             status.postValue(Status.Started)
 
             if (Settings.startCoreAfterStartingService){
@@ -211,13 +236,28 @@ class BoxService(
 //            commandServer?.setService(boxService)
 
 
+            // T-027: здесь было безусловное «Работает» (status_started) — сразу после Mobile.setup, ещё до запуска ядра.
+            // Теперь строка зависит от ответа канала. Status.Started выше НЕ трогаем: это «службу можно остановить»
+            // (плитка и ярлык гасят связь по нему), он не должен ждать канал.
             withContext(Dispatchers.Main) {
-                notification.show(activeProfileName, R.string.status_started)
+                notification.show(activeProfileName, statusText())
             }
             notification.start()
         } catch (e: Exception) {
             stopAndAlert(Alert.StartService, e.message)
             return
+        }
+    }
+
+    /** Строка уведомления: «Запуск…» пока канал не ответил, «Работает» — когда ответил. */
+    private fun statusText(): Int =
+        if (link.answered) R.string.status_started else R.string.status_starting
+
+    private fun onLinkReported(answered: Boolean) {
+        if (!link.report(answered)) return
+        // Пока служба не поднята или уже останавливается, уведомления нет или оно уходит: строку подхватит startService()
+        if (status.value == Status.Started) {
+            notification.show(activeProfileName, statusText())
         }
     }
 
@@ -278,6 +318,7 @@ class BoxService(
 
     private fun stopService() {
         if (status.value == Status.Stopped) return
+        stopRequested = true
         status.value = Status.Stopping
         if (receiverRegistered) {
             service.unregisterReceiver(receiver)
@@ -346,10 +387,14 @@ class BoxService(
         }
         if (status.value != Status.Stopped) return Service.START_NOT_STICKY
         status.value = Status.Starting
+        // T-027: новый запуск — канал ещё не ответил (кроме запуска плиткой без приложения, см. LinkAnswer.reset)
+        link.reset(Settings.startCoreAfterStartingService)
+        stopRequested = false
 
         if (!receiverRegistered) {
             ContextCompat.registerReceiver(service, receiver, IntentFilter().apply {
                 addAction(Action.SERVICE_CLOSE)
+                addAction(Action.LINK_STATE)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
                 }

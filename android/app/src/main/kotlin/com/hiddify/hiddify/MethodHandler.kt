@@ -3,6 +3,7 @@ package com.hiddify.hiddify
 import android.util.Log
 import com.hiddify.hiddify.bg.BoxService
 //import com.hiddify.hiddify.bg.BoxService.Companion.workingDir
+import com.hiddify.hiddify.constant.Action
 import com.hiddify.hiddify.constant.Status
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.MethodCall
@@ -34,6 +35,8 @@ class MethodHandler(private val scope: CoroutineScope) : FlutterPlugin,
             Restart("restart"),
             AddGrpcClientPublicKey("add_grpc_client_public_key"),
             GetGrpcServerPublicKey("get_grpc_server_public_key"),
+            // T-027: приложение сообщает, ответил ли выбранный канал (строка уведомления службы)
+            LinkState("link_state"),
 
         }
     }
@@ -174,6 +177,12 @@ class MethodHandler(private val scope: CoroutineScope) : FlutterPlugin,
 //                    }
 //                }
 //            }
+
+            Trigger.LinkState.method -> {
+                val answered = (call.arguments as? Map<*, *>)?.get(Action.EXTRA_LINK_ANSWERED) as? Boolean ?: false
+                BoxService.reportLink(answered)
+                result.success(true)
+            }
 
             else -> result.notImplemented()
         }

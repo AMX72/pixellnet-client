@@ -177,6 +177,11 @@ jobs:
       - name: Migration tests (key handover contract, bridge, preferences migration) - gate
         run: flutter test test/features/migration test/core/preferences
 
+      # T-027 (находки 1–3, 8 каталога состояний В5.9): «Подключено» — только когда выбранный канал ответил; «Отмена» отменяет;
+      # строка уведомления Android меняется тогда же. Окно, правило значка у часов, отмена, сообщение службе (Kotlin-часть — шаг выше).
+      - name: Connection state tests (window, tray rule, cancel, notification line) - gate
+        run: flutter test test/features/connection
+
       - name: Setup Go
         uses: actions/setup-go@v5
         with:

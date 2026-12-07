@@ -160,6 +160,9 @@ class HiddifyCoreService with InfraLogger {
 
   TaskEither<ConnectionFailure, Unit> start(String path, String name, bool disableMemoryLimit) {
     return TaskEither(() async {
+      // T-027: кэш групп каналов — прошлого подключения; `watchActiveGroups` отдаёт его первым (`startWith(latest)`), и «задержка
+      // выбранного канала» из прошлого раза выглядела бы как ответ канала нового подключения.
+      latest = [];
       statusController.add(currentState = const CoreStatus.starting());
       loggy.debug("starting");
       final background = await core.setupBackground(path, name);
@@ -202,6 +205,23 @@ class HiddifyCoreService with InfraLogger {
           loggy.warning("TUN adapter stuck on attempt ${attempt + 1}/$maxAttempts, cleanup + retry");
           await TunCleanupService.cleanupStaleWindowsTunAdapters();
           await Future.delayed(Duration(milliseconds: 500 * (attempt + 1)));
+        }
+      }
+
+      // T-027 (сверка с ядром, п. 20): «Отключить → Подключить» быстро — ядро ещё останавливается и сразу отвечает
+      // INSTANCE_NOT_STOPPED («запускать можно только остановленное»). Это не сбой запуска: ждём остановку и просим снова
+      // (до 10 раз по полсекунды), окно с ошибкой не показываем.
+      for (var wait = 0;
+          wait < 10 && lastError == null && res?.messageType == MessageType.INSTANCE_NOT_STOPPED;
+          wait++) {
+        loggy.info("core is still stopping, starting again in 500 ms (${wait + 1}/10)");
+        await Future.delayed(const Duration(milliseconds: 500));
+        try {
+          res = await core.bgClient.start(
+            StartRequest(configPath: path, configName: name, disableMemoryLimit: disableMemoryLimit),
+          );
+        } on GrpcError catch (e) {
+          lastError = e;
         }
       }
 
@@ -253,6 +273,7 @@ class HiddifyCoreService with InfraLogger {
         // left("failed to stop core: $e");
       }
       if (!await core.stop()) {}
+      latest = []; // T-027: см. start()
       statusController.add(currentState = const CoreStatus.stopped());
       if (errMsg.isNotEmpty) return left(errMsg);
       return right(unit);
