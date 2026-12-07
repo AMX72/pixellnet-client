@@ -8,6 +8,7 @@ import 'package:gap/gap.dart';
 import 'package:go_router/go_router.dart';
 import 'package:hiddify/core/brand/app_name.dart';
 import 'package:hiddify/core/localization/translations.dart';
+import 'package:hiddify/core/model/failures.dart';
 import 'package:hiddify/core/model/region.dart';
 import 'package:hiddify/core/preferences/general_preferences.dart';
 import 'package:hiddify/core/router/bottom_sheets/bottom_sheets_notifier.dart';
@@ -24,6 +25,31 @@ import 'package:installed_apps/index.dart';
 
 /// Показывать «Автовыбор» и «Поделиться со всеми» (списки Android-GFW-Apps). Скрыто в 0.1.105, возвращено в 0.1.106 (Р-21, 28.11).
 const bool _kShowAutoSelection = true;
+
+/// Ошибка чтения списка приложений в `Scaffold.body`. Не sliver: тело экрана — обычная коробка.
+@visibleForTesting
+class PerAppProxyErrorBody extends StatelessWidget {
+  const PerAppProxyErrorBody(this.message, {super.key});
+
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(FluentIcons.error_circle_24_regular),
+            const Gap(16),
+            Text(message, textAlign: TextAlign.center),
+          ],
+        ),
+      ),
+    );
+  }
+}
 
 class PerAppProxyPage extends HookConsumerWidget with PresLogger {
   const PerAppProxyPage({super.key});
@@ -192,6 +218,10 @@ class PerAppProxyPage extends HookConsumerWidget with PresLogger {
 
     final displayedApps = useMemoized<AsyncValue<List<AppPackageInfo>>>(
       () {
+        // Список приложений не прочитался: показываем ошибку, а не бесконечный кружок (ветка `error:` ниже раньше была недостижима).
+        if (asyncFilteredApps.connectionState == ConnectionState.done && asyncFilteredApps.hasError) {
+          return AsyncValue.error(asyncFilteredApps.error!, asyncFilteredApps.stackTrace ?? StackTrace.empty);
+        }
         if (!(selectedApps.hasValue &&
             selectedApps is AsyncData &&
             asyncFilteredApps.hasData &&
@@ -213,6 +243,7 @@ class PerAppProxyPage extends HookConsumerWidget with PresLogger {
       },
       [
         asyncFilteredApps.connectionState == ConnectionState.done,
+        asyncFilteredApps.hasError,
         hideSystemApps.value,
         selectedApps.hasValue,
         searchQuery.value,
@@ -477,7 +508,9 @@ class PerAppProxyPage extends HookConsumerWidget with PresLogger {
           },
           itemCount: packages.length + 1,
         ),
-        error: (error, _) => SliverErrorBodyPlaceholder(error.toString()),
+        // `Scaffold.body` — коробка, а не sliver: `SliverErrorBodyPlaceholder` здесь роняла экран («RenderSliver в RenderBox»).
+        // Текст — переведённый («не удалось…»), а не сырой `error.toString()`.
+        error: (error, _) => PerAppProxyErrorBody(t.presentShortError(error)),
         loading: () => const Center(child: CircularProgressIndicator()),
       ),
     );

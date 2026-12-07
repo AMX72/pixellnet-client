@@ -180,7 +180,7 @@ jobs:
       # T-027, шаг 4: новое приложение — приём ключа от моста (экраны, порядок запуска, связь /api/trial/link, обновлятор
       # android_app, User-Agent). Этим тестам нужен сгенерированный код, поэтому они здесь, а не в «Migration contract tests».
       - name: New app tests (key import screens, start order, trial link, updater section, user agent, app name) - gate
-        run: flutter test test/features/migration_ui test/features/trial test/features/updater test/core/user_agent_test.dart test/core/brand test/features/background_guard
+        run: flutter test test/features/migration_ui test/features/trial test/features/updater test/core/user_agent_test.dart test/core/brand test/features/background_guard test/features/per_app_proxy
 
       # T-027, шаг 4, R-6 (ревью безопасности): загрузчик подписок не следует перенаправлению с нашего адреса на чужой.
       # Общий клиент (правила, каждый переход, настоящие сокеты), загрузчик подписок, обновлятор вне общего клиента.
