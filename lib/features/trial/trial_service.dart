@@ -6,10 +6,10 @@ import 'package:crypto/crypto.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:hiddify/core/http_client/guarded_http_client.dart';
 import 'package:hiddify/features/diagnostics/diagnostics_service.dart';
 import 'package:hiddify/features/migration/migration_flags.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
-import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -153,8 +153,7 @@ class TrialService {
         return false;
       }
       final legacyHwId = await _legacyHwId();
-      final resp = await http
-          .post(
+      final resp = await guardedPost(
             Uri.parse('$_apiBase/trial/link'),
             headers: {'Content-Type': 'application/json'},
             body: jsonEncode({
@@ -254,8 +253,7 @@ class TrialService {
     final deviceId = await _deviceIdHash();
     DiagnosticsService.instance.event('trial.request', {'device_id': deviceId.substring(0, 8)});
 
-    final resp = await http
-        .post(
+    final resp = await guardedPost(
           Uri.parse('$_apiBase/trial'),
           headers: {'Content-Type': 'application/json'},
           body: jsonEncode({
@@ -314,8 +312,7 @@ class TrialService {
     try {
       final deviceId = await _deviceIdHash();
       final installId = await _installId();
-      final resp = await http
-          .get(Uri.parse('$_apiBase/trial/status?device_id=$deviceId&install_id=$installId'))
+      final resp = await guardedGet(Uri.parse('$_apiBase/trial/status?device_id=$deviceId&install_id=$installId'))
           .timeout(const Duration(seconds: 10));
       if (resp.statusCode != 200) return null;
       final data = jsonDecode(resp.body) as Map<String, dynamic>;

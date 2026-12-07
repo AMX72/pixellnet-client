@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:hiddify/core/http_client/guarded_http_client.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -158,7 +159,8 @@ class ProlongService {
       'lang': lang,
     });
 
-    final client = _client ?? http.Client();
+    // R-6: переходы по перенаправлениям с нашего адреса — только на наши (`GuardedHttpClient`); чужой клиент из теста тоже под правилом
+    final client = GuardedHttpClient(_client);
     try {
       final resp = await client
           .post(

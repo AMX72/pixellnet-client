@@ -1,9 +1,9 @@
 import 'dart:convert';
 
 import 'package:hiddify/core/brand/pixellnet_brand.dart';
+import 'package:hiddify/core/http_client/guarded_http_client.dart';
 import 'package:hiddify/core/localization/locale_preferences.dart';
 import 'package:hiddify/gen/translations.g.dart' show AppLocale;
-import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 class ReferralProfile {
@@ -64,8 +64,7 @@ class ReferralApiService {
     }
 
     try {
-      final resp = await http
-          .get(
+      final resp = await guardedGet(
             Uri.parse('$_apiBase/referral/my?sub_url=${Uri.encodeQueryComponent(subUrl)}'),
           )
           .timeout(const Duration(seconds: 10));
