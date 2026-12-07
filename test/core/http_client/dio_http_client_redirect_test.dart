@@ -48,6 +48,7 @@ class _Net implements HttpClientAdapter {
   @override
   Future<ResponseBody> fetch(RequestOptions options, Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
     asked.add(options);
+    await Future<void>.delayed(Duration.zero); // цикл отдаёт управление: при поломке тест упадёт по времени, а не зависнет
     final r = routes[options.uri.toString()] ?? const _Reply(404, body: 'нет');
     return ResponseBody.fromString(
       r.body,
@@ -176,7 +177,7 @@ void main() {
       final out = await _outcome(() => _client(net).get<String>(_sub));
       expect((out as RedirectBlockedException).reason, RedirectBlockReason.tooManyHops);
       expect(net.asked, hasLength(4));
-    });
+    }, timeout: const Timeout(Duration(seconds: 10)));
 
     test('3xx без Location и с двумя Location — отказ, а не разбор наугад', () async {
       final none = _Net({_sub: const _Reply(302)});

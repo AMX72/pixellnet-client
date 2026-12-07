@@ -59,7 +59,7 @@ void main() {
     });
 
     test('ошибка чтения списка приложений доходит до этой ветки, а не гасится в кружок', () {
-      expect(code, contains('asyncFilteredApps.hasError'));
+      expect(code, contains('if (asyncFilteredApps.connectionState == ConnectionState.done && asyncFilteredApps.hasError) {'));
       expect(code, contains('AsyncValue.error(asyncFilteredApps.error!'));
     });
   });

@@ -28,6 +28,7 @@ class _Seen {
 /// Подставной сервер: адрес → (код, Location, тело). Всё, что не названо, — 404.
 MockClient _server(_Seen seen, Map<String, ({int status, String? location, String body})> routes) => MockClient((req) async {
   seen.requests.add(req);
+  await Future<void>.delayed(Duration.zero); // цикл отдаёт управление: при поломке тест упадёт по времени, а не зависнет
   final r = routes[req.url.toString()] ?? (status: 404, location: null, body: 'no');
   return http.Response(r.body, r.status, headers: {if (r.location != null) 'location': r.location!});
 });
@@ -115,7 +116,7 @@ void main() {
       final out = await _outcome(() => c.get(Uri.parse(_sub)));
       expect((out as RedirectBlockedException).reason, RedirectBlockReason.tooManyHops);
       expect(seen.requests, hasLength(4));
-    });
+    }, timeout: const Timeout(Duration(seconds: 10)));
 
     test('3xx без Location — отказ', () async {
       final seen = _Seen();
