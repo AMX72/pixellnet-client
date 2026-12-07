@@ -33,6 +33,7 @@ import 'package:hiddify/features/profile/notifier/profile_notifier.dart';
 import 'package:hiddify/features/profile/overview/profiles_notifier.dart';
 import 'package:hiddify/features/proxy/active/active_proxy_notifier.dart';
 import 'package:hiddify/features/proxy/channel_status.dart';
+import 'package:hiddify/features/proxy/model/proxy_failure.dart';
 import 'package:hiddify/features/proxy/overview/proxies_overview_notifier.dart';
 import 'package:hiddify/core/brand/pixellnet_brand.dart';
 import 'package:hiddify/features/stats/notifier/stats_notifier.dart';
@@ -824,13 +825,24 @@ void _showServerSheet(BuildContext context, WidgetRef ref) {
       maxHeight: MediaQuery.of(context).size.height * 0.75,
     ),
     builder: (ctx) {
-      return const _ServerPickerBody();
+      return const ServerPickerBody();
     },
   );
 }
 
-class _ServerPickerBody extends ConsumerWidget {
-  const _ServerPickerBody();
+/// Что написать в окне «Выбор канала», когда список каналов не пришёл.
+/// Связь выключена — готовая подсказка «Подключитесь, чтобы увидеть список каналов».
+/// Любой другой сбой — ничего (`null`): сырой текст ошибки («ProxyFailure.…()», сообщение исключения) человеку не показываем
+/// (каталог состояний, раздел 3.6), а своей строки для этого случая нет, новых строк в мост не добавляем.
+/// Признак — тип ошибки, а не её текст: freezed пишет `serviceNotRunning` с маленькой буквы, и поиск по тексту не срабатывал никогда.
+@visibleForTesting
+String? serverPickerErrorText(Translations t, Object error) =>
+    error is ServiceNotRunning ? t.ui.home.connectToSeeServers : null;
+
+/// Окно «Выбор канала». Открытое имя — только ради теста.
+@visibleForTesting
+class ServerPickerBody extends ConsumerWidget {
+  const ServerPickerBody({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -896,11 +908,11 @@ class _ServerPickerBody extends ConsumerWidget {
             child: switch (proxies) {
               AsyncData(value: final group?) => _ServerList(group: group),
               AsyncData() => _ServerEmpty(msg: t.ui.home.noServers),
-              AsyncError(:final error) => _ServerEmpty(
-                  msg: error.toString().contains('ServiceNotRunning')
-                      ? t.ui.home.connectToSeeServers
-                      : t.ui.home.loadError(error: error),
-                ),
+              AsyncError(:final error) => switch (serverPickerErrorText(t, error)) {
+                  final text? => _ServerEmpty(msg: text),
+                  // Любой другой сбой: текст ошибки не показываем вовсе, список просто пуст (обновить — кнопкой в шапке).
+                  null => const SizedBox(height: 24),
+                },
               _ => const Padding(
                   padding: EdgeInsets.all(32),
                   child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
