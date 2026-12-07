@@ -115,12 +115,32 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
     loggy.info("active profile changed, reconnecting (stop -> wait -> start)");
     DiagnosticsService.instance.event('vpn.profile_switch', {'to': profile.id});
     await ref.read(Preferences.startedByUser.notifier).update(true);
-    await _disconnect();
-    await _waitForDisconnected(const Duration(seconds: 10));
-    // v0.1.93: Dart видит Disconnected раньше, чем Android-сервис закроет старое ядро
-    // (Mobile.close) — 500 мс не хватало (createService). Плюс повторы setup в BoxService.
-    await Future<void>.delayed(const Duration(milliseconds: 1500));
-    await _connect();
+    // T-027 (сверка с ядром, п. 3): внутри СВОЕГО перезапуска окно и значок у часов не показывают «Не подключено»
+    // (для них это «Переподключаемся» — presentedConnection). Флаг снимается, когда запуск дошёл до конца или не удался.
+    _restartCancelled = false;
+    _setRestarting(true);
+    try {
+      await _disconnect();
+      await _waitForDisconnected(const Duration(seconds: 10));
+      // v0.1.93: Dart видит Disconnected раньше, чем Android-сервис закроет старое ядро
+      // (Mobile.close) — 500 мс не хватало (createService). Плюс повторы setup в BoxService.
+      await Future<void>.delayed(const Duration(milliseconds: 1500));
+      if (_restartCancelled) {
+        loggy.info("restart cancelled by the user, not connecting");
+        return;
+      }
+      await _connect();
+    } finally {
+      // запуск пошёл — флаг снимет его конец (_connectThrottled); не пошёл (отмена, второй запуск уже идёт) — снимаем сейчас
+      if (!_connectInFlight) _setRestarting(false);
+    }
+  }
+
+  bool _restartCancelled = false;
+
+  void _setRestarting(bool value) {
+    final holder = ref.read(connectionRestartingProvider.notifier);
+    if (holder.state != value) holder.state = value;
   }
 
   Future<void> _waitForDisconnected(Duration timeout) async {
@@ -132,16 +152,33 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
     loggy.warning("disconnect did not finish within $timeout, connecting anyway");
   }
 
+  /// «Отмена» при «Подключение…» (T-027, находка 3 каталога В5.9). Раньше кнопка звала [toggleConnection], а он в
+  /// этом состоянии молча выходил ("switching status, debounce") — отменить было нечем. Человек передумал сам, поэтому,
+  /// как у «Отключить», запоминаем, что связь не нужна (иначе приложение само подключится при следующем запуске).
+  Future<void> cancelConnecting() async {
+    DiagnosticsService.instance.event('vpn.toggle', {'from': 'connecting'});
+    await ref.read(hapticServiceProvider.notifier).lightImpact();
+    await ref.read(Preferences.startedByUser.notifier).update(false);
+    // посреди своего перезапуска (пауза между остановкой и запуском) отменять нечего, кроме самого запуска
+    if (ref.read(connectionRestartingProvider)) _restartCancelled = true;
+    await abortConnection();
+  }
+
   Future<void> abortConnection() async {
     if (state case AsyncData(:final value)) {
       switch (value) {
         case Connected() || Connecting():
           loggy.debug("aborting connection");
+          // Запуск ещё идёт (первые секунды: служба, ядро) — его итог человеку уже не нужен, см. _connectThrottled.
+          _abortRequested = _connectInFlight;
           await _disconnect();
         default:
       }
     }
   }
+
+  bool _connectInFlight = false;
+  bool _abortRequested = false;
 
   final _singleStart = SingleCall();
 
@@ -157,14 +194,30 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
   }
 
   Future<void> _connectThrottled() async {
+    _connectInFlight = true;
+    _abortRequested = false;
+    try {
+      await _connectThrottled0();
+    } finally {
+      _connectInFlight = false;
+      _setRestarting(false);
+    }
+  }
+
+  Future<void> _connectThrottled0() async {
     final activeProfile = await ref.read(activeProfileProvider.future);
     if (activeProfile == null) {
       loggy.info("no active profile, not connecting");
       return;
     }
-    await _connectionRepo.connect(activeProfile, ref.read(Preferences.disableMemoryLimit)).mapLeft((
+    final outcome = await _connectionRepo.connect(activeProfile, ref.read(Preferences.disableMemoryLimit)).mapLeft((
       ConnectionFailure err,
     ) async {
+      if (_abortRequested) {
+        // Человек нажал «Отмена», пока шёл запуск: сбой запуска после этого — не ошибка (его вызвала сама остановка).
+        loggy.info("connect ended with an error after the user cancelled, ignored: $err");
+        return;
+      }
       loggy.warning("error connecting", err);
       //Go err is not normal object to see the go errors are string and need to be dumped
       await ref
@@ -177,6 +230,12 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
       await ref.read(Preferences.startedByUser.notifier).update(false);
       state = AsyncError(err, StackTrace.current);
     }).run();
+    // «Отмена» пришла посреди запуска, а запуск всё же дошёл до конца: остановка, которую мы послали раньше,
+    // могла уйти до того, как ядро поднялось, — гасим ещё раз, иначе связь включится после «Отмены».
+    if (_abortRequested && outcome.isRight()) {
+      loggy.info("connect finished after the user cancelled, stopping again");
+      await _disconnect();
+    }
   }
 
   Future<void> _disconnect() async {
@@ -189,6 +248,10 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
     }).run();
   }
 }
+
+/// `true`, пока приложение само переподключает связь (смена ключа, настроек): остановка → пауза → запуск.
+/// Читают только те, кто показывает состояние человеку (connection_presentation.dart).
+final connectionRestartingProvider = StateProvider<bool>((ref) => false);
 
 @Riverpod(keepAlive: true)
 bool serviceRunning(Ref ref) {

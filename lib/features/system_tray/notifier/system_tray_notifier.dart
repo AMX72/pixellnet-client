@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/core/model/constants.dart';
+import 'package:hiddify/features/connection/model/connection_presentation.dart';
 import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
 import 'package:hiddify/features/proxy/active/active_proxy_notifier.dart';
@@ -17,6 +18,18 @@ import 'package:tray_manager/tray_manager.dart';
 import 'package:window_manager/window_manager.dart';
 
 part 'system_tray_notifier.g.dart';
+
+/// Подсказка у значка у часов: «PXLLNET - Подключено : 131ms». T-027, находка 8: в конце стояла лишняя кавычка
+/// (после «ms» шла кавычка). Вынесено из `_trayTooltip`, чтобы текст можно было проверить тестом.
+String trayTooltipText({
+  required String appName,
+  required String status,
+  required bool connected,
+  required int delayMs,
+}) {
+  final base = '$appName - $status';
+  return connected ? '$base : ${delayMs}ms' : base;
+}
 
 @Riverpod(keepAlive: true)
 class SystemTrayNotifier extends _$SystemTrayNotifier with TrayListener, AppLogger {
@@ -40,13 +53,14 @@ class SystemTrayNotifier extends _$SystemTrayNotifier with TrayListener, AppLogg
           return OutboundInfo(urlTestDelay: 0);
         })
         .then((connection) => connection.urlTestDelay);
+    final restarting = ref.watch(connectionRestartingProvider);
     final connection = await ref
         .watch(connectionNotifierProvider.future)
         .catchError((e) {
           loggy.warning("error getting connection status", e);
           return const ConnectionStatus.disconnected();
         })
-        .then((connection) => _modifyConnectionStatus(connection, urlTestDelay));
+        .then((connection) => _modifyConnectionStatus(connection, urlTestDelay, restarting));
     final serviceMode = ref.watch(ConfigOptions.serviceMode);
 
     await trayManager.setIcon(_trayIconPath(connection), isTemplate: PlatformUtils.isMacOS);
@@ -105,23 +119,19 @@ class SystemTrayNotifier extends _$SystemTrayNotifier with TrayListener, AppLogg
   }
 
   String _trayTooltip(ConnectionStatus connection, int urlTestDelay, Translations t) {
-    final r = "${Constants.appName} - ${connection.present(t)}";
-    if (connection is Connected) {
-      if (Platform.isMacOS) windowManager.setBadgeLabel("${urlTestDelay}ms");
-      return '$r : ${urlTestDelay}ms"';
-    } else {
-      if (Platform.isMacOS) windowManager.setBadgeLabel("-ms");
-      return r;
-    }
+    final connected = connection is Connected;
+    if (Platform.isMacOS) windowManager.setBadgeLabel(connected ? "${urlTestDelay}ms" : "-ms");
+    return trayTooltipText(
+      appName: Constants.appName,
+      status: connection.present(t),
+      connected: connected,
+      delayMs: urlTestDelay,
+    );
   }
 
-  ConnectionStatus _modifyConnectionStatus(ConnectionStatus connection, int urlTestDelay) {
-    if (connection is Connected) {
-      return urlTestDelay > 0 && urlTestDelay < 65000 ? const Connected() : const Connecting();
-    } else {
-      return connection;
-    }
-  }
+  // T-027: то же правило, что у окна и уведомления Android — «Подключено» только когда канал ответил.
+  ConnectionStatus _modifyConnectionStatus(ConnectionStatus connection, int urlTestDelay, bool restarting) =>
+      presentedConnection(connection, urlTestDelay, restarting: restarting);
 
   @override
   Future<void> onTrayMenuItemClick(MenuItem menuItem) async {

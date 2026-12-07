@@ -27,6 +27,7 @@ sourceSets {
         kotlin {
             srcDir '../app/src/main/kotlin'
             include 'com/hiddify/hiddify/migration/*.kt' // не рекурсивно: platform/ сюда не попадает
+            include 'com/hiddify/hiddify/bg/LinkAnswer.kt' // T-027, находки 1–2 каталога В5.9: чистый Kotlin, без android.*
         }
     }
 }
@@ -47,6 +48,8 @@ test {
     systemProperty 'kotlin.dir', file('../app/src/main/kotlin/com/hiddify/hiddify').absolutePath
     systemProperty 'app.gradle', file('../app/build.gradle').absolutePath
     systemProperty 'res.dir', file('../app/src/main/res').absolutePath
+    // T-027: сторона Dart метода `link_state` (имя метода и ключ аргумента должны совпасть с Kotlin)
+    systemProperty 'link.dart', file('../../lib/features/connection/notifier/link_notice_sync.dart').absolutePath
     // Тесты читают эти файлы как текст (манифест, Gradle, исходники службы и Application, ресурсы, эталоны). Gradle об этом не знает,
     // поэтому без объявления правка, например, Application.kt оставляла бы тесты «UP-TO-DATE» и они не запускались бы (нашла мутация).
     inputs.file('../app/src/main/AndroidManifest.xml')
@@ -56,6 +59,7 @@ test {
     inputs.dir('../app/src/main/res')
     inputs.dir('../../test/fixtures/migration')
     inputs.file('../../lib/features/migration/migration_contract.dart')
+    inputs.file('../../lib/features/connection/notifier/link_notice_sync.dart')
     testLogging {
         events 'failed', 'skipped'
         exceptionFormat 'full'
