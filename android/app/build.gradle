@@ -69,6 +69,8 @@ def queryBridgeId = identities.getProperty("bridge.package") + pixellnetIdSuffix
 def queryAppId = identities.getProperty("app.package") + pixellnetIdSuffixValue
 // Служба выдачи ключа (MigrationProvider) включена ТОЛЬКО в режиме моста.
 def migrationProviderEnabled = pixellnetMode == 'bridge' ? 'true' : 'false'
+// Схема ссылок pxllnet:// (Р-20) — только у нового приложения: <activity-alias .PxllnetLinks> включён в режиме app, выключен у моста.
+def pxllnetLinksEnabled = pixellnetMode == 'app' ? 'true' : 'false'
 def peerCertSha256 = identities.getProperty("${peerMode}.cert.sha256").replace(':', '').toLowerCase()
 
 // Ключ v2 (мост): android/key.properties + android/app/pixellnet.keystore, лежат в git (публичный, скомпрометирован;
@@ -157,6 +159,8 @@ android {
                 pixellnetQueryAppId    : queryAppId,
                 // android:enabled у <provider ...MigrationProvider>: true — мост, false — новое приложение
                 pixellnetMigrationProviderEnabled : migrationProviderEnabled,
+                // android:enabled у <activity-alias .PxllnetLinks> (схема pxllnet://): true — новое приложение, false — мост
+                pxllnetLinksEnabled : pxllnetLinksEnabled,
         ]
         // Для кода моста и нового приложения (А2.7/А2.8): кто я и кого проверять при передаче ключа.
         buildConfigField 'String', 'PIXELLNET_MODE', "\"${pixellnetMode}\""
@@ -254,6 +258,7 @@ tasks.register('pixellnetIdentity') {
         println "pixellnet.peerAppId=${peerApplicationId}"
         println "pixellnet.queries=${queryBridgeId},${queryAppId}"
         println "pixellnet.migrationProviderEnabled=${migrationProviderEnabled}"
+        println "pixellnet.pxllnetLinksEnabled=${pxllnetLinksEnabled}"
         println "pixellnet.peerCertSha256=${peerCertSha256}"
         println "pixellnet.signing=${pixellnetMode == 'bridge' ? (hasKeyStore ? 'v2 (key.properties)' : 'debug') : (hasV3Key ? 'v3 (ANDROID_V3_*)' : 'NONE (release build will fail)')}"
     }

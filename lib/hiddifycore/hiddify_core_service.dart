@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:fpdart/fpdart.dart';
 import 'package:grpc/grpc.dart';
 import 'package:hiddify/core/directories/directories_provider.dart';
@@ -11,6 +12,7 @@ import 'package:hiddify/core/preferences/general_preferences.dart';
 import 'package:hiddify/features/connection/model/connection_failure.dart';
 import 'package:hiddify/features/settings/data/config_option_repository.dart';
 import 'package:hiddify/hiddifycore/core_interface/core_interface.dart';
+import 'package:hiddify/hiddifycore/core_ports.dart';
 import 'package:hiddify/hiddifycore/generated/v2/hcommon/common.pb.dart';
 import 'package:hiddify/hiddifycore/generated/v2/hcore/hcore.pb.dart';
 import 'package:hiddify/hiddifycore/generated/v2/hcore/hcore_service.pbgrpc.dart';
@@ -119,8 +121,13 @@ class HiddifyCoreService with InfraLogger {
   /// (.ru, geosite-ru/geoip-ru, Yandex/VK from our core patch). With region=ru every
   /// Russian site went through the VPN exit in Germany, and Ozon/Wildberries/RBC drop
   /// the TLS handshake for foreign datacenter IPs.
-  static String _settingsJson(SingboxConfigOption options) {
+  @visibleForTesting
+  static String settingsJson(SingboxConfigOption options, {CorePorts? ports}) {
     final json = options.toJson();
+    // T-027 (шаг 4): порт «Делиться по сети» ядро держит само (по умолчанию 12338) и от нас его не получало. У нового приложения —
+    // свой (12348), иначе два приложения на одном телефоне с включённым «Делиться по сети» дерутся за один порт. У моста и прежних
+    // сборок значения нет: ядро берёт своё, как всегда.
+    (ports ?? CorePorts.current).applyTo(json);
     final routeRule = json['route-rule'];
     if (routeRule is Map && ((routeRule['rules'] as List?)?.isEmpty ?? true)) {
       json.remove('route-rule');
@@ -138,7 +145,7 @@ class HiddifyCoreService with InfraLogger {
       loggy.debug("changing options");
       // latestOptions = options;
       try {
-        final settingsJson = _settingsJson(options);
+        final settingsJson = HiddifyCoreService.settingsJson(options);
         final res = await core.fgClient.changeHiddifySettings(
           ChangeHiddifySettingsRequest(hiddifySettingsJson: settingsJson),
         );

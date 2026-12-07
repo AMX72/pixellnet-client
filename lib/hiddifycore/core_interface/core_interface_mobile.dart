@@ -7,6 +7,7 @@ import 'package:grpc/grpc.dart';
 import 'package:hiddify/core/model/directories.dart';
 import 'package:hiddify/core/utils/laststeam.dart';
 import 'package:hiddify/hiddifycore/core_interface/core_interface.dart';
+import 'package:hiddify/hiddifycore/core_ports.dart';
 import 'package:hiddify/hiddifycore/core_interface/mtls_channel_cred.dart';
 import 'package:hiddify/hiddifycore/generated/v2/hcore/hcore_service.pbgrpc.dart';
 import 'package:hiddify/hiddifycore/generated/v2/hello/hello.pb.dart';
@@ -28,8 +29,10 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
   late Uint8List serverPublicKey;
   static final cert = CryptoUtils.generateEcKeyPair();
 
-  static const portBack = 17079;
-  static const portFront = 17078;
+  // T-027 (шаг 4): порты gRPC зависят от режима сборки — у нового приложения 17088/17089, у моста и прежних сборок 17078/17079
+  // (`CorePorts`). Числа здесь не пишем: общие порты у двух приложений на одном телефоне — это «core is already started!».
+  int get portBack => CorePorts.current.grpcBack;
+  int get portFront => CorePorts.current.grpcFront;
 
   bool _isBgClientAvailable = false;
   bool _debug = false;
@@ -37,6 +40,8 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
   late LastStream<CoreStatus> _status;
   @override
   Future<String> setup(Directories directories, bool debug, int mode) async {
+    // Обычно набор уже определён в bootstrap; здесь — на случай, если ядро поднимают раньше (повтор после неудачной попытки).
+    await CorePorts.resolve();
     final channelOption = [1, 2].contains(mode)
         ? MTLSChannelCredentials(serverPublicKey: serverPublicKey, clientKey: cert)
         : const ChannelCredentials.insecure();

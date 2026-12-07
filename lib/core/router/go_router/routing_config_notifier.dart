@@ -75,13 +75,14 @@ class RoutingConfigNotifier extends _$RoutingConfigNotifier {
     return RoutingConfig(
       redirect: (context, state) {
         // «Надгробие»: любой путь (в том числе ссылка pixellnet:// — её уже переслал Kotlin) ведёт на один экран; сняли — домой.
+        // Ссылки pixellnet:// и pxllnet:// (новое приложение) разбираются ниже одним правилом: `LinkParser.isAppScheme`.
         if (ref.read(bridgeTombstoneProvider)) {
           return state.matchedLocation == '/tombstone' ? null : '/tombstone';
         }
         if (state.matchedLocation == '/tombstone') return '/home';
         // fix path-parameters for deep link
         String? url;
-        if (LinkParser.protocols.contains(state.uri.scheme)) {
+        if (LinkParser.isAppScheme(state.uri.scheme)) {
           // Android & iOS deep link
           url = state.uri.toString();
         } else if (PlatformUtils.isDesktop && newUrlFromAppLink.isNotEmpty) {

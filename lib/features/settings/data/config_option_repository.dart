@@ -9,6 +9,7 @@ import 'package:hiddify/features/log/model/log_level.dart';
 import 'package:hiddify/features/profile/data/profile_parser.dart';
 import 'package:hiddify/features/route_rules/notifier/rules_notifier.dart';
 import 'package:hiddify/features/settings/model/config_option_failure.dart';
+import 'package:hiddify/hiddifycore/core_ports.dart';
 import 'package:hiddify/hiddifycore/generated/v2/config/route_rule.pb.dart';
 import 'package:hiddify/singbox/model/singbox_config_enum.dart';
 import 'package:hiddify/singbox/model/singbox_config_option.dart';
@@ -105,24 +106,31 @@ abstract class ConfigOptions {
     mapTo: (value) => value.key,
   );
 
+  // T-027 (шаг 4): значения по умолчанию у портов зависят от режима сборки (`CorePorts`): у нового приложения на 10 больше,
+  // чтобы не пересекаться с мостом и прежним приложением на одном телефоне; у моста, ПК и iOS — прежние. Сохранённое значение
+  // человека всегда сильнее (и у старого приложения не переносится: `MigrationPrefs.never`).
   static final mixedPort = PreferencesNotifier.create<int, int>(
     "mixed-port",
-    12334,
+    CorePorts.legacy.mixed,
+    defaultValueFunction: (_) => CorePorts.current.mixed,
     validator: (value) => isPort(value.toString()),
   );
   static final tproxyPort = PreferencesNotifier.create<int, int>(
     "tproxy-port",
-    12335,
+    CorePorts.legacy.tproxy,
+    defaultValueFunction: (_) => CorePorts.current.tproxy,
     validator: (value) => isPort(value.toString()),
   );
   static final redirectPort = PreferencesNotifier.create<int, int>(
     "redirect-port",
-    12336,
+    CorePorts.legacy.redirect,
+    defaultValueFunction: (_) => CorePorts.current.redirect,
     validator: (value) => isPort(value.toString()),
   );
   static final directPort = PreferencesNotifier.create<int, int>(
     "direct-port",
-    12337,
+    CorePorts.legacy.direct,
+    defaultValueFunction: (_) => CorePorts.current.direct,
     validator: (value) => isPort(value.toString()),
   );
 
@@ -173,7 +181,8 @@ abstract class ConfigOptions {
 
   static final clashApiPort = PreferencesNotifier.create<int, int>(
     "clash-api-port",
-    16756,
+    CorePorts.legacy.clashApi,
+    defaultValueFunction: (_) => CorePorts.current.clashApi,
     validator: (value) => isPort(value.toString()),
   );
 

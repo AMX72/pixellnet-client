@@ -33,6 +33,7 @@ import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
 import 'package:hiddify/features/proxy/active/active_proxy_notifier.dart';
 import 'package:hiddify/features/system_tray/notifier/system_tray_notifier.dart';
 import 'package:hiddify/features/window/notifier/window_notifier.dart';
+import 'package:hiddify/hiddifycore/core_ports.dart';
 import 'package:hiddify/hiddifycore/hiddify_core_service_provider.dart';
 import 'package:hiddify/riverpod_observer.dart';
 import 'package:hiddify/utils/utils.dart';
@@ -50,6 +51,13 @@ Future<void> lazyBootstrap(WidgetsBinding widgetsBinding, Environment env, {List
   final stopWatch = Stopwatch()..start();
 
   final container = ProviderContainer(overrides: [environmentProvider.overrideWithValue(env)]);
+
+  // T-027 (шаг 4): порты ядра зависят от режима сборки (новое приложение — свои, мост и ПК — прежние). Самым первым делом: от набора
+  // зависят значения по умолчанию в настройках (`ConfigOptions`) и порты gRPC; ни то ни другое не должно успеть прочитаться раньше.
+  await _safeInit("core ports", () async {
+    final ports = await CorePorts.resolve();
+    Logger.bootstrap.info("core ports: $ports");
+  });
 
   await _init("directories", () => container.read(appDirectoriesProvider.future));
   LoggerController.init(container.read(logPathResolverProvider).appFile().path);

@@ -119,6 +119,27 @@
             </intent-filter>
         </activity>
 
+        <!-- T-027 (шаг 4, Р-20): короткая схема ссылок pxllnet:// — ТОЛЬКО у нового приложения. Отдельный элемент, а не ещё один
+             <data> в фильтре MainActivity: манифест общий для моста и нового приложения (режим сборки — Gradle `pixellnetMode`),
+             и мост не должен занимать новую схему (при двух установленных людям показалось бы окно выбора «какое приложение
+             открыть» уже на новых ссылках). Включается плейсхолдером `pxllnetLinksEnabled`: true у `app`, false у `bridge`
+             (android/app/build.gradle). Прежняя pixellnet:// остаётся в фильтре MainActivity выше: старые ссылки и пересылка
+             из «надгробия» моста работают дальше. Алиас ведёт в ту же MainActivity (launchMode singleTop), данные ссылки доходят как есть. -->
+        <activity-alias
+            android:name=".PxllnetLinks"
+            android:enabled="${pxllnetLinksEnabled}"
+            android:exported="true"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+
+                <data android:scheme="pxllnet" />
+            </intent-filter>
+        </activity-alias>
+
         <activity
             android:name=".ShortcutActivity"
             android:excludeFromRecents="true"

@@ -407,6 +407,26 @@ void main() {
       }
     });
 
+    test('ни один порт прежнего приложения не переносится: ни gRPC, ни порты ядра, ни Clash API (у нового свои)', () async {
+      const oldPorts = {
+        'grpc_port': 17078,
+        'mixed-port': 12334,
+        'tproxy-port': 12335,
+        'redirect-port': 12336,
+        'direct-port': 12337,
+        'clash-api-port': 16756,
+      };
+      final peer = FakePeer(bundleReplies: [bundleOk(bundleJson(prefs: {...oldPorts, 'region': 'ru'}))]);
+      final rig = await _Rig.make(peer: peer);
+      await rig.importer.run();
+      expect(rig.prefs.getString('region'), 'ru', reason: 'перенос прошёл, остальные настройки на месте');
+      for (final k in oldPorts.keys) {
+        expect(rig.prefs.containsKey(k), isFalse, reason: k);
+      }
+      final storedInts = rig.prefs.getKeys().map(rig.prefs.get).whereType<int>().toSet();
+      expect(storedInts.intersection(oldPorts.values.toSet()), isEmpty, reason: 'число порта прежнего приложения не должно оказаться в настройках нового');
+    });
+
     test('ссылка пробного периода с чужого адреса в настройки не попадает', () async {
       final peer = FakePeer(bundleReplies: [bundleOk(bundleJson(prefs: {'pixellnet.trial.subscription_url': evil}))]);
       final rig = await _Rig.make(peer: peer);

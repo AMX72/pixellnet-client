@@ -2,6 +2,7 @@ package com.hiddify.hiddify
 
 import android.content.Context
 import android.util.Base64
+import com.hiddify.hiddify.bg.CorePorts
 import com.hiddify.hiddify.bg.ProxyService
 import com.hiddify.hiddify.bg.VPNService
 import com.hiddify.hiddify.constant.PerAppProxyMode
@@ -150,8 +151,10 @@ object Settings {
             val encoded = Base64.encodeToString(value, Base64.DEFAULT)
             preferences.edit().putString(SettingsKey.GRPC_FLUTTER_PUBLIC_KEY, encoded).apply()
         }
+    // T-027 (шаг 4): значение по умолчанию — по режиму сборки (у нового приложения 17088, у моста и прежних сборок 17078), числом не пишем.
+    // Сохранённое значение (его кладёт `start` из Dart) сильнее.
     var grpcServiceModePort: Int
-        get() = preferences.getInt(SettingsKey.GRPC_PORT, 17078)!!
+        get() = preferences.getInt(SettingsKey.GRPC_PORT, CorePorts.forMode(BuildConfig.PIXELLNET_MODE).front)!!
         set(value) = preferences.edit().putInt(SettingsKey.GRPC_PORT, value).apply()
 
     var startCoreAfterStartingService: Boolean

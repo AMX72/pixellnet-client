@@ -51,7 +51,7 @@ class _WelcomePageState extends ConsumerState<WelcomePage> {
       // Определяем: похоже ли на sub URL / activation key
       final isUrl = text.startsWith('http://') || text.startsWith('https://') ||
           text.startsWith('vless://') || text.startsWith('vmess://') ||
-          text.startsWith('trojan://') || text.startsWith('pixellnet://') ||
+          text.startsWith('trojan://') || text.startsWith('pixellnet://') || text.startsWith('pxllnet://') ||
           text.startsWith('hiddify://');
       final isKey = RegExp(r'^PXN[-_][A-Z0-9]{4,6}[-_][A-Z0-9]{4,6}$', caseSensitive: false).hasMatch(text);
       setState(() {

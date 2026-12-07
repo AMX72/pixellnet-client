@@ -21,7 +21,19 @@ abstract class LinkParser {
   }
 
   // protocols schemas (pixellnet added for share sheet deep links v0.1.44)
+  // Это же список для записи схем в реестр Windows (`my_app_links.dart`): его НЕ расширяем — ПК остаётся как был.
   static const protocols = ['pixellnet', 'hiddify', 'v2ray', 'v2rayn', 'v2rayng', 'clash', 'clashmeta', 'sing-box'];
+
+  /// T-027 (шаг 4, Р-20): короткая схема нового приложения — `pxllnet://import?url=…`. На Android её принимает только оно (отдельный
+  /// `<activity-alias>` в манифесте, включённый лишь в режиме `app`); прежняя `pixellnet://` остаётся: ссылки, которые люди уже получили
+  /// и которые мост пересылает из «надгробия», продолжают работать. Что приложение само раздаёт («Поделиться»), пока по-прежнему `pixellnet://`:
+  /// получатель может сидеть на старом приложении.
+  static const pxllnetScheme = 'pxllnet';
+
+  /// Схемы, которые приложение принимает на входе: прежние [protocols] и новая [pxllnetScheme]. Схема в `Uri` уже в нижнем регистре.
+  static const acceptedSchemes = [...protocols, pxllnetScheme];
+
+  static bool isAppScheme(String scheme) => acceptedSchemes.contains(scheme.toLowerCase());
 
   /// Deep link для нашего PIXELLNET клиента.
   /// Пример: pixellnet://import?url=https://pixellnet.com/sub/TOKEN&name=Pixellnet
@@ -88,7 +100,7 @@ abstract class LinkParser {
     if (uri == null || !uri.hasScheme || !uri.hasAuthority) return null;
     final queryParams = uri.queryParameters;
     switch (uri.scheme) {
-      case 'pixellnet' || 'hiddify':
+      case 'pixellnet' || 'pxllnet' || 'hiddify':
         if (queryParams.containsKey('url')) {
           return (url: queryParams['url']!, name: queryParams['name'] ?? '');
         } else {

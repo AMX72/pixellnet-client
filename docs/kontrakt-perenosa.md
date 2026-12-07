@@ -176,6 +176,8 @@ T-027, шаг 2 (А2.7 и А2.8 строятся на нём). Версия до
 
 **Не переносим** (проверяется тестом, ни один не в списке): `debug_mode`, `pixellnet.install_id`, `working_dir`, `base_dir`, `tmp_dir`, `grpc_port`, `active_config_path`, `config_options_json`, `started_by_user`, `mixed-port`, `tproxy-port`, `redirect-port`, `direct-port`, `clash-api-port`, `pixellnet.updater.last_check`, `pixellnet.updater.banner_dismissed_until`, `update_last_installed_at`, `update_last_installed_version`, `notifications_asked`, всё с `bg_guard_`.
 
+**Порты не переносятся потому, что у нового приложения они свои** (план переезда §2.2): gRPC 17088 / 17089, mixed 12344, tproxy 12345, redirect 12346, direct 12347, Clash API 16766, «Делиться по сети» 12348 — у моста и прежних сборок 17078 / 17079, 12334…12337, 16756, 12338. Набор выбирает режим сборки (`lib/hiddifycore/core_ports.dart`, `android/.../bg/CorePorts.kt`); число из настроек моста вернуло бы новое приложение на порты моста.
+
 Раздельное подключение — не в `prefs`, а в `per_app` (действующие списки пакетов). Таблица `app_proxy_entries` с флагами выбора не переносится.
 
 Источник правды списка — `test/fixtures/migration/prefs_whitelist.json`; оба языка сверены с ним тестом.

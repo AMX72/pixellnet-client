@@ -58,7 +58,11 @@ class TombstoneLinksTest {
     @Test
     fun `the list of schemes is exactly the list of the manifest - a new scheme there must be forwarded here`() {
         val manifest = File(System.getProperty("manifest.file")).readText(Charsets.UTF_8)
-        val inManifest = Regex("""<data\s+android:scheme="([^"]+)"\s*/>""").findAll(manifest).map { it.groupValues[1] }.toSet()
+        // Схемы MainActivity (их занимает и мост). Схема нового приложения pxllnet:// лежит в отдельном <activity-alias>, который в
+        // мосте выключен (PxllnetLinksGuardTest): мост такую ссылку получить не может, пересылать ему нечего.
+        val mainActivity = Regex("""<activity\b[^>]*android:name="\.MainActivity".*?</activity>""", RegexOption.DOT_MATCHES_ALL)
+            .find(manifest)?.value ?: error("в манифесте нет MainActivity")
+        val inManifest = Regex("""<data\s+android:scheme="([^"]+)"\s*/>""").findAll(mainActivity).map { it.groupValues[1] }.toSet()
         assertEquals(inManifest, TombstoneLinks.schemes)
     }
 }

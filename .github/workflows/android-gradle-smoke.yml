@@ -128,6 +128,8 @@ jobs:
           check "pixellnet.manifestLabel=@string/app_label_old" id-bridge.txt
           check "pixellnet.queries=com.pixellnet.vpn,com.pxllnet.app" id-bridge.txt
           check "pixellnet.migrationProviderEnabled=true" id-bridge.txt
+          # схема ссылок pxllnet:// (Р-20) — только у нового приложения; мост её не занимает
+          check "pixellnet.pxllnetLinksEnabled=false" id-bridge.txt
 
           run bridge-mig -PpixellnetIdSuffix=.mig
           check "pixellnet.applicationId=com.pixellnet.vpn.mig" id-bridge-mig.txt
@@ -136,6 +138,7 @@ jobs:
           check "pixellnet.manifestLabel=PIXELLNET (старое) β" id-bridge-mig.txt
           check "pixellnet.queries=com.pixellnet.vpn.mig,com.pxllnet.app.mig" id-bridge-mig.txt
           check "pixellnet.migrationProviderEnabled=true" id-bridge-mig.txt
+          check "pixellnet.pxllnetLinksEnabled=false" id-bridge-mig.txt
 
           run core5 -PpixellnetIdSuffix=.core5 "-PpixellnetLabel=PIXELLNET β"
           check "pixellnet.applicationId=com.pixellnet.vpn.core5" id-core5.txt
@@ -153,6 +156,7 @@ jobs:
           check "pixellnet.queries=com.pixellnet.vpn,com.pxllnet.app" id-app.txt
           # служба выдачи ключа есть только у моста
           check "pixellnet.migrationProviderEnabled=false" id-app.txt
+          check "pixellnet.pxllnetLinksEnabled=true" id-app.txt
 
           run app-mig -PpixellnetMode=app -PpixellnetIdSuffix=.mig
           check "pixellnet.applicationId=com.pxllnet.app.mig" id-app-mig.txt
@@ -160,6 +164,7 @@ jobs:
           check "pixellnet.peerAppId=com.pixellnet.vpn.mig" id-app-mig.txt
           check "pixellnet.queries=com.pixellnet.vpn.mig,com.pxllnet.app.mig" id-app-mig.txt
           check "pixellnet.migrationProviderEnabled=false" id-app-mig.txt
+          check "pixellnet.pxllnetLinksEnabled=true" id-app-mig.txt
 
           # ключ v3 «виден» (подставной файл и пароли — только чтобы проверить выбор подписи, не сам ключ)
           touch "$RUNNER_TEMP/fake.p12"
