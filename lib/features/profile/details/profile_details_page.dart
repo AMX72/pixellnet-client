@@ -289,8 +289,8 @@ class ProfileDetailsPage extends HookConsumerWidget with PresLogger {
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   const Icon(FluentIcons.error_circle_12_filled),
+                  // Только переведённая причина; сырой текст ошибки («ProfileFailure.…()») человеку не показываем.
                   Text(t.presentShortError(error)),
-                  Text(error.toString()),
                 ],
               ),
             ),
