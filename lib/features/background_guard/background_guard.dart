@@ -11,6 +11,7 @@ import 'dart:io' show Platform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:gap/gap.dart';
+import 'package:hiddify/core/brand/app_name.dart';
 import 'package:hiddify/core/brand/pixellnet_brand.dart';
 import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/core/utils/preferences_utils.dart';
@@ -97,7 +98,7 @@ List<_Step> _stepsFor(Translations t, BackgroundStatus s, {required bool openedA
     if (xiaomi)
       _Step(
         title: t.ui.guard.autostartTitle,
-        hint: t.ui.guard.autostartHint,
+        hint: t.ui.guard.autostartHint.brandedAsLabel,
         done: s.autostart == 'allowed' || (s.autostart == 'unknown' && openedAutostart),
         button: t.ui.guard.open,
         action: _Action.openAutostart,
@@ -105,7 +106,7 @@ List<_Step> _stepsFor(Translations t, BackgroundStatus s, {required bool openedA
     if (s.oem == 'huawei' || s.oem == 'honor')
       _Step(
         title: t.ui.guard.launchTitle,
-        hint: t.ui.guard.launchHint,
+        hint: t.ui.guard.launchHint.brandedAsLabel,
         done: openedAutostart,
         button: t.ui.guard.open,
         action: _Action.openAutostart,
@@ -113,7 +114,7 @@ List<_Step> _stepsFor(Translations t, BackgroundStatus s, {required bool openedA
     if (s.oem == 'oppo')
       _Step(
         title: t.ui.guard.autostartTitle,
-        hint: t.ui.guard.switchHint,
+        hint: t.ui.guard.switchHint.brandedAsLabel,
         done: openedAutostart,
         button: t.ui.guard.open,
         action: _Action.openAutostart,
@@ -121,7 +122,7 @@ List<_Step> _stepsFor(Translations t, BackgroundStatus s, {required bool openedA
     if (s.oem == 'vivo')
       _Step(
         title: t.ui.guard.bgTitle,
-        hint: t.ui.guard.allowBgHint,
+        hint: t.ui.guard.allowBgHint.brandedAsLabel,
         done: openedAutostart,
         button: t.ui.guard.open,
         action: _Action.openAutostart,
@@ -244,7 +245,7 @@ class _BackgroundGuardBannerState extends ConsumerState<BackgroundGuardBanner> w
                 const Gap(10),
                 Expanded(
                   child: Text(
-                    t.ui.guard.banner,
+                    t.ui.guard.banner.branded,
                     style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
                   ),
                 ),
@@ -336,12 +337,12 @@ class _BackgroundGuardSheetState extends ConsumerState<_BackgroundGuardSheet> wi
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Text(t.ui.guard.sheetTitle, style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+            Text(t.ui.guard.sheetTitle.branded, style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
             const Gap(6),
             Text(
               allDone
-                  ? t.ui.guard.sheetDone
-                  : t.ui.guard.sheetText,
+                  ? t.ui.guard.sheetDone.branded
+                  : t.ui.guard.sheetText.branded,
               style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
             ),
             // T-027, Н4: после переезда телефон спрашивает эти шаги заново — объясняем, что так и должно быть.

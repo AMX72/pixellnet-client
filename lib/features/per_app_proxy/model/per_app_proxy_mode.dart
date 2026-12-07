@@ -1,3 +1,4 @@
+import 'package:hiddify/core/brand/app_name.dart';
 import 'package:hiddify/core/localization/translations.dart';
 
 enum PerAppProxyMode {
@@ -10,15 +11,15 @@ enum PerAppProxyMode {
   ({String title, String message}) present(TranslationsEn t) => switch (this) {
     off => (
       title: t.pages.settings.routing.generalOptions.perAppProxy.modes.all,
-      message: t.pages.settings.routing.generalOptions.perAppProxy.modes.allMsg,
+      message: t.pages.settings.routing.generalOptions.perAppProxy.modes.allMsg.branded,
     ),
     include => (
       title: t.pages.settings.routing.generalOptions.perAppProxy.modes.proxy,
-      message: t.pages.settings.routing.generalOptions.perAppProxy.modes.proxyMsg,
+      message: t.pages.settings.routing.generalOptions.perAppProxy.modes.proxyMsg.branded,
     ),
     exclude => (
       title: t.pages.settings.routing.generalOptions.perAppProxy.modes.bypass,
-      message: t.pages.settings.routing.generalOptions.perAppProxy.modes.bypassMsg,
+      message: t.pages.settings.routing.generalOptions.perAppProxy.modes.bypassMsg.branded,
     ),
   };
 
@@ -41,11 +42,11 @@ enum AppProxyMode {
   ({String title, String message}) present(Translations t) => switch (this) {
     include => (
       title: t.pages.settings.routing.generalOptions.perAppProxy.modes.proxy,
-      message: t.pages.settings.routing.generalOptions.perAppProxy.modes.proxyMsg,
+      message: t.pages.settings.routing.generalOptions.perAppProxy.modes.proxyMsg.branded,
     ),
     exclude => (
       title: t.pages.settings.routing.generalOptions.perAppProxy.modes.bypass,
-      message: t.pages.settings.routing.generalOptions.perAppProxy.modes.bypassMsg,
+      message: t.pages.settings.routing.generalOptions.perAppProxy.modes.bypassMsg.branded,
     ),
   };
 }

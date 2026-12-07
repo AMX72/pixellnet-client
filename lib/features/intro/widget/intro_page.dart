@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:gap/gap.dart';
 import 'package:hiddify/core/analytics/analytics_controller.dart';
+import 'package:hiddify/core/brand/app_name.dart';
 import 'package:hiddify/core/http_client/dio_http_client.dart';
 import 'package:hiddify/core/localization/locale_preferences.dart';
 import 'package:hiddify/core/localization/translations.dart';
@@ -159,7 +160,7 @@ class IntroPage extends HookConsumerWidget with PresLogger {
                               await UriUtils.tryLaunch(Uri.parse(Constants.licenseUrl));
                             },
                         ),
-                      ),
+                      ).branded,
                       style: theme.textTheme.bodySmall,
                     ),
                   ),

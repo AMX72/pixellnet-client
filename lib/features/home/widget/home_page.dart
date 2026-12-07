@@ -35,6 +35,7 @@ import 'package:hiddify/features/proxy/active/active_proxy_notifier.dart';
 import 'package:hiddify/features/proxy/channel_status.dart';
 import 'package:hiddify/features/proxy/model/proxy_failure.dart';
 import 'package:hiddify/features/proxy/overview/proxies_overview_notifier.dart';
+import 'package:hiddify/core/brand/app_name.dart';
 import 'package:hiddify/core/brand/pixellnet_brand.dart';
 import 'package:hiddify/features/stats/notifier/stats_notifier.dart';
 import 'package:hiddify/features/home/widget/ping_graph.dart';
@@ -118,7 +119,7 @@ class HomePage extends HookConsumerWidget {
           children: [
             Assets.images.logo.svg(height: 20),
             const Gap(10),
-            Text(t.common.appTitle),
+            Text(t.common.appTitle.branded),
           ],
         ),
         actions: [
@@ -252,7 +253,7 @@ class HomePage extends HookConsumerWidget {
                 ListTile(
                   leading: const Icon(Icons.battery_charging_full_outlined, size: 20),
                   title: Text(t.ui.guard.bgTitle),
-                  subtitle: Text(t.ui.home.bgHint,
+                  subtitle: Text(t.ui.home.bgHint.branded,
                       style: const TextStyle(fontSize: 12)),
                   onTap: () {
                     Navigator.of(ctx).pop();

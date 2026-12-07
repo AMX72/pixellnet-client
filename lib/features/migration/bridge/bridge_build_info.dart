@@ -57,6 +57,10 @@ final class BuildInfo {
 
   static BuildInfo? _cached;
 
+  /// Что Kotlin ответил при запуске (`null` — ещё не спрашивали или не ответил). Для мест, где нет `await`: имя приложения в
+  /// текстах (`AppName`). Спрашивается самым первым делом в `bootstrap` (`CorePorts.resolve`), до первого кадра.
+  static BuildInfo? get cached => _cached;
+
   /// Спрашивает Kotlin один раз за запуск. Любая ошибка — [none].
   ///
   /// [android] — подмена для тестов: на настольной машине тест иначе упёрся бы в «не Android».

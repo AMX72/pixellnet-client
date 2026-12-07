@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:gap/gap.dart';
 import 'package:go_router/go_router.dart';
+import 'package:hiddify/core/brand/app_name.dart';
 import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/core/model/region.dart';
 import 'package:hiddify/core/preferences/general_preferences.dart';
@@ -485,9 +486,9 @@ class PerAppProxyPage extends HookConsumerWidget with PresLogger {
   Widget _buildExplanation(BuildContext context, PerAppProxyMode mode, Translations t) {
     final theme = Theme.of(context);
     final (title, hint) = switch (mode) {
-      PerAppProxyMode.off => (t.ui.perApp.offTitle, t.ui.perApp.offHint),
-      PerAppProxyMode.include => (t.ui.perApp.includeTitle, t.ui.perApp.includeHint),
-      PerAppProxyMode.exclude => (t.ui.perApp.excludeTitle, t.ui.perApp.excludeHint),
+      PerAppProxyMode.off => (t.ui.perApp.offTitle.branded, t.ui.perApp.offHint.branded),
+      PerAppProxyMode.include => (t.ui.perApp.includeTitle.branded, t.ui.perApp.includeHint.branded),
+      PerAppProxyMode.exclude => (t.ui.perApp.excludeTitle.branded, t.ui.perApp.excludeHint.branded),
     };
     return Container(
       margin: const EdgeInsets.fromLTRB(16, 8, 16, 8),

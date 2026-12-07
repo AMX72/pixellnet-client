@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:hiddify/core/brand/app_name.dart';
 import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/core/router/dialog/dialog_notifier.dart';
 import 'package:hiddify/core/utils/preferences_utils.dart';
@@ -167,7 +168,7 @@ class BatteryOptimizationWidget extends HookConsumerWidget {
           ? const SizedBox()
           : ListTile(
               title: Text(t.pages.settings.general.ignoreBatteryOptimizations),
-              subtitle: Text(t.pages.settings.general.ignoreBatteryOptimizationsMsg),
+              subtitle: Text(t.pages.settings.general.ignoreBatteryOptimizationsMsg.branded),
               leading: const Icon(Icons.battery_saver_outlined),
               onTap: () async {
                 await ref.read(batteryOptimizationNotifierProvider.notifier).requestToIgnore();

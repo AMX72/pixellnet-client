@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:gap/gap.dart';
 import 'package:hiddify/core/app_info/app_info_provider.dart';
+import 'package:hiddify/core/brand/app_name.dart';
 import 'package:hiddify/core/brand/pixellnet_brand.dart';
 import 'package:hiddify/core/directories/directories_provider.dart';
 import 'package:hiddify/core/localization/translations.dart';
@@ -144,7 +145,7 @@ class AboutPage extends HookConsumerWidget {
                       Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(t.common.appTitle, style: Theme.of(context).textTheme.titleLarge),
+                          Text(t.common.appTitle.branded, style: Theme.of(context).textTheme.titleLarge),
                           const Gap(4),
                           Text("${t.common.version} ${appInfo.presentVersion}"),
                         ],
