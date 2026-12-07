@@ -233,7 +233,7 @@ class MigrationMovedPage extends ConsumerWidget {
         _Body(m.newName),
         // Дата — только когда она пришла с подпиской (в пакете переноса срока нет).
         if (until != null)
-          _Body(m.until(date: formatAccessDate(until, Localizations.localeOf(context).languageCode, ready: dateReady))),
+          _Body(closeSentence(m.until(date: formatAccessDate(until, Localizations.localeOf(context).languageCode, ready: dateReady)))),
         if (ended) ...[
           _Body(m.trialEnded),
           // «Пробный закончился» ведёт на экран «Продлить доступ» (T-028), а не в Telegram.

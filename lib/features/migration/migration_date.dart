@@ -12,6 +12,10 @@ Future<bool> initMigrationDateFormats() async {
   return true;
 }
 
+/// Строка вида «Доступ до $date.»: у ru, be и uk формат даты сам кончается точкой («30 дек. 2026 г.», «р.»), а шаблон перевода
+/// добавляет свою — выходило «г..». Лишняя точка снимается; многоточие («...») не трогается.
+String closeSentence(String text) => text.endsWith('..') && !text.endsWith('...') ? text.substring(0, text.length - 1) : text;
+
 /// [ready] — данные `intl` загружены (`initMigrationDateFormats`). Нет формата для языка — число `дд.мм.гггг`.
 String formatAccessDate(DateTime date, String languageCode, {required bool ready}) {
   if (ready && DateFormat.localeExists(languageCode)) {

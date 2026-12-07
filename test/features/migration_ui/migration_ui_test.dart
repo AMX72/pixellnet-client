@@ -542,6 +542,17 @@ void main() {
       expect(find.text('Подключить'), findsOneWidget);
     });
 
+    uiTest('«Доступ до 30 дек. 2099 г.» — одна точка в конце, а не две (находка шага 7)', (tester) async {
+      final env = (await tester.runAsync(() => _env(listen: false)))!;
+      final c = await container(tester, env, profile: profileWith(expire: DateTime(2099, 12, 30)));
+      await tester.runAsync(() => c.read(migrationDateReadyProvider.future)); // формат даты intl, а не число
+      await tester.pumpWidget(app(c, const MigrationMovedPage()));
+      await tester.pump();
+      await tester.pump();
+      final line = tester.widgetList<Text>(find.byType(Text)).map((w) => w.data ?? '').firstWhere((x) => x.startsWith('Доступ до'));
+      expect(line, 'Доступ до 30 дек. 2099 г.');
+    });
+
     uiTest('срок закончился: «Продлить доступ» вместо «Подключить», не Telegram', (tester) async {
       final env = (await tester.runAsync(() => _env(listen: false)))!;
       final c = await container(tester, env, profile: profileWith(expire: DateTime.now().subtract(const Duration(days: 1))));
@@ -736,6 +747,31 @@ void main() {
 
     test('данные intl ещё не загружены — числом', () {
       expect(formatAccessDate(date, 'ru', ready: false), '14.12.2026');
+    });
+
+    test('«Доступ до …»: ни на одном из 12 языков нет двойной точки; у ru без исправления она была («г..»)', () async {
+      await initMigrationDateFormats();
+      final d = DateTime(2026, 12, 30);
+      for (final l in AppLocale.values) {
+        final t = await l.buildTranslations();
+        final raw = t.ui.migration.until(date: formatAccessDate(d, l.languageCode, ready: true));
+        final line = closeSentence(raw);
+        expect(line.contains('..'), isFalse, reason: '${l.languageCode}: $line');
+        expect(line, contains('2026'), reason: l.languageCode);
+        if (l == AppLocale.ru) {
+          expect(raw, 'Доступ до 30 дек. 2026 г..', reason: 'так было до исправления');
+          expect(line, 'Доступ до 30 дек. 2026 г.');
+        }
+      }
+    });
+
+    test('closeSentence: снимает одну лишнюю точку, остальное не трогает', () {
+      expect(closeSentence('до 30 дек. 2026 г..'), 'до 30 дек. 2026 г.');
+      expect(closeSentence('до 30 дек. 2026 г.'), 'до 30 дек. 2026 г.');
+      expect(closeSentence('Access until Dec 30, 2026.'), 'Access until Dec 30, 2026.');
+      expect(closeSentence('Ждём...'), 'Ждём...', reason: 'многоточие не трогаем');
+      expect(closeSentence(''), '');
+      expect(closeSentence('.'), '.');
     });
 
     test('все 12 языков: либо формат intl, либо число (таджикский и туркменский, если в intl их нет)', () async {
