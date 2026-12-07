@@ -182,6 +182,11 @@ jobs:
       - name: New app tests (key import screens, start order, trial link, updater section, user agent) - gate
         run: flutter test test/features/migration_ui test/features/trial test/features/updater test/core/user_agent_test.dart
 
+      # T-027, шаг 4, R-6 (ревью безопасности): загрузчик подписок не следует перенаправлению с нашего адреса на чужой.
+      # Общий клиент (правила, каждый переход, настоящие сокеты), загрузчик подписок, обновлятор вне общего клиента.
+      - name: Redirect tests (own hosts only, other requests as before) - gate
+        run: flutter test test/core/http_client test/features/profile
+
       # T-027 (находки 1–3, 8 каталога состояний В5.9): «Подключено» — только когда выбранный канал ответил; «Отмена» отменяет;
       # строка уведомления Android меняется тогда же. Окно, правило значка у часов, отмена, сообщение службе (Kotlin-часть — шаг выше).
       - name: Connection state tests (window, tray rule, cancel, notification line) - gate

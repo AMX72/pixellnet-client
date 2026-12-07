@@ -10,6 +10,7 @@ import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:hiddify/core/app_info/app_info_provider.dart';
+import 'package:hiddify/core/http_client/redirect_rules.dart';
 import 'package:hiddify/core/preferences/general_preferences.dart';
 import 'package:hiddify/features/diagnostics/diagnostics_service.dart';
 import 'package:hiddify/features/migration/migration_bundle.dart';
@@ -26,9 +27,11 @@ import 'package:hiddify/features/per_app_proxy/model/per_app_proxy_backup.dart';
 import 'package:hiddify/features/per_app_proxy/model/per_app_proxy_mode.dart';
 import 'package:hiddify/features/profile/data/profile_data_providers.dart';
 import 'package:hiddify/features/profile/model/profile_entity.dart';
+import 'package:hiddify/features/profile/model/profile_failure.dart';
 import 'package:hiddify/features/settings/data/config_option_repository.dart';
 import 'package:hiddify/features/trial/trial_service.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:meta/meta.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -62,9 +65,18 @@ final migrationPeerProvider = Provider<ChannelMigrationPeer>((ref) => ChannelMig
 
 /// Профили приложения для переноса: список, добавление по ссылке, выбор активного.
 class RepoMigrationProfiles implements MigrationProfiles {
-  RepoMigrationProfiles(this._ref);
+  /// [probe] — только для тестов: подставной пробный запрос вместо настоящего.
+  RepoMigrationProfiles(this._ref, {RedirectProbe? probe}) : _probeOverride = probe;
 
   final Ref _ref;
+  final RedirectProbe? _probeOverride;
+
+  /// R-6: сам загрузчик подписок отказался идти за перенаправлением на чужой адрес (общий клиент проверяет каждый переход,
+  /// `RedirectBlockedException`). Это тот же исход, что и отказ пробного запроса: ссылку не качаем, из очереди убираем,
+  /// считаем — иначе между пробой и загрузкой (сервер мог ответить иначе) она сидела бы в очереди и пробовалась снова.
+  @visibleForTesting
+  static bool isRedirectBlocked(Object? failure) =>
+      failure is ProfileUnexpectedFailure && failure.error is RedirectBlockedException;
 
   @override
   Future<List<ExistingProfile>> list() async {
@@ -83,14 +95,15 @@ class RepoMigrationProfiles implements MigrationProfiles {
   Future<AddRemoteResult> addRemote(String url, {required Duration timeout}) async {
     try {
       // R-6: перенаправление на чужой адрес обошло бы список адресов — такую ссылку не качаем.
-      final stays = await RedirectGuard(_probe).staysOnOurHosts(url);
+      final stays = await RedirectGuard(_probeOverride ?? _probe).staysOnOurHosts(url);
       if (stays == false) return AddRemoteResult.blocked;
       final repo = await _ref.read(profileRepositoryProvider.future);
       final token = CancelToken();
       final timer = Timer(timeout, () => token.cancel('timeout'));
       try {
         final result = await repo.upsertRemote(url, cancelToken: token).run();
-        return result.isRight() && !token.isCancelled ? AddRemoteResult.stored : AddRemoteResult.failed;
+        if (result.isRight() && !token.isCancelled) return AddRemoteResult.stored;
+        return result.fold(isRedirectBlocked, (_) => false) ? AddRemoteResult.blocked : AddRemoteResult.failed;
       } finally {
         timer.cancel();
       }
