@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:hiddify/core/brand/app_name.dart';
 import 'package:hiddify/core/brand/pixellnet_brand.dart';
 import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/features/share/widget/share_action_sheet.dart';
@@ -72,8 +73,8 @@ class ShareBottomSheet extends StatelessWidget {
               icon: Icons.shield_moon_outlined,
               iconColor: PixellnetBrand.mocha,
               iconBg: PixellnetBrand.mocha.withOpacity(0.16),
-              title: t.ui.share.keyForApp,
-              subtitle: t.ui.share.keyForAppHint,
+              title: t.ui.share.keyForApp.branded,
+              subtitle: t.ui.share.keyForAppHint.branded,
               trailingBadge: const _RecommendedBadge(),
               onTap: () {
                 Navigator.of(context).pop();
@@ -118,11 +119,11 @@ class ShareBottomSheet extends StatelessWidget {
     final deepLink = LinkParser.generatePixellnetDeepLink(subUrl, profileName);
     ShareActionSheet.show(
       context,
-      title: t.ui.share.keyForApp,
-      subtitle: t.ui.share.keyForAppSheetSubtitle,
+      title: t.ui.share.keyForApp.branded,
+      subtitle: t.ui.share.keyForAppSheetSubtitle.branded,
       primaryLink: deepLink,
       qrPayload: deepLink,
-      messengerPreamble: t.ui.share.appPreamble,
+      messengerPreamble: t.ui.share.appPreamble.branded,
       profileName: profileName,
     );
   }

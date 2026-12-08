@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:hiddify/core/brand/app_name.dart';
 import 'package:hiddify/core/brand/pixellnet_brand.dart';
 import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/features/common/qr_code_dialog.dart';
@@ -211,7 +212,7 @@ class _ShareReferralSheetState extends State<ShareReferralSheet> {
             FilledButton.icon(
               onPressed: () async {
                 Navigator.of(context).pop();
-                await Share.share(profile.inviteText, subject: t.ui.share.referralSubject);
+                await Share.share(profile.inviteText, subject: t.ui.share.referralSubject.branded);
               },
               style: FilledButton.styleFrom(
                 backgroundColor: PixellnetBrand.olive,

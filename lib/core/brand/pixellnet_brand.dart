@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:hiddify/core/brand/app_name.dart';
 import 'package:hiddify/gen/translations.g.dart';
+import 'package:share_plus/share_plus.dart';
 
 /// PIXELLNET brand tokens — Material 3 Dark (AI Studio aesthetic) v5, 2026-11-11.
 ///
@@ -16,12 +18,24 @@ abstract class PixellnetBrand {
   /// Текст «Поделиться приложением» (0.1.105, Р0.1). Единый для главного экрана и «О программе».
   /// Пока есть только связь, поэтому про ИИ-помощника и расширения — «скоро».
   /// Тексты лежат в переводах (`ui.share.appText`), поэтому на каждом языке свой.
-  static String shareText(Translations t) => t.ui.share.appText(url: downloadUrl);
+  /// Имя в тексте — имя ЭТОЙ сборки (решение владельца В-6, 08.12): в новом приложении PXLLNET, в мосте PIXELLNET.
+  /// Ссылка (`download.pixellnet.com`) не меняется.
+  static String shareText(Translations t) => t.ui.share.appText(url: downloadUrl).branded;
 
   /// Текст приглашения друга по реферальной ссылке (0.1.105, Р0.1).
-  /// Основной текст приходит с сервера (`invite_text`, по-русски); это текст на языке приложения —
-  /// запасной без сети и основной на всех языках, кроме русского.
-  static String inviteText(Translations t, String link) => t.ui.share.inviteText(link: link);
+  /// Основной текст приходит с сервера (`invite_text`, по-русски; имя в нём подставляет `ReferralProfile.fromJson`);
+  /// это текст на языке приложения — запасной без сети и основной на всех языках, кроме русского.
+  /// Имя — как в [shareText] (В-6).
+  static String inviteText(Translations t, String link) => t.ui.share.inviteText(link: link).branded;
+
+  /// Тема сообщения при «Поделиться»: имя ЭТОЙ сборки (В-6). Не [appName]: тот всегда `PIXELLNET` (так зовётся старое приложение).
+  static String get shareSubject => AppName.display;
+
+  /// Тема сообщения, когда делятся ключом (`PXLLNET · Имя ключа`).
+  static String keyShareSubject(String displayName) => '${AppName.display} · $displayName';
+
+  /// «Поделиться приложением» (главный экран и «О программе»): текст [shareText], тема [shareSubject].
+  static Future<void> shareApp(Translations t) => Share.share(shareText(t), subject: shareSubject);
 
   // ─── Dark palette (primary) ───
   static const Color bgScaffold = Color(0xFF131314);

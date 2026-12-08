@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:hiddify/core/brand/app_name.dart';
 import 'package:hiddify/core/brand/pixellnet_brand.dart';
 import 'package:hiddify/core/http_client/guarded_http_client.dart';
 import 'package:hiddify/core/localization/locale_preferences.dart';
@@ -26,7 +27,8 @@ class ReferralProfile {
   factory ReferralProfile.fromJson(Map<String, dynamic> json) => ReferralProfile(
         refCode: json['ref_code'] as String? ?? '',
         refLink: json['ref_link'] as String? ?? '',
-        inviteText: json['invite_text'] as String? ?? '',
+        // Текст пишет сервер (по-русски, с именем `PIXELLNET`); имя — ЭТОЙ сборки (В-6): в новом приложении PXLLNET.
+        inviteText: (json['invite_text'] as String? ?? '').branded,
         referralsConfirmed: (json['referrals_confirmed'] as num?)?.toInt() ?? 0,
         referralsPending: (json['referrals_pending'] as num?)?.toInt() ?? 0,
         bonusDaysEarned: (json['bonus_days_earned'] as num?)?.toInt() ?? 0,

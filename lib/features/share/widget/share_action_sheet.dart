@@ -110,7 +110,7 @@ class ShareActionSheet extends StatelessWidget {
                 Navigator.of(context).pop();
                 await Share.share(
                   '$messengerPreamble\n\n$primaryLink',
-                  subject: profileName.isNotEmpty ? profileName : PixellnetBrand.appName,
+                  subject: profileName.isNotEmpty ? profileName : PixellnetBrand.shareSubject,
                 );
               },
               style: FilledButton.styleFrom(

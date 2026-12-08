@@ -3,8 +3,9 @@
 //
 // Проверки: (1) имя по режиму сборки; (2) реестр: каждая строка переводов с именем отнесена к «подставляется» или «не
 // подставляется» и во всех 12 языках имя написано точно как `PIXELLNET` (иначе подстановка промолчит); (3) каждое место, где
-// такая строка показывается, зовёт `.branded`; тексты про старое приложение и тексты для других людей — не зовут;
-// (4) текст с разметкой (`intro.info`) сохраняет стиль и нажатия.
+// такая строка показывается, зовёт `.branded`; тексты про старое приложение и мост — не зовут; (4) текст с разметкой
+// (`intro.info`) сохраняет стиль и нажатия; (5) «Поделиться» и приглашения (В-6): все `Share.share(...)` в `lib` — без имени
+// «PIXELLNET» вручную. Сами тексты «Поделиться» по режимам — `share_name_test.dart` (рядом).
 import 'dart:convert';
 import 'dart:io';
 
@@ -38,6 +39,18 @@ const _brandedByName = {
   'ui.guard.sheetDone',
   'ui.guard.sheetText',
   'ui.home.bgHint',
+  // «Поделиться» и приглашения (В-6, 08.12): в новом приложении подписываем PXLLNET, ссылки прежние
+  'ui.share.keyForApp',
+  'ui.share.keyForAppHint',
+  'ui.share.keyForAppSheetSubtitle',
+  'ui.share.appPreamble',
+  'ui.share.referralSubject',
+};
+
+/// То же, но у строки есть параметры (`$url`, `$link`): имя подставляется ПОСЛЕ параметров — `t.ui.share.appText(url: …).branded`.
+const _brandedWithArgs = {
+  'ui.share.appText',
+  'ui.share.inviteText',
 };
 
 /// Строки окна шагов телефона: имя — как в списке телефона (подпись значка), `.brandedAsLabel`.
@@ -58,14 +71,6 @@ const _kept = {
   'ui.migration.formerly': 'старое имя названо рядом с новым',
   'ui.migration.appLabelOld': 'подпись старого приложения, если телефон её не отдал',
   'ui.bridge.title': 'только мост: «PIXELLNET теперь называется PXLLNET»',
-  // уходят другим людям и ведут на сайт и бота, имя которых решается отдельно
-  'ui.share.appText': 'текст для других людей',
-  'ui.share.inviteText': 'текст для других людей (основной приходит с сервера)',
-  'ui.share.keyForApp': 'получатель может сидеть на старом приложении',
-  'ui.share.keyForAppHint': 'получатель может сидеть на старом приложении',
-  'ui.share.keyForAppSheetSubtitle': 'получатель может сидеть на старом приложении',
-  'ui.share.appPreamble': 'текст для других людей, ведёт на pixellnet.com',
-  'ui.share.referralSubject': 'тема письма для других людей',
   // только Windows / нигде не показывается
   'errors.singbox.missingPrivilegeMsg': 'только Windows',
   'pages.settings.routing.routeRule.rule.outbound(map).proxy': 'выбор правила маршрута у Hiddify, нигде не показывается',
@@ -174,15 +179,16 @@ void main() {
           if (RegExp('pixellnet', caseSensitive: false).hasMatch(_withoutAddresses(text))) found.add(path);
         });
       }
-      final registry = {..._brandedByName, ..._brandedByLabel, ..._kept.keys};
+      final registry = {..._brandedByName, ..._brandedByLabel, ..._brandedWithArgs, ..._kept.keys};
       expect(found.difference(registry), isEmpty, reason: 'новая строка с именем: решите, подставляется ли оно (отчёт, раздел про имя)');
       expect(registry.difference(found), isEmpty, reason: 'в реестре есть строка, которой нет в переводах');
       expect(_brandedByName.intersection(_brandedByLabel), isEmpty);
-      expect(_brandedByName.union(_brandedByLabel).intersection(_kept.keys.toSet()), isEmpty);
+      expect(_brandedByName.union(_brandedByLabel).intersection(_brandedWithArgs), isEmpty);
+      expect(_brandedByName.union(_brandedByLabel).union(_brandedWithArgs).intersection(_kept.keys.toSet()), isEmpty);
     });
 
     test('в новом приложении у подставляемых строк на всех языках нет PIXELLNET, есть PXLLNET; у моста строка не меняется', () async {
-      final paths = {..._brandedByName, ..._brandedByLabel};
+      final paths = {..._brandedByName, ..._brandedByLabel, ..._brandedWithArgs};
       var checked = 0;
       await _setBuildInfo(BuildInfo.modeApp, label: 'PXLLNET');
       for (final l in _langs) {
@@ -258,14 +264,91 @@ void main() {
       expect(text, contains(').branded,'), reason: 'intro.info');
     });
 
-    test('экраны переноса, моста и «Поделиться» подстановку не зовут (там имя называется как есть)', () {
+    test('строки с параметрами («Поделиться», приглашение) показываются как `…(…).branded`: имя — после подстановки параметров', () {
+      final offenders = <String>[];
+      var places = 0;
+      for (final path in _brandedWithArgs) {
+        final name = tail(path);
+        final used = RegExp('$name\\(');
+        final ok = RegExp('$name\\([^)]*\\)\\.branded\\b');
+        for (final f in libFiles) {
+          final lines = f.readAsLinesSync();
+          for (var i = 0; i < lines.length; i++) {
+            final line = lines[i].trimLeft();
+            if (line.startsWith('//') || !used.hasMatch(line)) continue;
+            places++;
+            if (!ok.hasMatch(line)) offenders.add('${f.path}:${i + 1}  $path');
+          }
+        }
+      }
+      expect(places, greaterThanOrEqualTo(_brandedWithArgs.length), reason: 'места найдены: проверка не пустая');
+      expect(offenders, isEmpty, reason: 'показывается без подстановки имени');
+    });
+
+    test('экраны переноса и моста подстановку не зовут (там имя называется как есть)', () {
       final offenders = <String>[];
       for (final f in libFiles) {
         final p = f.path.replaceAll(r'\', '/');
-        if (!(p.contains('lib/features/migration/') || p.contains('lib/features/share/'))) continue;
+        if (!p.contains('lib/features/migration/')) continue;
         if (RegExp(r'\.branded(AsLabel)?\b').hasMatch(f.readAsStringSync())) offenders.add(p);
       }
       expect(offenders, isEmpty);
+    });
+
+    // «Поделиться» и приглашения (В-6). Каждый `Share.share(` в `lib` отнесён сюда; новый вызов без отнесения роняет тест.
+    // Значение — что обязано стоять в аргументах (тема берётся от режима сборки, а не пишется вручную).
+    const shareSites = <String, String>{
+      'lib/core/brand/pixellnet_brand.dart': 'subject: shareSubject',
+      'lib/features/home/widget/home_page.dart': 'PixellnetBrand.keyShareSubject(',
+      'lib/features/share/widget/share_action_sheet.dart': 'PixellnetBrand.shareSubject',
+      'lib/features/share/widget/share_referral_sheet.dart': 'referralSubject.branded',
+    };
+    // не «Поделиться»: отчёт для поддержки, тема по-английски, уходит владельцу
+    const shareKept = <String, String>{'lib/features/developer/widget/developer_page.dart': 'отчёт диагностики для поддержки'};
+
+    /// Аргументы всех `Share.share(…)` в тексте файла (по скобкам, вложенные скобки учтены).
+    List<String> shareCalls(String src) {
+      final out = <String>[];
+      for (final m in RegExp(r'\bShare\.share\(').allMatches(src)) {
+        var depth = 1;
+        var i = m.end;
+        while (i < src.length && depth > 0) {
+          final c = src[i];
+          if (c == '(') depth++;
+          if (c == ')') depth--;
+          i++;
+        }
+        out.add(src.substring(m.end, i - 1));
+      }
+      return out;
+    }
+
+    test('«Поделиться» (В-6): каждый Share.share отнесён, тема не пишется вручную как PIXELLNET', () {
+      final found = <String, List<String>>{};
+      for (final f in libFiles) {
+        final calls = shareCalls(f.readAsStringSync());
+        if (calls.isNotEmpty) found[f.path.replaceAll(r'\', '/')] = calls;
+      }
+      final known = {...shareSites.keys, ...shareKept.keys};
+      expect(found.keys.toSet().difference(known), isEmpty, reason: 'новый Share.share: решите, подставляется ли имя (В-6)');
+      expect(known.difference(found.keys.toSet()), isEmpty, reason: 'в реестре есть файл без Share.share');
+      shareSites.forEach((file, marker) {
+        for (final args in found[file]!) {
+          expect(args, contains(marker), reason: '$file: в аргументах Share.share нет $marker');
+          expect(args, isNot(contains('PIXELLNET')), reason: '$file: имя вручную');
+          expect(args, isNot(contains('PixellnetBrand.appName')), reason: '$file: appName всегда PIXELLNET (старое приложение)');
+          expect(args, isNot(contains('Constants.appName')), reason: '$file: Constants.appName всегда PIXELLNET');
+        }
+      });
+    });
+
+    test('«Поделиться приложением» с главного экрана и из «О программе» идёт через PixellnetBrand.shareApp', () {
+      for (final file in ['lib/features/home/widget/home_page.dart', 'lib/features/about/widget/about_page.dart']) {
+        final src = File(file).readAsStringSync();
+        expect(src, contains('PixellnetBrand.shareApp(t)'), reason: file);
+        expect(src, isNot(contains('PixellnetBrand.shareText(')), reason: '$file: текст собирается внутри shareApp');
+        expect(src, isNot(contains('PixellnetBrand.appName')), reason: file);
+      }
     });
 
     test('заголовок окна в списке недавних (MaterialApp.title) — имя сборки', () {

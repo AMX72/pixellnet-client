@@ -267,10 +267,7 @@ class HomePage extends HookConsumerWidget {
                     style: const TextStyle(fontSize: 12)),
                 onTap: () async {
                   Navigator.of(ctx).pop();
-                  await Share.share(
-                    PixellnetBrand.shareText(t),
-                    subject: PixellnetBrand.appName,
-                  );
+                  await PixellnetBrand.shareApp(t);
                 },
               ),
               ListTile(
@@ -1494,7 +1491,7 @@ class _ActiveKeyHeroState extends State<_ActiveKeyHero> {
                   icon: Icons.ios_share_outlined,
                   label: t.ui.home.share,
                   onTap: () async {
-                    await Share.share(keyOrUrl, subject: 'PIXELLNET · ${widget.displayName}');
+                    await Share.share(keyOrUrl, subject: PixellnetBrand.keyShareSubject(widget.displayName));
                   },
                 ),
               ),

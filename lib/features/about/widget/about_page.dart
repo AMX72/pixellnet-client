@@ -21,7 +21,6 @@ import 'package:hiddify/features/updater/updater_service.dart';
 import 'package:hiddify/gen/assets.gen.dart';
 import 'package:hiddify/utils/utils.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
-import 'package:share_plus/share_plus.dart';
 
 class AboutPage extends HookConsumerWidget {
   const AboutPage({super.key});
@@ -175,10 +174,7 @@ class AboutPage extends HookConsumerWidget {
                 subtitle: Text(t.ui.about.shareAppHint),
                 leading: const Icon(Icons.share_outlined),
                 onTap: () async {
-                  await Share.share(
-                    PixellnetBrand.shareText(t),
-                    subject: PixellnetBrand.appName,
-                  );
+                  await PixellnetBrand.shareApp(t);
                 },
               ),
               ListTile(
