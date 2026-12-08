@@ -80,13 +80,15 @@ class GrpcSecretWiringTest {
     @Test
     fun `Setup of the channel answers the window on failure - kotlin error() no longer swallows it`() {
         val setupBranch = handler.substringAfter("Trigger.Setup.method -> {").substringBefore("Trigger.Start.method -> {")
-        assertTrue(setupBranch.contains("""result.error("setup_failed", it.message, null)"""), setupBranch)
+        // T-027, Б-1, Н-1: работа и ответ разделены — ChannelOutcome.of("setup_failed") { … }.deliverOnMain(result);
+        // что ровно один ответ и на главном потоке, держит MethodHandlerReplyTest, а поведение — ChannelReplyTest
+        assertTrue(setupBranch.contains("""ChannelOutcome.of("setup_failed") {"""), setupBranch)
+        assertTrue(setupBranch.contains("}.deliverOnMain(result)"), setupBranch)
         // kotlin.error(it) бросал исключение, которое глотал внешний runCatching: окно висело на invokeMethod("setup")
         assertFalse(Regex("""(?<![.\w])error\(it\)""").containsMatchIn(handler), "голый error(it) вернулся")
-        val onFailure = setupBranch.substringAfter(".onFailure {").substringBefore("}")
-        assertTrue(onFailure.contains("result.error("), "ответ окну именно через result")
-        // текст ошибки — только it.message: ни самого пароля, ни SetupOptions, ни аргументов вызова
-        assertFalse(onFailure.contains("secret", ignoreCase = true) || onFailure.contains("args"), onFailure)
+        assertFalse(Regex("""\brunCatching\b""").containsMatchIn(handler), "runCatching в обработчике канала глотает сбой до ответа")
+        // текст ошибки ядра окну идёт как есть, из исключения; в самом обработчике он ничем не дополняется
+        assertFalse(setupBranch.contains("it.message"), "текст ошибки собирает ChannelOutcome, обработчик его не трогает")
     }
 
     // --- get_grpc_secret ------------------------------------------------------------------------------------------------

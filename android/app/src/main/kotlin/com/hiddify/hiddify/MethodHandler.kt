@@ -15,6 +15,8 @@ import com.hiddify.core.mobile.SetupOptions
 import com.hiddify.hiddify.bg.Bugs
 import com.hiddify.hiddify.bg.GrpcSecret
 import com.hiddify.hiddify.bg.GrpcSecretNames
+import com.hiddify.hiddify.bg.policy.ChannelOutcome
+import com.hiddify.hiddify.bg.policy.ReplySink
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
@@ -62,28 +64,32 @@ class MethodHandler(private val scope: CoroutineScope) : FlutterPlugin,
         when (call.method) {
             Trigger.AddGrpcClientPublicKey.method -> {
                 GlobalScope.launch {
-                    result.runCatching {
+                    ChannelOutcome.of("add_grpc_client_public_key_failed") {
                         val args = call.arguments as Map<*, *>
                         val clientPub = args["clientPublicKey"] as ByteArray
 //                        Mobile.addGrpcClientPublicKey(clientPub)
                         Settings.grpcFlutterPublicKey = clientPub
-                        success("")
-
-                    }
+                        ""
+                    }.deliverOnMain(result)
                 }
             }
 
             Trigger.GetGrpcServerPublicKey.method -> {
                 GlobalScope.launch {
-                    result.runCatching {
-                        result.success(Mobile.getServerPublicKey())
-                    }
+                    ChannelOutcome.of("get_grpc_server_public_key_failed") {
+                        Mobile.getServerPublicKey()
+                    }.deliverOnMain(result)
                 }
             }
 
             Trigger.Setup.method -> {
                 GlobalScope.launch {
-                    result.runCatching {
+                    // T-027, Б-1, Н-1: одна работа — один ответ окну (ChannelOutcome), и на главном потоке, как у get_grpc_secret.
+                    // Раньше внешний `result.runCatching` глотал сбой разбора аргументов (`args["baseDir"] as String`, …): ответа не было,
+                    // окно висело на invokeMethod("setup"); внутренний `error(it)` был kotlin.error() и тоже ничего не отвечал.
+                    // Порт занят чужим — Mobile.setup бросает «port … is already in use», окно получает setup_failed и не отправляет
+                    // в этот порт ничего с паролем. Текст ошибки ядра пароля не содержит (v2/grpcguard.ValidateSecret и Setup его не называют).
+                    ChannelOutcome.of("setup_failed") {
                         val args = call.arguments as Map<*, *>
                         Settings.baseDir = args["baseDir"] as String
                         Settings.workingDir = args["workingDir"] as String
@@ -92,39 +98,32 @@ class MethodHandler(private val scope: CoroutineScope) : FlutterPlugin,
                         val mode = args["mode"] as Int
                         val grpcPort = args["grpcPort"] as Int
                         Log.d("debugmode","${Settings.debugMode}")
-                        runCatching {
-                            Mobile.setup(
-                                SetupOptions().also {
-                                    it.basePath = Settings.baseDir
-                                    it.workingDir = Settings.workingDir
-                                    it.tempDir = Settings.tempDir
-                                    it.fixAndroidStack = Bugs.fixAndroidStack
-                                    it.mode=mode.toLong()
-                                    it.listen= "127.0.0.1:" + grpcPort
-                                    // T-027, Б-1: пароль внутреннего входа ядра; нет пароля — исключение (без значения), ядро не поднимется
-                                    it.secret = GrpcSecret.get()
-                                    it.debug = Settings.debugMode
-                                },null)
+                        Mobile.setup(
+                            SetupOptions().also {
+                                it.basePath = Settings.baseDir
+                                it.workingDir = Settings.workingDir
+                                it.tempDir = Settings.tempDir
+                                it.fixAndroidStack = Bugs.fixAndroidStack
+                                it.mode=mode.toLong()
+                                it.listen= "127.0.0.1:" + grpcPort
+                                // T-027, Б-1: пароль внутреннего входа ядра; нет пароля — исключение (без значения), ядро не поднимется
+                                it.secret = GrpcSecret.get()
+                                it.debug = Settings.debugMode
+                            },null)
 
 //                            Libbox.setup(Settings.baseDir, Settings.workingDir, Settings.tempDir, false)
-                            Libbox.redirectStderr(File(Settings.workingDir, "stderr2.log").path)
+                        Libbox.redirectStderr(File(Settings.workingDir, "stderr2.log").path)
 
-                            success("")
-                        }.onFailure {
-                            // T-027, Б-1: здесь было `error(it)` — это kotlin.error(), он бросал исключение, а окно (Dart) так и не
-                            // получало ответа и висело на invokeMethod("setup"). Текст ошибки ядра пароля не содержит
-                            // (v2/grpcguard.ValidateSecret и ошибки Setup значения не называют).
-                            result.error("setup_failed", it.message, null)
-                        }
-
-                    }
+                        ""
+                    }.deliverOnMain(result)
                 }
             }
 
 
             Trigger.Start.method -> {
                 scope.launch {
-                    result.runCatching {
+                    // T-027, Б-1, Н-1: как у Setup — сбой разбора аргументов или startService() отвечает окну ошибкой, а не молчанием
+                    ChannelOutcome.of("start_failed") {
                         val args = call.arguments as Map<*, *>
                         Settings.activeConfigPath = args["path"] as String? ?: ""
                         Settings.activeProfileName = args["name"] as String? ?: ""
@@ -140,14 +139,14 @@ class MethodHandler(private val scope: CoroutineScope) : FlutterPlugin,
                         Settings.startCoreAfterStartingService = false
 
                         mainActivity.startService()
-                        success(true)
-                    }
+                        true
+                    }.deliverOnMain(result)
                 }
             }
 
             Trigger.Stop.method -> {
                 scope.launch {
-                    result.runCatching {
+                    ChannelOutcome.of("stop_failed") {
                         val mainActivity = MainActivity.instance
                         val started = mainActivity.serviceStatus.value == Status.Started
                         if (!started) {
@@ -155,8 +154,8 @@ class MethodHandler(private val scope: CoroutineScope) : FlutterPlugin,
                             //    return@launch success(true)
                         }
                         BoxService.stop()
-                        success(true)
-                    }
+                        true
+                    }.deliverOnMain(result)
                 }
             }
 
@@ -213,6 +212,35 @@ class MethodHandler(private val scope: CoroutineScope) : FlutterPlugin,
             }
 
             else -> result.notImplemented()
+        }
+    }
+}
+
+
+/** `MethodChannel.Result` в узком виде [ReplySink]: окну отвечают только через [ChannelOutcome.deliverTo]. */
+private fun MethodChannel.Result.asSink(): ReplySink {
+    val result = this
+    return object : ReplySink {
+        override fun success(value: Any?) {
+            result.success(value)
+        }
+
+        override fun error(code: String, message: String?, details: Any?) {
+            result.error(code, message, details)
+        }
+    }
+}
+
+/**
+ * T-027, Б-1, Н-1: ровно один ответ окну и на главном потоке (как у `get_grpc_secret`). Сбой самой отправки (окна уже нет) не роняет
+ * приложение; в журнал идёт только имя класса исключения.
+ */
+private suspend fun ChannelOutcome.deliverOnMain(result: MethodChannel.Result) {
+    withContext(Dispatchers.Main) {
+        try {
+            deliverTo(result.asSink())
+        } catch (e: Exception) {
+            Log.w(MethodHandler.TAG, "channel reply not delivered: ${e.javaClass.simpleName}")
         }
     }
 }

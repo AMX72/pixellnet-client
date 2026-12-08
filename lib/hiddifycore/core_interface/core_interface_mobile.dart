@@ -39,38 +39,65 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
   bool _debug = false;
 
   late LastStream<CoreStatus> _status;
+
+  /// Для тестов (test/hiddifycore/core_front_order_test.dart): [isAndroid] подменяет платформу, [frontPort] и [backPort] — порты
+  /// фальшивых серверов. Приложение зовёт `CoreInterfaceMobile()` без параметров (core_interface_wrapper.dart).
+  CoreInterfaceMobile({bool? isAndroid, int? frontPort, int? backPort})
+    : _isAndroid = isAndroid ?? Platform.isAndroid,
+      _frontPortOverride = frontPort,
+      _backPortOverride = backPort;
+
+  final bool _isAndroid;
+  final int? _frontPortOverride;
+  final int? _backPortOverride;
+
   @override
   Future<String> setup(Directories directories, bool debug, int mode) async {
     final channelOption = [1, 2].contains(mode)
         ? MTLSChannelCredentials(serverPublicKey: serverPublicKey, clientKey: cert)
         : const ChannelCredentials.insecure();
     _debug = debug;
+    final front = _frontPortOverride ?? portFront;
+    final back = _backPortOverride ?? portBack;
     // T-027, Б-1: на Android ядро отвечает только с паролем — он на каждом вызове всех трёх клиентов (core_auth.dart). Нет пароля — исключение
     // (PlatformException из канала или StateError), его превращает в отказ запуска HiddifyCoreService.setup; ядро без пароля не стартует.
     // iOS сюда тоже приходит, но у него другой вход: заголовок не нужен.
-    final secret = Platform.isAndroid ? await _secrets.get() : null;
-    final clients = CoreClients.create(secret: secret, front: portFront, back: portBack, credentials: channelOption);
+    final secret = _isAndroid ? await _secrets.get() : null;
+    CoreClients clientsWith(String? key) => CoreClients.create(secret: key, front: front, back: back, credentials: channelOption);
+    final clients = clientsWith(secret);
     final helloClient = clients.hello;
     final status = statusChannel.receiveBroadcastStream().map(CoreStatus.fromEvent);
     final alerts = alertsChannel.receiveBroadcastStream().map(CoreStatus.fromEvent);
 
     _status = LastStream(ValueConnectableStream(Rx.merge([status, alerts])).autoConnect());
     try {
-      await helloClient.sayHello(HelloRequest(name: "test"));
-      loggy.info("core is already started!");
-    } catch (e) {
-      //core is not started yet
-
+      // T-027, Б-1, Н-1 (ревью безопасности): СНАЧАЛА наш процесс поднимает вход (Kotlin → Mobile.setup), и только потом окно говорит с ним.
+      // Пока окно свёрнуто, `closeFront` закрыл передний вход, порт свободен, и его мог занять чужой процесс. Раньше здесь первым шёл
+      // `sayHello` с паролем («ядро уже поднято?») — захватчик получал пароль, которым потом бил в фоновый порт. Теперь:
+      //  * вход уже поднят — ядро на `Setup` отвечает «готово», ничего не пересоздавая (hcore/grpc_server.go:63-66);
+      //  * порт занят чужим — `Setup` возвращает ошибку «port … is already in use» (grpc_server.go:239-241), Kotlin отвечает
+      //    PlatformException("setup_failed"), и ни один байт с паролем в этот порт не уходит;
+      //  * вход закрыт нами же (`closeFront`) — `Setup` снова слушает порт (grpc_server.go:411-418, 243-247).
       await methodChannel.invokeMethod("setup", {
         "baseDir": directories.baseDir.path,
         "workingDir": directories.workingDir.path,
         "tempDir": directories.tempDir.path,
-        "grpcPort": portFront,
+        "grpcPort": front,
         "mode": mode,
         "debug": debug,
       });
       final res = await helloClient.sayHello(HelloRequest(name: "test"));
       loggy.info(res.toString());
+    } catch (e) {
+      // Вход не подтверждён. Клиенты с паролем, оставшиеся от прошлого раза, остались бы в `fgClient`/`bgClient` и унесли бы пароль
+      // захватчику первым же вызовом окна (настройки, разбор профиля, закрытие) — заменяем их клиентами без пароля.
+      // Первого раза нет — клиентов и не было, окно видит «ядро не поднято», как раньше.
+      if (isInitialized()) {
+        final unauthenticated = clientsWith(null);
+        fgClient = unauthenticated.fg;
+        bgClient = unauthenticated.bg;
+      }
+      rethrow;
     }
 
     // serverPublicKey = await methodChannel.invokeMethod<Uint8List>("get_grpc_server_public_key") ?? Uint8List.fromList([]);
