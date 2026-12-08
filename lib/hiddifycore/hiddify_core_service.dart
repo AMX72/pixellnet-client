@@ -33,11 +33,12 @@ import 'package:riverpod_annotation/riverpod_annotation.dart';
 import 'package:rxdart/rxdart.dart';
 
 class HiddifyCoreService with InfraLogger {
-  HiddifyCoreService(this.ref);
+  /// [coreInterface] — только для тестов (test/hiddifycore/core_front_order_test.dart); приложение зовёт `HiddifyCoreService(ref)`.
+  HiddifyCoreService(this.ref, {CoreInterface? coreInterface}) : core = coreInterface ?? getCoreInterface();
   final Ref ref;
 
   // CoreHiddifyCoreService() {}
-  final core = getCoreInterface();
+  final CoreInterface core;
 
   CoreStatus currentState = const CoreStatus.stopped();
   final statusController = BehaviorSubject<CoreStatus>();
@@ -100,6 +101,7 @@ class HiddifyCoreService with InfraLogger {
         if (setupResponse.isNotEmpty) {
           return left(setupResponse);
         }
+        _frontClosed = false; // вход поднят и подтверждён (T-027, Б-1, Н-1): его снова можно закрыть при сворачивании
 
         await startListeningLogs("fg", core.fgClient);
         // await startListeningStatus("fg", core.fgClient);
@@ -646,19 +648,29 @@ class HiddifyCoreService with InfraLogger {
     };
   }
 
+  /// T-027, Б-1, Н-1: передний вход ядра закрыт нами при сворачивании окна, его порт свободен. Любой вызов с паролем в него — подарок тому,
+  /// кто порт занял. `closeFront` зовут и на `inactive`, и на `paused` (два раза подряд), а `setup()` сбрасывает признак, когда вход снова
+  /// поднят и подтверждён.
+  bool _frontClosed = false;
+
   Future<void> closeFront() async {
     if (!core.isInitialized()) {
       return;
     }
     if (!core.isSingleChannel()) {
+      if (_frontClosed) return;
+      _frontClosed = true;
       await stopListenSingle("fg");
       await stopListenSingle("bg");
       try {
         await core.fgClient.close(CloseRequest(mode: SetupMode.GRPC_NORMAL_INSECURE));
       } catch (e) {}
-      try {
-        await core.fgClient.close(CloseRequest(mode: SetupMode.GRPC_NORMAL));
-      } catch (e) {}
+      // На Android режима GRPC_NORMAL (mTLS) нет: после первого закрытия этот вызов только ушёл бы с паролем в уже свободный порт.
+      if (!PlatformUtils.isAndroid) {
+        try {
+          await core.fgClient.close(CloseRequest(mode: SetupMode.GRPC_NORMAL));
+        } catch (e) {}
+      }
     }
   }
 

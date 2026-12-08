@@ -339,7 +339,9 @@ void main() {
       expect(RegExp(r'\bCoreClient\(|\bHelloClient\(').hasMatch(mobile), isFalse);
       expect('CoreClients.create('.allMatches(mobile).length, 1);
       expect(mobile.contains("import 'package:hiddify/hiddifycore/core_interface/core_auth.dart';"), isTrue);
-      expect(mobile.contains('Platform.isAndroid ? await _secrets.get() : null'), isTrue, reason: 'на iOS пароль не запрашивается');
+      // платформа — параметр конструктора (для тестов), по умолчанию настоящая; на iOS пароль не запрашивается
+      expect(mobile.contains('_isAndroid = isAndroid ?? Platform.isAndroid'), isTrue, reason: 'платформа по умолчанию — настоящая');
+      expect(mobile.contains('_isAndroid ? await _secrets.get() : null'), isTrue, reason: 'на iOS пароль не запрашивается');
       expect(mobile.indexOf('_secrets.get()'), lessThan(mobile.indexOf('CoreClients.create(')));
       expect(mobile.contains('static final _secrets = CoreSecretSource(methodChannel);'), isTrue, reason: 'один источник на процесс');
       // все три клиента берутся из одного набора
