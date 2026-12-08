@@ -10,6 +10,7 @@ import 'package:flutter/services.dart';
 import 'package:hiddify/features/migration/bridge/bridge_build_info.dart';
 import 'package:hiddify/features/migration/migration_policy.dart';
 import 'package:hiddify/features/updater/android_manifest_section.dart';
+import 'package:hiddify/features/updater/windows_manifest_section.dart';
 import 'package:hiddify/gen/translations.g.dart' show Translations;
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:http/http.dart' as http;
@@ -418,9 +419,13 @@ class UpdaterService {
       final String ghAsset;
       final String version;
       if (Platform.isWindows) {
-        version = (data['version'] as String).replaceFirst('v', '');
-        entry = (data['windows'] as Map<String, dynamic>?)?['zip'] as Map<String, dynamic>?;
-        ghAsset = 'pixellnet-windows-x64-$version.zip';
+        // T-027, шаг 8, находка 2: версия — из самой секции Windows (имя zip / windows.version), а не верхний `version` манифеста.
+        // Верхний растёт от секций Android и порога моста и мог уйти выше версии файла: тогда клиент ставил бы тот же zip по кругу.
+        final winPick = WindowsManifestPick.from(data);
+        if (winPick == null) return (reachable: false, info: null); // как и без секции: запасной источник (GitHub)
+        version = winPick.version;
+        entry = {'file': winPick.file, 'sha256': winPick.sha256};
+        ghAsset = winPick.githubAsset;
       } else {
         // T-027: новое приложение читает секцию `android_app` (и только свой пакет), остальные — `android`, как раньше.
         final abi = await _androidAbi();
