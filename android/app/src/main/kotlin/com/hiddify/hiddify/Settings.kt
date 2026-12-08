@@ -161,6 +161,38 @@ object Settings {
         get() = preferences.getBoolean(SettingsKey.START_CORE_ON_STARTING_SERVICE, false)
         set(value) = preferences.edit().putBoolean(SettingsKey.START_CORE_ON_STARTING_SERVICE, value).apply()
 
+    // T-027, 7б: журнал запусков службы системой (метки времени через запятую; bg/policy/SystemStartGuard.kt).
+    // Запись синхронная (commit): процесс, который система перезапускает по кругу, может умереть сразу после неё.
+    var systemStartLog: String
+        get() = preferences.getString(SettingsKey.SYSTEM_START_LOG, "")!!
+        set(value) {
+            preferences.edit().putString(SettingsKey.SYSTEM_START_LOG, value).commit()
+        }
+
+    /** Когда (мс, стенные часы) система в последний раз пыталась поднять службу, а мы отказали; 0 — не было. Для окна. */
+    val systemStartRefusedAt: Long
+        get() = preferences.getLong(SettingsKey.SYSTEM_START_REFUSED_AT, 0L)
+
+    val systemStartRefusedReason: String
+        get() = preferences.getString(SettingsKey.SYSTEM_START_REFUSED_REASON, "")!!
+
+    /** Запись для окна («связь остановлена, нажмите»). */
+    fun recordSystemStartRefused(reason: String, nowMs: Long) {
+        preferences.edit()
+            .putLong(SettingsKey.SYSTEM_START_REFUSED_AT, nowMs)
+            .putString(SettingsKey.SYSTEM_START_REFUSED_REASON, reason)
+            .commit()
+    }
+
+    /** Человек сам запустил связь: прежняя запись об отказе больше не нужна. */
+    fun clearSystemStartRefused() {
+        if (systemStartRefusedAt == 0L && systemStartRefusedReason.isEmpty()) return
+        preferences.edit()
+            .remove(SettingsKey.SYSTEM_START_REFUSED_AT)
+            .remove(SettingsKey.SYSTEM_START_REFUSED_REASON)
+            .commit()
+    }
+
 
 }
 

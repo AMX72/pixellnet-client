@@ -29,6 +29,7 @@ sourceSets {
             include 'com/hiddify/hiddify/migration/*.kt' // не рекурсивно: platform/ сюда не попадает
             include 'com/hiddify/hiddify/bg/LinkAnswer.kt' // T-027, находки 1–2 каталога В5.9: чистый Kotlin, без android.*
             include 'com/hiddify/hiddify/bg/CorePorts.kt' // T-027, шаг 4: порты gRPC по режиму сборки: чистый Kotlin, без android.*
+            include 'com/hiddify/hiddify/bg/policy/*.kt' // T-027, 7б: политика запуска службы, прибор CPU, опрос по экрану, повтор интерфейса — чистый Kotlin
         }
     }
 }

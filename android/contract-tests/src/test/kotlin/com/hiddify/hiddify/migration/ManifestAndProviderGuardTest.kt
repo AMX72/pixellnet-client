@@ -124,7 +124,7 @@ class ManifestAndProviderGuardTest {
     @Test
     fun `service - a tombstone stops the service at once and asks for no restart, before anything else`() {
         val code = src("bg/BoxService.kt").replace("\r\n", "\n")
-        val body = code.substringAfter("internal fun onStartCommand(): Int {").substringBefore("GlobalScope.launch")
+        val body = code.substringAfter("internal fun onStartCommand(intent: Intent?): Int {").substringBefore("GlobalScope.launch")
         val firstCode = body.lines().map { it.trim() }.first { it.isNotEmpty() && !it.startsWith("//") }
         assertEquals("if (BridgeRuntime.isTombstone(service)) {", firstCode, "надгробие — первая строка onStartCommand")
         val block = body.substringAfter("if (BridgeRuntime.isTombstone(service)) {").substringBefore("}")

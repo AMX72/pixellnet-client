@@ -2,6 +2,7 @@ package com.hiddify.hiddify.bg
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
@@ -25,10 +26,10 @@ import com.hiddify.hiddify.MainActivity
 import com.hiddify.hiddify.R
 import com.hiddify.hiddify.Settings
 import com.hiddify.hiddify.constant.Action
+import com.hiddify.hiddify.bg.policy.ScreenGatedPoll
 import com.hiddify.hiddify.constant.Status
 //import com.hiddify.hiddify.utils.CommandClient
 import com.hiddify.core.libbox.Libbox
-import com.hiddify.hiddify.Application.Companion.notification
 import com.hiddify.hiddify.utils.GrpcClientProvider
 import com.squareup.wire.GrpcClient
 import kotlinx.coroutines.CoroutineScope
@@ -105,7 +106,18 @@ class ServiceNotification(private val status: MutableLiveData<Status>, private v
                 }
     }
 
-    fun show(profileName: String, @StringRes contentTextId: Int) {
+    /**
+     * Показать/обновить уведомление службы переднего плана.
+     *
+     * T-027, 7б: `startForeground` в try/catch. Служба, которую система вернула к жизни после убийства (липкий
+     * перезапуск), может оказаться в фоне, где с API 31 `startForeground` бросает
+     * `ForegroundServiceStartNotAllowedException` (разрешено, например, если пользователь отключил для приложения
+     * оптимизацию батареи). Тогда `false` — вызывающий не продолжает запуск и останавливает службу. Любое другое исключение
+     * летит дальше, как и раньше.
+     *
+     * @return `true` — служба на переднем плане, уведомление показано; `false` — система отказала
+     */
+    fun show(profileName: String, @StringRes contentTextId: Int): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Application.notification.createNotificationChannel(
                 NotificationChannel(
@@ -117,25 +129,50 @@ class ServiceNotification(private val status: MutableLiveData<Status>, private v
                 )
             )
         }
-        service.startForeground(
-            notificationId, notificationBuilder
-                .setContentTitle(profileName.takeIf { it.isNotBlank() } ?: "PIXELLNET")
-                .setContentText(service.getString(contentTextId)).build()
-        )
+        try {
+            service.startForeground(
+                notificationId, notificationBuilder
+                    .setContentTitle(profileName.takeIf { it.isNotBlank() } ?: "PIXELLNET")
+                    .setContentText(service.getString(contentTextId)).build()
+            )
+            return true
+        } catch (e: IllegalStateException) {
+            // ForegroundServiceStartNotAllowedException (API 31+) — потомок IllegalStateException; проверка класса за
+            // проверкой версии, чтобы на старых системах класс не подгружался
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
+                Log.w("notification", "startForeground refused by the system: ${e.javaClass.simpleName}")
+                return false
+            }
+            throw e
+        }
     }
 
 
     suspend fun start() {
         if (Settings.dynamicNotification && checkPermission()) {
 //            commandClient.connect()
-            startListenSystemInfo()
+            // T-027, 7б: СНАЧАЛА приёмник SCREEN_ON/OFF, потом опрос, и опрос только при включённом экране. Раньше опрос
+            // (GetSystemInfo + notify раз в секунду) стартовал первым и безусловно: погас экран до регистрации приёмника
+            // (или служба поднята при выключенном экране — загрузка, запуск системой) — события SCREEN_OFF не будет, и
+            // опрос шёл всю ночь. Логика «экран → опрос» — bg/policy/ScreenGatedPoll.kt (её гоняют тесты).
             withContext(Dispatchers.Main) {
                 registerReceiver()
             }
+            pollGate.sync()
         }
     }
 
+    private val pollGate = ScreenGatedPoll(
+        isScreenOn = { Application.powerManager.isInteractive },
+        begin = { startListenSystemInfo() },
+        end = { stopListenSystemInfo() },
+    )
+
+    /** Идёт ли опрос строки скорости (для прибора cpu-trace.log). */
+    fun isPolling(): Boolean = streamingJob?.isActive == true
+
     private fun registerReceiver() {
+        if (receiverRegistered) return
         service.registerReceiver(this, IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -157,11 +194,11 @@ class ServiceNotification(private val status: MutableLiveData<Status>, private v
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             Intent.ACTION_SCREEN_ON -> {
-                startListenSystemInfo()
+                pollGate.onScreenOn()
             }
 
             Intent.ACTION_SCREEN_OFF -> {
-                stopListenSystemInfo()
+                pollGate.onScreenOff()
             }
         }
     }
@@ -175,8 +212,10 @@ class ServiceNotification(private val status: MutableLiveData<Status>, private v
         }
     }
 
+    @Volatile
     private var streamingJob: Job? = null
 
+    @Synchronized
     fun startListenSystemInfo() {
         // Cancel any previous stream if still running
         Log.d("notification","startListenSystemInfo")
@@ -198,14 +237,16 @@ class ServiceNotification(private val status: MutableLiveData<Status>, private v
                 }
             } catch (e: CancellationException) {
                 // coroutine cancelled normally
+                // T-027, 7б: здесь и ниже было notification.cancel(notificationId). Отмена уведомления службы переднего
+                // плана бессмысленна (система его держит) и при сбое gRPC убирала строку там, где её можно оставить.
                 Log.d("notification", "SystemInfo polling cancelled")
-                notification.cancel(notificationId)
             } catch (e: Exception) {
                 Log.e("notification", "SystemInfo polling failed", e)
-                notification.cancel(notificationId)
             }
         }
     }
+
+    @Synchronized
     fun stopListenSystemInfo(){
         try {
             streamingJob?.cancel()
