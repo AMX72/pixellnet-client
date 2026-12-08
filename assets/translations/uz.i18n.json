@@ -720,7 +720,9 @@
       "unexpected": "Kutilmagan nosozlik",
       "missingVpnPermission": "Ulanish uchun ruxsat kerak",
       "missingNotificationPermission": "Bildirishnomalar uchun ruxsat yoʻq",
-      "core": "Yadro xatosi"
+      "core": "Yadro xatosi",
+      "otherAppBusyTitle": "Aloqa ishga tushmayapti",
+      "otherAppBusy": "Qurilmadagi boshqa ilova aloqaning ishga tushishiga xalaqit bermoqda. Uni yoping yoki qurilmani qayta yoqing."
     },
     "singbox": {
       "serviceNotRunning": "Xizmat ishga tushmagan",

@@ -9,6 +9,7 @@ import 'package:hiddify/core/directories/directories_provider.dart';
 import 'package:hiddify/core/model/directories.dart';
 import 'package:hiddify/core/model/environment.dart';
 import 'package:hiddify/core/preferences/preferences_provider.dart';
+import 'package:hiddify/features/connection/model/connection_failure.dart';
 import 'package:hiddify/hiddifycore/core_interface/core_auth.dart';
 import 'package:hiddify/hiddifycore/core_interface/core_interface.dart';
 import 'package:hiddify/hiddifycore/core_interface/core_interface_mobile.dart';
@@ -654,7 +655,8 @@ void main() {
       expect((await rig.service.generateFullConfigByPath('/p').run()).isLeft(), isTrue);
       expect((await rig.service.validateConfigByPath('/p', '/t', false).run()).isLeft(), isTrue);
       expect((await rig.service.getLANIP().run()).isLeft(), isTrue);
-      await expectLater(rig.service.changeOptions(_FakeOptions()).run(), throwsA(isA<StateError>()));
+      // порт занят чужим — понятный отказ (T-027, мелочи #228: окно «Подключить» говорит об этом словами), не StateError
+      await expectLater(rig.service.changeOptions(_FakeOptions()).run(), throwsA(isA<OtherAppBusy>()));
       final logs = rig.service.watchLogs('x').listen((_) {});
       addTearDown(logs.cancel);
       await _settle();

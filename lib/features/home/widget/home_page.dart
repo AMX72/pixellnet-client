@@ -43,6 +43,7 @@ import 'package:hiddify/features/updater/auto_update_notifier.dart';
 import 'package:hiddify/features/updater/changelog_sheet.dart';
 import 'package:hiddify/features/updater/update_dialog.dart';
 import 'package:hiddify/core/preferences/general_preferences.dart';
+import 'package:hiddify/hiddifycore/core_setup_problem.dart';
 import 'package:hiddify/hiddifycore/generated/v2/hcore/hcore.pb.dart';
 import 'package:hiddify/features/connection/notifier/vpn_permission_recovery.dart';
 import 'package:hiddify/features/onboarding/welcome_page.dart';
@@ -649,6 +650,9 @@ class StatusHero extends ConsumerWidget {
     bool animateDot = false;
 
     final t = ref.watch(translationsProvider).requireValue;
+    // Мелочи проверки #228: передний вход ядра занят чужой программой — под «Не подключено» человеку сказано, что делать
+    // (раньше было только «Не подключено» без причины). Пока связь «Подключено» или «Подключение…», подсказки нет.
+    String? problemText;
     if (conn is Connected) {
       dotColor = PixellnetBrand.success;
       statusTitle = t.connection.connected;
@@ -673,6 +677,7 @@ class StatusHero extends ConsumerWidget {
       subtitle = t.connection.tapToConnect;
       buttonLabel = t.connection.connect;
       buttonFilled = true;
+      problemText = ref.watch(coreSetupProblemProvider)?.message(t);
     }
 
     // «Отмена» при «Подключение…» раньше звала toggleConnection, а он в этом состоянии молча выходил (находка 3).
@@ -712,6 +717,12 @@ class StatusHero extends ConsumerWidget {
               ),
             ],
           ),
+          if (problemText != null)
+            Padding(
+              // под словом статуса: 10 (точка) + 10 (отступ)
+              padding: const EdgeInsets.only(left: 20, top: 6),
+              child: Text(problemText, style: TextStyle(fontSize: 13, height: 1.3, color: PixellnetBrand.warning)),
+            ),
           const Gap(10),
           _HeroInlineRow(
             label: null,
