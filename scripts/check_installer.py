@@ -17,10 +17,12 @@ If ISCC.exe is found (PATH or the default Inno Setup 6 folders) the script is al
 against a dummy source folder - that is the local syntax check. Without ISCC only the gates run;
 the real compile is done by CI (.github/workflows/build-windows.yml).
 
-Usage:  python scripts/check_installer.py [path/to/pixellnet.iss] [--require-iscc]
+Usage:  python scripts/check_installer.py [path/to/pixellnet.iss] [--iscc=PATH] [--require-iscc]
+        (ISCC is also taken from the ISCC environment variable; CI image: Inno Setup 6.7.1)
 Exit:   0 - all gates passed (and compile passed or was skipped), 1 - a gate or the compile
         failed, 2 - --require-iscc was given and ISCC was not found.
 """
+import os
 import re
 import shutil
 import subprocess
@@ -176,12 +178,12 @@ def run_gates(iss_path):
          init is not None and "sing-tun" in init and re.search(r"\bCloseAppAndWait\b", init)
          and init.index("sing-tun") > re.search(r"\bCloseAppAndWait\b", init).start())
     prep = body("PrepareToInstall")
-    gate("PrepareToInstall closes the app again", prep is not None and re.search(r"\bCloseAppAndWait\b", prep))
+    gate("PrepareToInstall closes the app again", prep is not None and re.search(r"\bCloseAppIfRunning\b", prep))
     gate("PrepareToInstall does not block the install (Result := '')",
          prep is not None and re.search(r"Result\s*:=\s*''", prep))
     step = body("CurStepChanged")
     gate("CurStepChanged(ssInstall) closes the app right before the copy and starts the timer",
-         step is not None and re.search(r"ssInstall\s+then\s+begin\s+CloseAppAndWait\b[^;]*;\s*StartGuardTimer\b", step, re.S))
+         step is not None and re.search(r"ssInstall\s+then\s+begin\s+CloseAppIfRunning\b[^;]*;\s*StartGuardTimer\b", step, re.S))
     gate("CurStepChanged(ssPostInstall) stops the timer (it must not kill the app started after install)",
          step is not None and re.search(r"ssPostInstall\s+then\s+begin\s+StopGuardTimer\b", step, re.S))
     deinit = body("DeinitializeSetup")
@@ -189,7 +191,13 @@ def run_gates(iss_path):
 
     # timer (retry inside Inno's wait for a busy file)
     timer_proc = body("GuardTimerProc")
-    gate("GuardTimerProc closes the app (calls KillApp)", timer_proc is not None and re.search(r"\bKillApp\b", timer_proc))
+    gate("GuardTimerProc closes the app (calls KillApp) only if the exe is in use (AppIsRunning)",
+         timer_proc is not None and re.search(r"\bKillApp\b", timer_proc) and re.search(r"\bAppIsRunning\b", timer_proc))
+    gate("BeforeInstall procedure checks AppIsRunning before KillApp (taskkill is slow: ~1 s per call on a test PC)",
+         guard_body is not None and re.search(r"\bAppIsRunning\b", guard_body) and guard_body.index("AppIsRunning") < guard_body.index("KillApp"))
+    running = body("AppIsRunning")
+    gate("AppIsRunning tests the lock on the exe in {app} (CreateFileW, GENERIC_WRITE), not a process name",
+         running is not None and "CreateFileW(" in running and "$40000000" in running and "{app}" in running and "FileExists" in running)
     start_t = body("StartGuardTimer")
     gate("StartGuardTimer uses SetTimer + CreateCallback(@GuardTimerProc)",
          start_t is not None and "SetTimer(" in start_t and "CreateCallback(@GuardTimerProc)" in start_t)
@@ -213,7 +221,12 @@ def run_gates(iss_path):
     gate("[Code] begin/case/try/record count equals end count", opens == closes, f"{opens} vs {closes}")
     non_ascii = sorted({ch for ch in code_str if ord(ch) > 127})
     gate("[Code] has only ASCII outside comments (the file has no BOM)", not non_ascii, "".join(non_ascii))
-    for name in ("KillApp", "CloseAppAndWait", "GuardAppBeforeFile", "GuardTimerProc", "StartGuardTimer", "StopGuardTimer"):
+    # Types of Inno Setup 7 / the main branch of the examples that Inno Setup 6 (6.7.1 on the CI image) does not know:
+    # CI run 48058916790 failed with "Unknown type 'NativeInt'". Use Longword / Longint / Integer / Bool as in the
+    # Examples\CodeDll.iss of the SAME version.
+    bad_types = sorted({m.group(0) for m in re.finditer(r"\b(?:NativeInt|NativeUInt|UINT_PTR|UINT|DWORD|HWND)\b", code_nostr)})
+    gate("[Code] uses only types known to Inno Setup 6 (no NativeInt, UINT_PTR, UINT, DWORD, HWND)", not bad_types, ", ".join(bad_types))
+    for name in ("KillApp", "CloseAppAndWait", "CloseAppIfRunning", "AppIsRunning", "GuardAppBeforeFile", "GuardTimerProc", "StartGuardTimer", "StopGuardTimer"):
         gate(f"[Code] defines {name}", body(name) is not None)
 
     return results
@@ -221,8 +234,11 @@ def run_gates(iss_path):
 
 # ---------------------------------------------------------------- compile (only if ISCC exists)
 
-def find_iscc():
+def find_iscc(explicit=None):
+    """--iscc=PATH, then the ISCC environment variable, then PATH, then the default Inno Setup 6 folders."""
     for cand in (
+        explicit,
+        os.environ.get("ISCC"),
         shutil.which("iscc"),
         shutil.which("ISCC.exe"),
         r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
@@ -252,6 +268,7 @@ def main(argv):
         pass
     args = [a for a in argv[1:] if not a.startswith("--")]
     require_iscc = "--require-iscc" in argv
+    explicit_iscc = next((a.split("=", 1)[1] for a in argv[1:] if a.startswith("--iscc=")), None)
     iss = Path(args[0]) if args else DEFAULT_ISS
     if not iss.is_file():
         print(f"FAIL: {iss} not found")
@@ -262,7 +279,7 @@ def main(argv):
         print(("ok    " if ok else "FAIL  ") + name + (f"  [{detail}]" if detail and not ok else ""))
         failed += 0 if ok else 1
 
-    iscc = find_iscc()
+    iscc = find_iscc(explicit_iscc)
     if iscc is None:
         print("skip  ISCC.exe not found: no local compile (CI compiles the script)")
         if require_iscc:
