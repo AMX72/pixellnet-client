@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Gates for installer/pixellnet.iss (T-027, finding of test run 3, 08.12.2026).
+
+Why: on 08.12 the silent installer (/VERYSILENT /SUPPRESSMSGBOXES) exited with code 5 because
+pixellnet.exe was started again (explorer.exe) in the middle of the file copy; the old script
+closed the app only once, in InitializeSetup. These gates keep the fix from being lost:
+
+  * the app is closed again in PrepareToInstall, at the start of ssInstall, before every copied
+    file (BeforeInstall on the [Files] entry) and by a timer that runs from ssInstall to
+    ssPostInstall (it fires inside Inno's wait for a busy file, i.e. it is the "retry");
+  * the old stale-adapter cleanup, [UninstallRun] (autostart task, DNS rule) and the
+    "run after install" entry are still there;
+  * no restartreplace on app files, AppMutex not set (see the comment in [Setup]);
+  * [Code] has balanced begin/end and ASCII-only string literals (the file has no BOM).
+
+If ISCC.exe is found (PATH or the default Inno Setup 6 folders) the script is also compiled
+against a dummy source folder - that is the local syntax check. Without ISCC only the gates run;
+the real compile is done by CI (.github/workflows/build-windows.yml).
+
+Usage:  python scripts/check_installer.py [path/to/pixellnet.iss] [--require-iscc]
+Exit:   0 - all gates passed (and compile passed or was skipped), 1 - a gate or the compile
+        failed, 2 - --require-iscc was given and ISCC was not found.
+"""
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_ISS = ROOT / "installer" / "pixellnet.iss"
+
+
+# ---------------------------------------------------------------- reading the script
+
+def read_iss(path):
+    return Path(path).read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+
+
+def split_sections(text):
+    """{'setup': [lines], 'files': [...], ...}; lines of ini sections without ';' comments,
+    [Code] kept as is."""
+    sections, current = {}, None
+    for line in text.split("\n"):
+        m = re.match(r"^\s*\[([A-Za-z]+)\]\s*$", line)
+        if m:
+            current = m.group(1).lower()
+            sections.setdefault(current, [])
+            continue
+        if current is None:
+            continue
+        if current != "code" and line.lstrip().startswith(";"):
+            continue
+        sections[current].append(line)
+    return sections
+
+
+def scan_pascal(src, blank_strings):
+    """Same-length copy of Pascal Script source with comments blanked (and string contents
+    blanked if blank_strings). Newlines are kept, so positions of both variants line up."""
+    out, i, n = [], 0, len(src)
+
+    def blank(chunk):
+        return "".join(ch if ch == "\n" else " " for ch in chunk)
+
+    while i < n:
+        c = src[i]
+        if c == "'":
+            j = i + 1
+            while j < n:
+                if src[j] == "'":
+                    if j + 1 < n and src[j + 1] == "'":
+                        j += 2
+                        continue
+                    break
+                j += 1
+            chunk = src[i:j + 1]
+            out.append(blank(chunk) if blank_strings else chunk)
+            i = j + 1
+        elif src.startswith("//", i):
+            j = src.find("\n", i)
+            j = n if j < 0 else j
+            out.append(blank(src[i:j]))
+            i = j
+        elif c == "{":
+            j = src.find("}", i)
+            j = n - 1 if j < 0 else j
+            out.append(blank(src[i:j + 1]))
+            i = j + 1
+        elif src.startswith("(*", i):
+            j = src.find("*)", i)
+            j = n - 2 if j < 0 else j
+            out.append(blank(src[i:j + 2]))
+            i = j + 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+OPEN_TOKENS = ("begin", "case", "try", "record")
+
+
+def find_body(code_nostr, code_str, name):
+    """Text (strings kept) of the begin..end body of function/procedure `name`, or None."""
+    m = re.search(r"(?im)^[ \t]*(?:function|procedure)\s+" + re.escape(name) + r"\b", code_nostr)
+    if not m:
+        return None
+    b = re.compile(r"\bbegin\b", re.I).search(code_nostr, m.end())
+    if not b:
+        return None
+    depth = 0
+    for t in re.finditer(r"\b(begin|case|try|record|end)\b", code_nostr[b.start():], re.I):
+        word = t.group(1).lower()
+        depth += 1 if word in OPEN_TOKENS else -1
+        if depth == 0:
+            return code_str[b.start():b.start() + t.end()]
+    return None
+
+
+# ---------------------------------------------------------------- gates
+
+def run_gates(iss_path):
+    text = read_iss(iss_path)
+    sec = split_sections(text)
+    results = []
+
+    def gate(name, ok, detail=""):
+        results.append((name, bool(ok), detail))
+
+    code_raw = "\n".join(sec.get("code", []))
+    code_nostr = scan_pascal(code_raw, True)
+    code_str = scan_pascal(code_raw, False)
+    body = lambda n: find_body(code_nostr, code_str, n)  # noqa: E731
+
+    # [Setup]
+    setup = {}
+    for line in sec.get("setup", []):
+        m = re.match(r"^\s*([A-Za-z]+)\s*=\s*(.*?)\s*$", line)
+        if m:
+            setup[m.group(1)] = m.group(2)
+    gate("[Setup] CloseApplications=force", setup.get("CloseApplications") == "force", setup.get("CloseApplications"))
+    gate("[Setup] RestartApplications=no", setup.get("RestartApplications") == "no", setup.get("RestartApplications"))
+
+    # [Files]
+    files_lines = [l for l in sec.get("files", []) if l.strip()]
+    app_entry = next((l for l in files_lines if "{#SourceDir}" in l), "")
+    gate("[Files] has the app entry ({#SourceDir})", bool(app_entry))
+    gate("[Files] no restartreplace flag (half-new files until reboot)", not any("restartreplace" in l.lower() for l in files_lines))
+    mb = re.search(r"BeforeInstall:\s*(\w+)", app_entry)
+    guard = mb.group(1) if mb else None
+    gate("[Files] app entry has BeforeInstall", bool(guard))
+    guard_body = body(guard) if guard else None
+    gate("BeforeInstall procedure exists in [Code]", guard_body is not None, guard)
+    gate("BeforeInstall procedure closes the app (calls KillApp)", guard_body is not None and re.search(r"\bKillApp\b", guard_body))
+
+    # closing routine
+    exe_define = re.search(r'(?m)^\s*#define\s+AppExecutable\s+"([^"]+)"', text)
+    const_exe = re.search(r"(?i)\bAppProcessName\s*=\s*'([^']+)'", code_str)
+    gate("AppProcessName equals #define AppExecutable",
+         exe_define and const_exe and exe_define.group(1).lower() == const_exe.group(1).lower(),
+         f"{exe_define.group(1) if exe_define else None} / {const_exe.group(1) if const_exe else None}")
+    kill = body("KillApp")
+    gate("KillApp runs taskkill /F /IM <AppProcessName>",
+         kill is not None and "taskkill" in kill and "'/F /IM '" in kill and re.search(r"\bAppProcessName\b", kill))
+    wait = body("CloseAppAndWait")
+    gate("CloseAppAndWait repeats KillApp until nothing is left",
+         wait is not None and re.search(r"\bwhile\s+KillApp\b", wait))
+
+    # the three closing points
+    init = body("InitializeSetup")
+    gate("InitializeSetup exists and ends with Result := True", init is not None and re.search(r"Result\s*:=\s*True", init))
+    gate("InitializeSetup closes the app", init is not None and re.search(r"\bCloseAppAndWait\b", init))
+    gate("InitializeSetup keeps the stale sing-tun adapter cleanup after closing the app",
+         init is not None and "sing-tun" in init and re.search(r"\bCloseAppAndWait\b", init)
+         and init.index("sing-tun") > re.search(r"\bCloseAppAndWait\b", init).start())
+    prep = body("PrepareToInstall")
+    gate("PrepareToInstall closes the app again", prep is not None and re.search(r"\bCloseAppAndWait\b", prep))
+    gate("PrepareToInstall does not block the install (Result := '')",
+         prep is not None and re.search(r"Result\s*:=\s*''", prep))
+    step = body("CurStepChanged")
+    gate("CurStepChanged(ssInstall) closes the app right before the copy and starts the timer",
+         step is not None and re.search(r"ssInstall\s+then\s+begin\s+CloseAppAndWait\b[^;]*;\s*StartGuardTimer\b", step, re.S))
+    gate("CurStepChanged(ssPostInstall) stops the timer (it must not kill the app started after install)",
+         step is not None and re.search(r"ssPostInstall\s+then\s+begin\s+StopGuardTimer\b", step, re.S))
+    deinit = body("DeinitializeSetup")
+    gate("DeinitializeSetup stops the timer (aborted install)", deinit is not None and re.search(r"\bStopGuardTimer\b", deinit))
+
+    # timer (retry inside Inno's wait for a busy file)
+    timer_proc = body("GuardTimerProc")
+    gate("GuardTimerProc closes the app (calls KillApp)", timer_proc is not None and re.search(r"\bKillApp\b", timer_proc))
+    start_t = body("StartGuardTimer")
+    gate("StartGuardTimer uses SetTimer + CreateCallback(@GuardTimerProc)",
+         start_t is not None and "SetTimer(" in start_t and "CreateCallback(@GuardTimerProc)" in start_t)
+    stop_t = body("StopGuardTimer")
+    gate("StopGuardTimer uses KillTimer", stop_t is not None and "KillTimer(" in stop_t)
+    gate("KillApp is protected against nested calls (KillBusy)",
+         kill is not None and re.search(r"\bKillBusy\b", kill) and "finally" in kill.lower())
+
+    # things that must not be broken
+    unrun = "\n".join(sec.get("uninstallrun", []))
+    gate("[UninstallRun] still removes the autostart task",
+         re.search(r"/Delete /TN \"\"PIXELLNET Autostart\"\"", unrun))
+    gate("[UninstallRun] still removes the DNS (NRPT) rule", "Remove-DnsClientNrptRule" in unrun)
+    run = "\n".join(sec.get("run", []))
+    gate("[Run] still starts the app after install (postinstall, skipifsilent)",
+         "postinstall" in run and "skipifsilent" in run and "{app}" in run)
+
+    # Pascal sanity (no ISCC needed)
+    opens = len(re.findall(r"\b(?:begin|case|try|record)\b", code_nostr, re.I))
+    closes = len(re.findall(r"\bend\b", code_nostr, re.I))
+    gate("[Code] begin/case/try/record count equals end count", opens == closes, f"{opens} vs {closes}")
+    non_ascii = sorted({ch for ch in code_str if ord(ch) > 127})
+    gate("[Code] has only ASCII outside comments (the file has no BOM)", not non_ascii, "".join(non_ascii))
+    for name in ("KillApp", "CloseAppAndWait", "GuardAppBeforeFile", "GuardTimerProc", "StartGuardTimer", "StopGuardTimer"):
+        gate(f"[Code] defines {name}", body(name) is not None)
+
+    return results
+
+
+# ---------------------------------------------------------------- compile (only if ISCC exists)
+
+def find_iscc():
+    for cand in (
+        shutil.which("iscc"),
+        shutil.which("ISCC.exe"),
+        r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+        r"C:\Program Files\Inno Setup 6\ISCC.exe",
+    ):
+        if cand and Path(cand).is_file():
+            return cand
+    return None
+
+
+def compile_iss(iscc, iss_path):
+    with tempfile.TemporaryDirectory() as tmp:
+        src, out = Path(tmp) / "src", Path(tmp) / "out"
+        (src / "data").mkdir(parents=True)
+        out.mkdir()
+        (src / "pixellnet.exe").write_bytes(b"MZ dummy")
+        (src / "data" / "x.bin").write_bytes(b"x")
+        cmd = [iscc, "/Q", f"/DSourceDir={src}", f"/DOutputDir={out}", "/DAppVersion=0.0.0-check", str(iss_path)]
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+        return r.returncode, (r.stdout or "") + (r.stderr or "")
+
+
+def main(argv):
+    try:
+        sys.stdout.reconfigure(errors="replace")
+    except Exception:
+        pass
+    args = [a for a in argv[1:] if not a.startswith("--")]
+    require_iscc = "--require-iscc" in argv
+    iss = Path(args[0]) if args else DEFAULT_ISS
+    if not iss.is_file():
+        print(f"FAIL: {iss} not found")
+        return 1
+
+    failed = 0
+    for name, ok, detail in run_gates(iss):
+        print(("ok    " if ok else "FAIL  ") + name + (f"  [{detail}]" if detail and not ok else ""))
+        failed += 0 if ok else 1
+
+    iscc = find_iscc()
+    if iscc is None:
+        print("skip  ISCC.exe not found: no local compile (CI compiles the script)")
+        if require_iscc:
+            return 2
+    else:
+        code, output = compile_iss(iscc, iss)
+        print(("ok    " if code == 0 else "FAIL  ") + f"ISCC compile ({iscc}) exit {code}")
+        if code != 0:
+            print(output[-3000:])
+            failed += 1
+
+    print(f"\n{'FAILED' if failed else 'PASSED'}: {failed} problem(s)")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
