@@ -112,10 +112,10 @@ class LinkAnswerTest {
         assertTrue(handler.contains("if (status.value == Status.Started)"), handler)
         assertTrue(handler.contains("notification.show(activeProfileName, statusText())"), handler)
         // новый запуск сбрасывает ответ; сброс — после проверки «уже запущена», надгробие по-прежнему первым
-        val start = box.substringAfter("internal fun onStartCommand(): Int {").substringBefore("GlobalScope.launch")
+        val start = box.substringAfter("internal fun onStartCommand(intent: Intent?): Int {").substringBefore("GlobalScope.launch")
         assertTrue(start.contains("link.reset(Settings.startCoreAfterStartingService)"), start)
         assertTrue(start.indexOf("BridgeRuntime.isTombstone(service)") < start.indexOf("link.reset("))
-        assertTrue(start.indexOf("if (status.value != Status.Stopped) return Service.START_NOT_STICKY") < start.indexOf("link.reset("))
+        assertTrue(start.indexOf("if (!decision.proceed) {") in 0 until start.indexOf("link.reset("))
     }
 
     @Test

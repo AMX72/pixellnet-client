@@ -23,6 +23,13 @@ object SettingsKey {
 
     const val START_CORE_ON_STARTING_SERVICE = "${KEY_PREFIX}starting_core_on_starting_service"
 
+    // T-027, 7б: защита от цикла липких перезапусков. Журнал запусков системой — только для Kotlin (без flutter.);
+    // запись «запуск системой отклонён» — с flutter., чтобы окно могло прочитать её через shared_preferences
+    // (Long — время в мс по стенным часам; строка — причина: "limit" | "foreground_denied").
+    const val SYSTEM_START_LOG = "system_start_log"
+    const val SYSTEM_START_REFUSED_AT = "${KEY_PREFIX}system_start_refused_at"
+    const val SYSTEM_START_REFUSED_REASON = "${KEY_PREFIX}system_start_refused_reason"
+
     const val WORKING_DIR = "working_dir"
     const val BASE_DIR = "base_dir"
     const val TMP_DIR = "tmp_dir"

@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.Uri
+import android.net.VpnService
 import android.os.Build
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
@@ -24,6 +25,8 @@ import com.hiddify.hiddify.Settings
 import com.hiddify.hiddify.constant.Action
 import com.hiddify.hiddify.constant.Alert
 import com.hiddify.hiddify.constant.Status
+import com.hiddify.hiddify.bg.policy.StartPolicy
+import com.hiddify.hiddify.bg.policy.SystemStartGuard
 import com.hiddify.hiddify.migration.platform.BridgeRuntime
 import com.hiddify.core.mobile.SetupOptions
 
@@ -43,6 +46,7 @@ import com.hiddify.hiddify.constant.Bugs
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -56,6 +60,10 @@ class BoxService(
 
     companion object {
         private const val TAG = "A/BoxService"
+
+        // T-027, 7б: причины записи для окна (Settings.systemStartRefusedReason)
+        private const val REFUSED_LIMIT = "limit"
+        private const val REFUSED_FOREGROUND_DENIED = "foreground_denied"
 
         private var initializeOnce = false
         private lateinit var workingDir: File
@@ -129,6 +137,11 @@ class BoxService(
     private val status = MutableLiveData(Status.Stopped)
     private val binder = ServiceBinder(status)
     private val notification = ServiceNotification(status, service)
+    // T-027, 7б: прибор «куда уходит процессор при выключенном экране» (файл cpu-trace.log)
+    private val cpuTrace = CpuTraceRunner(service) { notification.isPolling() }
+    // T-027, 7б, (а): не больше 3 запусков системой за 15 минут (журнал — в настройках, переживает смерть процесса)
+    private val startGuard = SystemStartGuard(SettingsStartLedger)
+    private var stableResetJob: Job? = null
     // T-027 (находки 1–2 каталога В5.9): «Работает» в уведомлении — только когда выбранный канал ответил (сообщает Dart).
     private val link = LinkAnswer()
     // T-027 (сверка с ядром, п. 19): остановка пришла, пока служба ещё поднималась. Mobile.setup прервать нельзя, и он, закончив
@@ -166,8 +179,14 @@ class BoxService(
         try {
             status.postValue(Status.Starting)
             Log.d(TAG, "starting service")
-            withContext(Dispatchers.Main) {
+            // T-027, 7б: система могла не пустить службу на передний план (липкий перезапуск из фона, API 31+) — тогда
+            // ядро не поднимаем, службу останавливаем и оставляем окну запись
+            val foregroundAllowed = withContext(Dispatchers.Main) {
                 notification.show(activeProfileName, R.string.status_starting)
+            }
+            if (!foregroundAllowed) {
+                giveUpStart(REFUSED_FOREGROUND_DENIED)
+                return
             }
 
             val selectedConfigPath = Settings.activeConfigPath
@@ -223,6 +242,8 @@ class BoxService(
                 return
             }
             status.postValue(Status.Started)
+            cpuTrace.start()
+            scheduleStableReset()
 
             if (Settings.startCoreAfterStartingService){
                 Mobile.start("","")
@@ -258,6 +279,36 @@ class BoxService(
         // Пока служба не поднята или уже останавливается, уведомления нет или оно уходит: строку подхватит startService()
         if (status.value == Status.Started) {
             notification.show(activeProfileName, statusText())
+        }
+    }
+
+    /**
+     * T-027, 7б: служба не смогла встать на передний план. Ядро не поднято; гасим службу целиком (`stopSelf` сильнее
+     * возвращённого ранее `START_STICKY`: остановленную службу система не перезапускает) и пишем причину для окна.
+     * Флаг «запускал человек» не трогаем: это не его остановка, следующая загрузка или нажатие всё поднимут.
+     */
+    private suspend fun giveUpStart(reason: String) {
+        Log.w(TAG, "start given up: $reason")
+        Settings.recordSystemStartRefused(reason, System.currentTimeMillis())
+        withContext(Dispatchers.Main) {
+            if (receiverRegistered) {
+                service.unregisterReceiver(receiver)
+                receiverRegistered = false
+            }
+            status.value = Status.Stopped
+            service.stopSelf()
+        }
+    }
+
+    /** T-027, 7б: ядро проработало 10 минут подряд — журнал системных запусков обнуляем. */
+    @OptIn(DelicateCoroutinesApi::class)
+    private fun scheduleStableReset() {
+        stableResetJob?.cancel()
+        stableResetJob = GlobalScope.launch(Dispatchers.IO) {
+            delay(SystemStartGuard.STABLE_AFTER_MS)
+            if (status.value == Status.Started && !stopRequested) {
+                startGuard.reset()
+            }
         }
     }
 
@@ -319,6 +370,11 @@ class BoxService(
     private fun stopService() {
         if (status.value == Status.Stopped) return
         stopRequested = true
+        // T-027, 7б: остановка человеком (кнопка, плитка, ярлык, перенос ключа) — флаг «запускал человек» снимаем ПЕРВЫМ,
+        // до всего долгого: если процесс умрёт на середине остановки, липкий перезапуск увидит «не просили» и погаснет
+        Settings.startedByUser = false
+        stableResetJob?.cancel()
+        cpuTrace.stop()
         status.value = Status.Stopping
         if (receiverRegistered) {
             service.unregisterReceiver(receiver)
@@ -350,7 +406,6 @@ class BoxService(
 //                Seq.destroyRef(refnum)
 //            }
 //            commandServer = null
-            Settings.startedByUser = false
             withContext(Dispatchers.Main) {
                 Mobile.close(4L)
                 status.value = Status.Stopped
@@ -362,6 +417,8 @@ class BoxService(
 
     private suspend fun stopAndAlert(type: Alert, message: String? = null) {
         Settings.startedByUser = false
+        stableResetJob?.cancel()
+        cpuTrace.stop()
         withContext(Dispatchers.Main) {
             if (receiverRegistered) {
                 service.unregisterReceiver(receiver)
@@ -377,15 +434,46 @@ class BoxService(
 
     @OptIn(DelicateCoroutinesApi::class)
     @Suppress("SameReturnValue")
-    internal fun onStartCommand(): Int {
+    internal fun onStartCommand(intent: Intent?): Int {
         // T-027, «надгробие»: служба сразу останавливается и не просит перезапуска (проект переезда 3.3 п. 6).
         // Идёт первой строкой: до подписки на события, до ядра, до уведомления. Пустой intent от системы («Постоянная сеть») тоже сюда.
+        // 7б: так же липкий перезапуск после `ack` (процесс моста завершается через 0,5 с после ответа) упирается сюда
+        // и больше не просит перезапуска.
         if (BridgeRuntime.isTombstone(service)) {
             Log.w(TAG, "start refused: the bridge is a tombstone")
             service.stopSelf()
             return Service.START_NOT_STICKY
         }
-        if (status.value != Status.Stopped) return Service.START_NOT_STICKY
+        // T-027, 7б, (а): запуск системой — пустой intent (липкий перезапуск после убийства) или SERVICE_INTERFACE
+        // («Постоянная сеть»). Решение — bg/policy/StartPolicy.kt: все ветки липкие, кроме двух отказов системе
+        // (связь не просили, сверх лимита 3 запуска за 15 минут); запуск системой при просьбе человека поднимает ядро сама служба.
+        val bySystem = intent == null || intent.action == VpnService.SERVICE_INTERFACE
+        val decision = StartPolicy.decide(
+            alreadyRunning = status.value != Status.Stopped,
+            bySystem = bySystem,
+            humanWants = Settings.startedByUser,
+            alwaysOn = intent?.action == VpnService.SERVICE_INTERFACE,
+            guard = startGuard,
+            nowMs = System.currentTimeMillis(),
+        )
+        if (!decision.proceed) {
+            Log.w(TAG, "start not taken: ${decision.verdict}")
+            if (decision.recordRefusal) {
+                Settings.recordSystemStartRefused(REFUSED_LIMIT, System.currentTimeMillis())
+            }
+            if (decision.stopSelf) {
+                service.stopSelf()
+            }
+            return stickiness(decision.sticky)
+        }
+        if (decision.resetGuard) {
+            startGuard.reset()
+            Settings.clearSystemStartRefused()
+        }
+        if (decision.coreByService) {
+            Log.w(TAG, "started by the system: the service raises the core itself")
+            Settings.startCoreAfterStartingService = true
+        }
         status.value = Status.Starting
         // T-027: новый запуск — канал ещё не ответил (кроме запуска плиткой без приложения, см. LinkAnswer.reset)
         link.reset(Settings.startCoreAfterStartingService)
@@ -413,14 +501,20 @@ class BoxService(
 //            }
             startService()
         }
-        return Service.START_NOT_STICKY
+        return stickiness(decision.sticky)
     }
+
+    /** `START_STICKY` — система вернёт убитую службу (пустым intent); `START_NOT_STICKY` — только у двух отказов и «надгробия». */
+    private fun stickiness(sticky: Boolean): Int =
+        if (sticky) Service.START_STICKY else Service.START_NOT_STICKY
 
     fun onBind(intent: Intent): IBinder {
         return binder
     }
 
     fun onDestroy() {
+        stableResetJob?.cancel()
+        cpuTrace.stop()
         binder.close()
     }
 

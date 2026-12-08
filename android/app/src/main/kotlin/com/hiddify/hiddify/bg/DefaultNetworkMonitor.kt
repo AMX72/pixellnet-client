@@ -4,6 +4,8 @@ import android.net.Network
 import android.os.Build
 import com.hiddify.hiddify.Application
 import com.hiddify.core.libbox.InterfaceUpdateListener
+import com.hiddify.hiddify.bg.policy.InterfaceUpdateRetry
+import com.hiddify.hiddify.bg.policy.TraceCounters
 import com.hiddify.hiddify.constant.Bugs
 
 
@@ -19,6 +21,8 @@ object DefaultNetworkMonitor {
 
     suspend fun start() {
         DefaultNetworkListener.start(this) {
+            // T-027, 7б: счётчик сетевых событий для прибора cpu-trace.log (bg/CpuTraceRunner.kt)
+            TraceCounters.netEvents.incrementAndGet()
             defaultNetwork = it
             checkDefaultInterfaceUpdate(it)
         }
@@ -51,16 +55,17 @@ object DefaultNetworkMonitor {
         if (newNetwork != null) {
             val interfaceName =
                 (Application.connectivity.getLinkProperties(newNetwork) ?: return).interfaceName
-            for (times in 0 until 10) {
-                var interfaceIndex: Int
-                try {
-                    interfaceIndex = NetworkInterface.getByName(interfaceName).index
-                } catch (e: Exception) {
-                    Thread.sleep(100)
-                    continue
-                }
-                listener.updateDefaultInterface(interfaceName, interfaceIndex, false, false)
-            }
+            // T-027, 7б: ядру сообщаем ОДИН раз. В линии 0.1.x здесь потерялся `break`: цикл после успеха звал
+            // updateDefaultInterface все 10 раз (каждый вызов — полный обход сетей в getInterfaces()). Логика цикла — в
+            // bg/policy/InterfaceUpdateRetry.kt (его гоняют тесты): успех — одно сообщение и выход.
+            InterfaceUpdateRetry.run(
+                lookupIndex = { NetworkInterface.getByName(interfaceName).index },
+                notify = { interfaceIndex ->
+                    TraceCounters.ifaceUpdates.incrementAndGet()
+                    listener.updateDefaultInterface(interfaceName, interfaceIndex, false, false)
+                },
+                sleep = { Thread.sleep(it) },
+            )
         } else {
             listener.updateDefaultInterface("", -1, false, false)
         }

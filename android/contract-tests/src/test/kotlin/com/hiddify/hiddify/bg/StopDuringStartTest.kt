@@ -28,9 +28,9 @@ class StopDuringStartTest {
         assertTrue(stop.contains("if (status.value == Status.Stopped) return"), stop)
         assertTrue(stop.indexOf("if (status.value == Status.Stopped) return") < stop.indexOf("stopRequested = true"), "службу, которая и так стоит, не помечаем")
         assertTrue(stop.indexOf("stopRequested = true") < stop.indexOf("status.value = Status.Stopping"), "флаг ставится ДО смены состояния")
-        val start = body("internal fun onStartCommand(): Int {", "GlobalScope.launch")
+        val start = body("internal fun onStartCommand(intent: Intent?): Int {", "GlobalScope.launch")
         assertTrue(start.contains("stopRequested = false"), start)
-        assertTrue(start.indexOf("if (status.value != Status.Stopped) return Service.START_NOT_STICKY") < start.indexOf("stopRequested = false"), "повторный запуск уже работающей службы флаг не сбрасывает")
+        assertTrue(start.indexOf("if (!decision.proceed) {") in 0 until start.indexOf("stopRequested = false"), "повторный запуск уже работающей службы флаг не сбрасывает")
     }
 
     @Test

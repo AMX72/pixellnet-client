@@ -9,7 +9,8 @@ class ProxyService :
     PlatformInterfaceWrapper {
     private val service = BoxService(this, this)
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = service.onStartCommand()
+    // T-027, 7б: intent передаём службе — по нему (пустой) она отличает запуск системой
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = service.onStartCommand(intent)
 
     override fun onBind(intent: Intent) = service.onBind(intent)
 
