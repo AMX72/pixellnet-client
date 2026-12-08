@@ -335,7 +335,12 @@ void main() {
       expect(RegExp(r'if \(!PlatformUtils\.isAndroid\) \{\s*try \{\s*await core\.fgClient\.close\(CloseRequest\(mode: SetupMode\.GRPC_NORMAL\)\)').hasMatch(close), isTrue);
       expect('GRPC_NORMAL_INSECURE'.allMatches(close).length, 1);
       // setup() сбрасывает признак только после успешного core.setup
-      final setup = service.substring(service.indexOf('TaskEither<String, Unit> setup()'), service.indexOf('static String _settingsJson('));
+      // Конец метода — его закрывающая скобка на отступе класса (в мосте и в новом приложении соседние методы разные).
+      final setupStart = service.indexOf('TaskEither<String, Unit> setup()');
+      expect(setupStart, greaterThanOrEqualTo(0));
+      final setupEnd = service.indexOf(RegExp(r'\r?\n  \}\r?\n'), setupStart);
+      expect(setupEnd, greaterThan(setupStart));
+      final setup = service.substring(setupStart, setupEnd);
       expect(setup.indexOf('final setupResponse = await core.setup('), lessThan(setup.indexOf('_frontClosed = false;')));
       expect(setup.indexOf('return left(setupResponse);'), lessThan(setup.indexOf('_frontClosed = false;')));
     });
