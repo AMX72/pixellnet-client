@@ -5,12 +5,14 @@ import 'dart:math';
 import 'package:fpdart/fpdart.dart';
 import 'package:grpc/grpc.dart';
 import 'package:hiddify/core/directories/directories_provider.dart';
+import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/core/model/directories.dart';
 import 'package:hiddify/core/notification/in_app_notification_controller.dart';
 import 'package:hiddify/core/preferences/general_preferences.dart';
 import 'package:hiddify/features/connection/model/connection_failure.dart';
 import 'package:hiddify/features/settings/data/config_option_repository.dart';
 import 'package:hiddify/hiddifycore/core_interface/core_interface.dart';
+import 'package:hiddify/hiddifycore/core_setup_problem.dart';
 import 'package:hiddify/hiddifycore/generated/v2/hcommon/common.pb.dart';
 import 'package:hiddify/hiddifycore/generated/v2/hcore/hcore.pb.dart';
 import 'package:hiddify/hiddifycore/generated/v2/hcore/hcore_service.pbgrpc.dart';
@@ -33,17 +35,37 @@ import 'package:rxdart/rxdart.dart';
 class HiddifyCoreService with InfraLogger {
   /// [coreInterface], [stoppedDelay] — только для тестов (test/hiddifycore/core_front_order_test.dart, core_background_gate_test.dart);
   /// приложение зовёт `HiddifyCoreService(ref)`.
-  HiddifyCoreService(this.ref, {CoreInterface? coreInterface, Duration stoppedDelay = const Duration(seconds: 2)})
-    : core = coreInterface ?? getCoreInterface(),
-      _stoppedDelay = stoppedDelay {
+  HiddifyCoreService(
+    this.ref, {
+    CoreInterface? coreInterface,
+    Duration stoppedDelay = const Duration(seconds: 2),
+    List<Duration> frontRetryDelays = defaultFrontRetryDelays,
+  }) : core = coreInterface ?? getCoreInterface(),
+       _stoppedDelay = stoppedDelay,
+       _frontRetryDelays = frontRetryDelays {
     // T-027, Б-1 (остаток Н-1): состояние службы связи от Kotlin. Фоновые потоки открываем и закрываем по нему (см. `_onServiceStatus`).
     // Без защиты паролем (Windows, iOS) `serviceStatus == null` — подписки нет, всё как раньше.
     _serviceSub = core.serviceStatus?.listen(_onServiceStatus);
-    ref.onDispose(() => _serviceSub?.cancel());
+    ref.onDispose(() {
+      _disposed = true;
+      _frontRetry?.cancel();
+      _serviceSub?.cancel();
+    });
   }
   final Ref ref;
   final Duration _stoppedDelay;
   StreamSubscription<CoreStatus>? _serviceSub;
+  bool _disposed = false;
+
+  /// Отступы между повторами `setup()`, пока передний порт занят чужой программой (мелочи проверки #228): 2, 5 и 10 секунд — три попытки
+  /// за каждый показ окна, не пачка. Новую серию начинает возврат окна (`init()`); сворачивание окна серию обрывает (`closeFront()`).
+  static const defaultFrontRetryDelays = [Duration(seconds: 2), Duration(seconds: 5), Duration(seconds: 10)];
+  final List<Duration> _frontRetryDelays;
+  Timer? _frontRetry;
+  int _frontRetryAttempt = 0;
+
+  /// Окно на экране: `init()` (старт, возврат) — да, `closeFront()` (сворачивание) — нет. Повторы идут только пока оно на экране.
+  bool _windowVisible = false;
 
   // CoreHiddifyCoreService() {}
   final CoreInterface core;
@@ -57,18 +79,69 @@ class HiddifyCoreService with InfraLogger {
   List<OutboundGroup> latest = [];
 
   Future<void> init() async {
+    // окно на экране — новая серия повторов (мелочи #228): прежняя (если шла) не нужна, счёт попыток с нуля
+    _windowVisible = true;
+    _cancelFrontRetry();
+    _frontRetryAttempt = 0;
     await setup()
         .mapLeft((e) {
           loggy.error(e);
           if (PlatformUtils.isIOS) return;
           statusController.add(const CoreStatus.stopped());
-          ref.read(inAppNotificationControllerProvider).showErrorToast(e);
+          ref.read(inAppNotificationControllerProvider).showErrorToast(_setupFailureText(e));
         })
         .map((_) {
           loggy.info("Hiddify-core setup done");
           ref.read(coreRestartSignalProvider.notifier).restart();
         })
         .run();
+  }
+
+  /// Текст тоста при отказе `setup()`: причину, которую умеем объяснить (передний порт занят чужой программой), — словами для человека,
+  /// остальное — как было. Переводов ещё нет (старт приложения) — как было.
+  String _setupFailureText(String failure) {
+    final problem = ref.read(coreSetupProblemProvider);
+    final t = ref.read(translationsProvider).valueOrNull;
+    return problem != null && t != null ? problem.message(t) : failure;
+  }
+
+  /// Итог попытки поднять передний вход: [problem] — причина отказа, которую мы объясняем человеку (`null` — вход поднят или причина
+  /// другая). Главный экран читает её из `coreSetupProblemProvider`. Занят порт — планируем повтор.
+  void _noteSetupProblem(CoreSetupProblem? problem) {
+    if (_disposed) return;
+    final holder = ref.read(coreSetupProblemProvider.notifier);
+    if (holder.state != problem) holder.state = problem;
+    if (problem == CoreSetupProblem.portBusy) {
+      _scheduleFrontRetry();
+    } else {
+      _frontRetryAttempt = 0;
+      _cancelFrontRetry();
+    }
+  }
+
+  void _cancelFrontRetry() {
+    _frontRetry?.cancel();
+    _frontRetry = null;
+  }
+
+  /// Повтор `setup()`, пока чужой держит передний порт (мелочи #228: чужой ушёл, а вход поднимался только при следующем возврате окна).
+  /// По одному за раз, с отступами `_frontRetryDelays`, не больше их числа; только пока окно на экране. Каждая попытка идёт через `setup()`,
+  /// а он говорит с портом лишь после того, как наш процесс его поднял (core_interface_mobile.dart) — пароль чужому не уходит.
+  void _scheduleFrontRetry() {
+    if (_disposed || !_windowVisible || _frontRetry != null) return;
+    if (_frontRetryAttempt >= _frontRetryDelays.length) return;
+    final delay = _frontRetryDelays[_frontRetryAttempt++];
+    loggy.info("front port is busy, trying setup again in ${delay.inMilliseconds} ms ($_frontRetryAttempt/${_frontRetryDelays.length})");
+    _frontRetry = Timer(delay, () async {
+      _frontRetry = null;
+      // окно свернули или вход уже поднят другим путём — повторять нечего
+      if (_disposed || !_windowVisible || ref.read(coreSetupProblemProvider) != CoreSetupProblem.portBusy) return;
+      if (await _restoreFront() && !_disposed) {
+        loggy.info("front port is free again, the core front is up");
+        // как после `init()`: окно заново подписывается на состояние
+        ref.read(coreRestartSignalProvider.notifier).restart();
+      }
+    });
   }
 
   /// validates config by path and save it
@@ -118,8 +191,12 @@ class HiddifyCoreService with InfraLogger {
     final closing = _closing;
     if (closing != null) await closing; // `closeFront` ещё закрывает вход — дождаться, потом решать
     if (!_frontClosed) return true;
-    return _frontRestore ??= setup().run().then((r) => r.isRight()).whenComplete(() => _frontRestore = null);
+    return _restoreFront();
   }
+
+  /// Поднять передний вход заново (`setup()`), один на всех, кто просит одновременно: вызовы из `_ensureFront` и повтор по таймеру.
+  Future<bool> _restoreFront() =>
+      _frontRestore ??= setup().run().then((r) => r.isRight()).whenComplete(() => _frontRestore = null);
 
   /// Передний клиент или `null`, если вход не удалось поднять (вызывать нечего).
   Future<CoreClient?> _front() async => await _ensureFront() ? core.fgClient : null;
@@ -134,10 +211,12 @@ class HiddifyCoreService with InfraLogger {
 
         if (setupResponse.isNotEmpty) {
           if (core.isPasswordGuarded) _frontClosed = true; // вход не подтверждён: см. `_ensureFront`
+          _noteSetupProblem(classifyCoreSetupError(setupResponse));
           return left(setupResponse);
         }
         _frontClosed = false; // вход поднят и подтверждён (T-027, Б-1, Н-1): его снова можно закрыть при сворачивании
         frontConfirmed = true;
+        _noteSetupProblem(null); // чужого на порту больше нет: главный экран убирает подсказку, повторы кончаются
 
         await startListeningLogs("fg", core.fgClient);
         // await startListeningStatus("fg", core.fgClient);
@@ -154,6 +233,7 @@ class HiddifyCoreService with InfraLogger {
       } catch (e) {
         // `core.setup` бросил (PlatformException: порт занят чужим, нет пароля): вход не подтверждён — как и при отказе выше
         if (!frontConfirmed && core.isPasswordGuarded) _frontClosed = true;
+        if (!frontConfirmed) _noteSetupProblem(classifyCoreSetupError(e));
         return left(e.toString());
       }
     });
@@ -245,7 +325,12 @@ class HiddifyCoreService with InfraLogger {
         // T-027, Б-1: передний вход не поднят — не вызываем; ошибка (а не `left`), как и раньше при отказе ядра: вызывающий
         // (`applyConfigOption`) результат не читает, а исключение превращает в «связь не поднята».
         final fg = await _front();
-        if (fg == null) throw StateError(_frontUnavailable);
+        // вход занят чужой программой — человеку понятный отказ (окно «Подключить» его покажет), иначе — как раньше
+        if (fg == null) {
+          throw ref.read(coreSetupProblemProvider) == CoreSetupProblem.portBusy
+              ? const ConnectionFailure.otherAppBusy()
+              : StateError(_frontUnavailable);
+        }
         final res = await fg.changeHiddifySettings(
           ChangeHiddifySettingsRequest(hiddifySettingsJson: settingsJson),
         );
@@ -290,7 +375,8 @@ class HiddifyCoreService with InfraLogger {
       }
       if (!core.isSingleChannel()) {
         await startListeningLogs("bg", core.bgClient);
-        await startListeningStatus("bg", core.bgClient);
+        // `Start` ещё не вызван, и ядро первым делом сообщает «остановлено» — не показываем это как «Не подключено» посреди «Подключения…»
+        await startListeningStatus("bg", core.bgClient, skipStoppedSnapshot: true);
       }
       // if (latestOptions != null) {
       //   await core.bgClient.changeHiddifySettings(
@@ -646,10 +732,17 @@ class HiddifyCoreService with InfraLogger {
     // .endWith(const CoreStatus.stopped());
   }
 
-  Future<void> startListeningStatus(String key, CoreClient cc) async {
+  /// [skipStoppedSnapshot] — поток открывает `start()` до вызова `Start`: ядро на подключении слушателя первым делом присылает своё
+  /// текущее состояние (hcore/coreinfo.go: `stream.Send(currentCoreInfo())`), а оно ещё «остановлено». Раньше это превращалось в
+  /// «Не подключено» на ≈ 11 мс между «Подключение…» и «Подключение…» (журнал Dart: `connection status: DISCONNECTED`; проверка #228).
+  /// Пропускается только ПЕРВОЕ событие потока, и только если оно — «остановлено» без причины, пока на экране «Подключение…»;
+  /// отказ с причиной, любое следующее событие и конец потока работают как раньше.
+  Future<void> startListeningStatus(String key, CoreClient cc, {bool skipStoppedSnapshot = false}) async {
     await listenSingle<CoreStatus>(
       "${key}StatusListener",
-      () => cc
+      () {
+        var snapshotPending = skipStoppedSnapshot;
+        return cc
           .coreInfoListener(Empty(), options: grpcOptions)
           .doOnCancel(() {
             loggy.error("status", "Canceld");
@@ -662,6 +755,17 @@ class HiddifyCoreService with InfraLogger {
           .doOnDone(() {
             loggy.error("status", "done");
             if (currentState == const CoreStatus.started()) currentState = const CoreStatus.stopped();
+          })
+          .where((event) {
+            if (!snapshotPending) return true;
+            snapshotPending = false;
+            final first = CoreStatus.fromCoreInfo(event);
+            final plainStop = first is CoreStopped && first.alert == null;
+            if (plainStop && statusController.valueOrNull is CoreStarting) {
+              loggy.debug("status", "stopped snapshot before Start is not shown");
+              return false;
+            }
+            return true;
           })
           .endWith(CoreInfoResponse(coreState: CoreStates.STOPPED))
           .map((event) {
@@ -681,7 +785,8 @@ class HiddifyCoreService with InfraLogger {
             currentState = next;
             statusController.add(currentState);
             return currentState;
-          }),
+          });
+      },
       // .endWith(const CoreStatus.stopped())
       onError: (error) {
         loggy.error("Stream error in ${key}StatusListener: $error");
@@ -787,6 +892,9 @@ class HiddifyCoreService with InfraLogger {
   bool _frontClosed = false;
 
   Future<void> closeFront() async {
+    // окно ушло с экрана — повторы поднятия входа (если шли) не нужны: их начнёт возврат окна
+    _windowVisible = false;
+    _cancelFrontRetry();
     if (!core.isInitialized()) {
       return;
     }

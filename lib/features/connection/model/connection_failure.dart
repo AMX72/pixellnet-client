@@ -37,6 +37,10 @@ sealed class ConnectionFailure with _$ConnectionFailure, Failure {
   @With<ExpectedMeasuredFailure>()
   const factory ConnectionFailure.missingPsiphonLicense() = MissingPsiphonLicense;
 
+  /// Передний вход ядра занят чужой программой (T-027, Б-1): связь из окна не поднимается, пока она не уйдёт.
+  @With<ExpectedMeasuredFailure>()
+  const factory ConnectionFailure.otherAppBusy() = OtherAppBusy;
+
   @override
   ({String type, String? message}) present(TranslationsEn t) {
     return switch (this) {
@@ -57,6 +61,7 @@ sealed class ConnectionFailure with _$ConnectionFailure, Failure {
       BackgroundCoreNotAvailable(:final message) => (type: t.errors.connectivity.core, message: message),
       MissingWarpLicense() => (type: t.errors.warp.missingLicense, message: t.errors.warp.missingLicenseMsg),
       MissingPsiphonLicense() => (type: t.errors.psiphon.missingLicense, message: t.errors.psiphon.missingLicenseMsg),
+      OtherAppBusy() => (type: t.errors.connectivity.otherAppBusyTitle, message: t.errors.connectivity.otherAppBusy),
     };
   }
 }

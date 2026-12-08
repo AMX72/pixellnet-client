@@ -184,13 +184,18 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
 
     _isBgClientAvailable = true;
     loggy.info("Waiting for starting core");
+    // T-027, Б-1 (мелочи #228): `break` внутри `switch` выходит только из `switch`, а не из цикла, поэтому после `Started` (Kotlin дал его
+    // за 0,07 с) цикл всё равно крутился до конца — 20 × 200 мс = лишние 4 с на каждое «Подключить». Выходим из цикла по метке.
+    // Гонки это не открывает: дальше стоят настоящие проверки — порт фона открыт (`waitUntilPort`) и признак «служба запущена»
+    // из того же потока состояния (`_waitServing`); «Подключение…» не ждёт ничего, кроме них.
+    waitStarted:
     for (var i = 0; i < 20; i++) {
       try {
         final res = await _status.get(timeout: const Duration(seconds: 1));
 
         switch (res) {
           case CoreStarted():
-            break;
+            break waitStarted;
           case CoreStopped():
             if (res.alert != null) {
               return res;

@@ -720,7 +720,9 @@
       "unexpected": "Gözlənilməz nasazlıq",
       "missingVpnPermission": "Qoşulmaq üçün icazə lazımdır",
       "missingNotificationPermission": "Bildirişlər üçün icazə yoxdur",
-      "core": "Nüvə xətası"
+      "core": "Nüvə xətası",
+      "otherAppBusyTitle": "Bağlantı başlamır",
+      "otherAppBusy": "Cihazdakı başqa tətbiq bağlantının başlamasına mane olur. Onu bağlayın və ya cihazı yenidən başladın."
     },
     "singbox": {
       "serviceNotRunning": "Xidmət işə salınmayıb",
