@@ -91,6 +91,12 @@ jobs:
           submodules: recursive
           fetch-depth: 0
 
+      # T-027: ворота для installer/pixellnet.iss (приложение закрывается заново перед копированием
+      # и перед каждым файлом, иначе тихая установка падает с кодом 5). Быстро, до сборки Flutter.
+      - name: Check installer script (gates)
+        shell: pwsh
+        run: python scripts/check_installer.py
+
       - name: Setup Flutter 3.44.5
         uses: subosito/flutter-action@v2
         with:

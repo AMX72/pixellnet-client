@@ -12,6 +12,9 @@ import 'package:hiddify/features/migration/migration_policy.dart';
 import 'package:hiddify/features/updater/android_manifest_section.dart';
 import 'package:hiddify/features/updater/windows_manifest_section.dart';
 import 'package:hiddify/gen/translations.g.dart' show Translations;
+// Стоит здесь, а не по алфавиту, чтобы слияние с feat/app-0.1.107 (там три импорта выше) прошло без конфликта.
+// ignore: directives_ordering
+import 'package:hiddify/features/updater/windows_update_script.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:http/http.dart' as http;
 import 'package:open_file/open_file.dart';
@@ -976,10 +979,11 @@ class UpdaterService {
   ///
   /// 1. Скачивает release zip в %TEMP%\pixellnet-update\
   /// 2. Распаковывает через PowerShell Expand-Archive (нативно на Windows 10+)
-  /// 3. Генерит updater.bat который ждёт закрытия pixellnet.exe → xcopy /Y
-  ///    новые файлы поверх текущих → запускает pixellnet.exe → self-delete
+  /// 3. Генерит updater.bat (текст и порядок шагов — windows_update_script.dart): ждёт выхода pixellnet.exe,
+  ///    закрывает его ещё раз, собирает новую версию в папке рядом, подменяет папку переименованием,
+  ///    запускает pixellnet.exe (при любой неудаче — прежнюю версию), пишет update-windows.log → self-delete
   /// 4. Detached Process.start(updater.bat), затем exit(0) — Flutter закрывается
-  /// 5. Bat пёстрит: 3 сек ожидания, копирование, restart
+  /// 5. SHA-256 скачанного zip проверяется до распаковки и до запуска bat; сам bat файлы не проверяет
   Future<void> _downloadAndInstallWindows(
     UpdateInfo info, {
     void Function(double progress)? onProgress,
@@ -1052,35 +1056,38 @@ class UpdaterService {
       sourceRoot = rootEntries.first.path;
     }
 
-    // Пишем updater.bat
+    // Пишем updater.bat. Сами процесс не убиваем — exit(0) ниже сделает это, а bat дождётся выхода.
+    // Журнал обновления — рядом с app.log (папка данных приложения), не в workDir: тот bat удаляет в конце.
+    var logDir = tempBase;
+    try {
+      logDir = (await getApplicationSupportDirectory()).path;
+    } catch (_) {}
+    final logPath = '$logDir\\update-windows.log';
+    try {
+      final oldLog = File(logPath);
+      if (await oldLog.exists() && await oldLog.length() > 256 * 1024) await oldLog.delete();
+    } catch (_) {}
     final batFile = File('${workDir.path}\\updater.bat');
-    // Не убиваем сами процесс — appExit() ниже сделает это.
-    // Bat ждёт 3 сек чтобы файлы разлочились, потом копирует и запускает.
-    final batContent = '''@echo off
-chcp 65001 > nul
-timeout /T 3 /NOBREAK > nul
-xcopy /Y /E /Q /I "$sourceRoot\\*" "$installDir\\" > nul
-if errorlevel 1 (
-  echo Copy failed, aborting.
-  pause
-  exit /b 1
-)
-start "" "$installDir\\$exeName"
-timeout /T 2 /NOBREAK > nul
-rmdir /S /Q "${workDir.path}" > nul 2>&1
-(goto) 2>nul & del "%~f0"
-''';
-    await batFile.writeAsString(batContent);
+    await batFile.writeAsString(
+      buildWindowsUpdateScript(
+        sourceRoot: sourceRoot,
+        installDir: installDir,
+        exeName: exeName,
+        workDir: workDir.path,
+        logPath: logPath,
+      ),
+    );
 
     // v0.1.26: сохраняем метку установки для post-update banner на Home
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt('update_last_installed_at', DateTime.now().millisecondsSinceEpoch);
     await prefs.setString('update_last_installed_version', info.version);
 
-    // Запускаем detached bat и выходим из приложения
+    // Запускаем detached bat и выходим из приложения. Внутри `start` — свой `cmd /C`: `start file.bat` открывает
+    // cmd /K, и после конца bat оставалось бы пустое окно консоли.
     await Process.start(
       'cmd.exe',
-      ['/C', 'start', '""', '/MIN', batFile.path],
+      ['/C', 'start', '""', '/MIN', 'cmd.exe', '/C', batFile.path],
       runInShell: false,
       mode: ProcessStartMode.detached,
     );

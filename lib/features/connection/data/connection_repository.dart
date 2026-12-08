@@ -8,6 +8,7 @@ import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/features/profile/data/profile_path_resolver.dart';
 import 'package:hiddify/features/profile/model/profile_entity.dart';
 import 'package:hiddify/features/settings/data/config_option_repository.dart';
+import 'package:hiddify/hiddifycore/core_setup_problem.dart';
 import 'package:hiddify/hiddifycore/hiddify_core_service.dart';
 import 'package:hiddify/singbox/model/core_status.dart';
 import 'package:hiddify/singbox/model/singbox_config_option.dart';
@@ -60,10 +61,17 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
             _initialized = true;
             return r;
           })
-          .mapLeft(UnexpectedConnectionFailure.new)
+          .mapLeft<ConnectionFailure>(setupFailure)
           .run();
     }, UnexpectedConnectionFailure.new);
   }
+
+  /// Отказ `setup()` ядра -> то, что увидит человек. Передний порт занят чужой программой (T-027, Б-1) — свой понятный отказ,
+  /// а не «PlatformException(setup_failed, port N is already in use, …)» в окне «Непредвиденный сбой»; остальное — как было.
+  @visibleForTesting
+  static ConnectionFailure setupFailure(String error) => classifyCoreSetupError(error) == CoreSetupProblem.portBusy
+      ? const ConnectionFailure.otherAppBusy()
+      : UnexpectedConnectionFailure(error);
 
   @override
   Stream<ConnectionStatus> watchConnectionStatus() {

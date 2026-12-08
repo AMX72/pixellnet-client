@@ -12,6 +12,7 @@ import 'package:hiddify/features/profile/model/profile_entity.dart';
 import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
 import 'package:hiddify/features/profile/overview/profiles_notifier.dart';
 import 'package:hiddify/features/proxy/active/active_proxy_notifier.dart';
+import 'package:hiddify/hiddifycore/core_setup_problem.dart';
 import 'package:hiddify/hiddifycore/generated/v2/hcore/hcore.pb.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
@@ -117,6 +118,7 @@ class _Rig {
   Finder get disconnect => find.text(t.connection.disconnect);
   Finder get connect => find.text(t.connection.connect);
   Finder get notConnected => find.text(t.pages.home.notConnected);
+  Finder get busyHint => find.text(t.errors.connectivity.otherAppBusy);
 }
 
 void main() {
@@ -215,6 +217,59 @@ void main() {
       await tester.tap(rig.connect);
       await rig.settle();
       expect(rig.calls, ['toggle', 'toggle']);
+    });
+  });
+
+  // Мелочи проверки на POCO (#228): передний порт ядра занят чужой программой. Раньше под «Не подключено» не было ничего.
+  group('передний порт занят: под «Не подключено» сказано, что делать', () {
+    testWidgets('причина «порт занят» и не подключено - под словом статуса подсказка на языке приложения', (tester) async {
+      final rig = _Rig(tester);
+      await rig.start();
+      rig.container.read(coreSetupProblemProvider.notifier).state = CoreSetupProblem.portBusy;
+      await rig.emit(const Disconnected());
+
+      expect(rig.notConnected, findsOneWidget);
+      expect(rig.busyHint, findsOneWidget);
+      expect(find.textContaining('Другое приложение'), findsOneWidget);
+      expect(find.textContaining('PlatformException'), findsNothing);
+      expect(find.textContaining('17088'), findsNothing);
+      expect(rig.connect, findsOneWidget, reason: '«Подключить» остаётся: человек закрыл чужую программу и нажимает снова');
+    });
+
+    testWidgets('причины нет - подсказки нет', (tester) async {
+      final rig = _Rig(tester);
+      await rig.start();
+      await rig.emit(const Disconnected());
+
+      expect(rig.notConnected, findsOneWidget);
+      expect(rig.busyHint, findsNothing);
+    });
+
+    testWidgets('чужой ушёл (причина снята) - подсказка пропадает без перезапуска окна', (tester) async {
+      final rig = _Rig(tester);
+      await rig.start();
+      rig.container.read(coreSetupProblemProvider.notifier).state = CoreSetupProblem.portBusy;
+      await rig.emit(const Disconnected());
+      expect(rig.busyHint, findsOneWidget);
+
+      rig.container.read(coreSetupProblemProvider.notifier).state = null;
+      await rig.settle();
+
+      expect(rig.busyHint, findsNothing);
+      expect(rig.notConnected, findsOneWidget);
+    });
+
+    testWidgets('связь работает или запускается - подсказки нет, даже если причина ещё не снята', (tester) async {
+      final rig = _Rig(tester);
+      await rig.start();
+      rig.container.read(coreSetupProblemProvider.notifier).state = CoreSetupProblem.portBusy;
+
+      await rig.emit(const Connecting());
+      expect(rig.busyHint, findsNothing);
+
+      await rig.emit(const Connected(), delay: 120);
+      expect(rig.busyHint, findsNothing);
+      expect(rig.word, findsOneWidget);
     });
   });
 }

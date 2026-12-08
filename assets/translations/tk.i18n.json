@@ -720,7 +720,9 @@
       "unexpected": "Garaşylmadyk näsazlyk",
       "missingVpnPermission": "Birikmek üçin rugsat gerek",
       "missingNotificationPermission": "Habarnamalar üçin rugsat ýok",
-      "core": "Ýadro ýalňyşlygy"
+      "core": "Ýadro ýalňyşlygy",
+      "otherAppBusyTitle": "Birikme başlamaýar",
+      "otherAppBusy": "Enjamdaky başga bir programma birikmäniň başlamagyna päsgel berýär. Ony ýapyň ýa-da enjamy täzeden işe giriziň."
     },
     "singbox": {
       "serviceNotRunning": "Hyzmat işlemeýär",

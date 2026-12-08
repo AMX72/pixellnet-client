@@ -724,7 +724,9 @@
       "unexpected": "Нечаканы збой",
       "missingVpnPermission": "Патрэбны дазвол на падлучэнне",
       "missingNotificationPermission": "Няма дазволу на апавяшчэнні",
-      "core": "Памылка ядра"
+      "core": "Памылка ядра",
+      "otherAppBusyTitle": "Сувязь не запускаецца",
+      "otherAppBusy": "Іншая праграма на прыладзе замінае запуску сувязі. Закрыйце яе або перазагрузіце прыладу."
     },
     "singbox": {
       "serviceNotRunning": "Служба не запушчана",

@@ -722,7 +722,9 @@
       "unexpected": "Unexpected failure",
       "missingVpnPermission": "Permission to connect is needed",
       "missingNotificationPermission": "Missing notification permission",
-      "core": "Core error"
+      "core": "Core error",
+      "otherAppBusyTitle": "The connection can't start",
+      "otherAppBusy": "Another app on this device is preventing the connection from starting. Close it or restart the device."
     },
     "singbox": {
       "serviceNotRunning": "Service is not running",
