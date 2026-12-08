@@ -21,6 +21,15 @@ import 'package:rxdart/rxdart.dart';
 
 final _logger = Loggy('FFIHiddifyCoreService');
 
+/// T-027, Б-1 (остаток Н-1): к фоновому клиенту обратились, а наша служба связи не `Started` — фоновый порт свободен (или его держит
+/// не она), пароль туда отдавать нельзя. Исключение без значения пароля.
+class BackgroundNotServing implements Exception {
+  const BackgroundNotServing();
+
+  @override
+  String toString() => 'BackgroundNotServing: the background service is not running, the core is not contacted';
+}
+
 class CoreInterfaceMobile extends CoreInterface with InfraLogger {
   static const channelPrefix = "com.hiddify.app";
   static const methodChannel = MethodChannel("$channelPrefix/method");
@@ -53,6 +62,48 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
   final bool _isAndroid;
   final int? _frontPortOverride;
   final int? _backPortOverride;
+  int get _backPort => _backPortOverride ?? portBack;
+
+  // T-027, Б-1 (остаток Н-1): состояние службы связи по событию Kotlin (`service.status`; gRPC фона для этого не годится — в свободный
+  // порт сам пароль и уходит). Каждое состояние в `Status` Kotlin: Stopped, Starting, Started, Stopping. Живёт дольше `setup()`
+  // (его вызывают при каждом возврате окна); повтор текущего значения при новой подписке (LiveData) смены не даёт.
+  // Только на Android: у iOS другое ядро и вход без пароля.
+  final BehaviorSubject<CoreStatus> _service = BehaviorSubject<CoreStatus>.seeded(const CoreStatus.stopped());
+
+  @override
+  ValueStream<CoreStatus>? get serviceStatus => _isAndroid ? _service : null;
+
+  void _noteServiceStatus(CoreStatus status) {
+    if (!_isAndroid || status == _service.value) return;
+    _service.add(status);
+  }
+
+  // Клиенты хранятся в полях, а `bgClient` отдаётся только пока служба `Started`: так любой вызов окна к фону, в том числе
+  // будущий, до события «служба запущена» упирается в исключение, а не в чужой процесс на свободном порту.
+  CoreClient? _fgClient;
+  CoreClient? _bgClient;
+
+  @override
+  CoreClient get fgClient => _fgClient ?? (throw StateError('the core front client is not ready'));
+
+  @override
+  set fgClient(CoreClient client) => _fgClient = client;
+
+  @override
+  CoreClient get bgClient {
+    final client = _bgClient ?? (throw StateError('the core background client is not ready'));
+    if (!isBackgroundServing) throw const BackgroundNotServing();
+    return client;
+  }
+
+  @override
+  set bgClient(CoreClient client) => _bgClient = client;
+
+  @override
+  bool isInitialized() => _bgClient != null;
+
+  @override
+  bool isSingleChannel() => _fgClient != null && identical(_fgClient, _bgClient);
 
   @override
   Future<String> setup(Directories directories, bool debug, int mode) async {
@@ -71,7 +122,9 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
     CoreClients clientsWith(String? key) => CoreClients.create(secret: key, front: front, back: back, credentials: channelOption);
     final clients = clientsWith(secret);
     final helloClient = clients.hello;
-    final status = statusChannel.receiveBroadcastStream().map(CoreStatus.fromEvent);
+    // Признак «служба запущена» берём только из канала состояния: в канале ошибок LiveData Kotlin хранит ПОСЛЕДНЮЮ ошибку и повторяет её
+    // при каждой подписке как `Stopped` — по нему «служба остановлена» было бы ложным.
+    final status = statusChannel.receiveBroadcastStream().map(CoreStatus.fromEvent).doOnData(_noteServiceStatus);
     final alerts = alertsChannel.receiveBroadcastStream().map(CoreStatus.fromEvent);
 
     _status = LastStream(ValueConnectableStream(Rx.merge([status, alerts])).autoConnect());
@@ -129,7 +182,7 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
     await methodChannel.invokeMethod("start", {
       "path": path,
       "name": name,
-      "grpcPort": portBack,
+      "grpcPort": _backPort,
       "startBg": true,
       "debug": _debug,
     });
@@ -159,17 +212,33 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
     }
     loggy.info("Waiting for starting core finished");
 
-    if (!await waitUntilPort(portBack, true, null, maxTry: 10)) {
+    if (!await waitUntilPort(_backPort, true, null, maxTry: 10)) {
+      await stopMethodChannel();
+      return const CoreStatus.stopped(alert: CoreAlert.startService, message: "starting background core...");
+    }
+    // T-027, Б-1 (остаток Н-1): порт открыт, но чей он? Открытый порт — это ещё не наша служба: пока Kotlin не сообщил `Started`, на нём
+    // мог сидеть чужой процесс, и первый же вызов с паролем (`start`) отдал бы ему пароль. Событие приходит сразу после открытия порта —
+    // ждём его до 2 секунд, иначе запуск не удался. Без защиты паролем (iOS) признак всегда «да».
+    if (!await _waitServing()) {
       await stopMethodChannel();
       return const CoreStatus.stopped(alert: CoreAlert.startService, message: "starting background core...");
     }
     return const CoreStarted();
   }
 
+  /// Ждёт, пока служба сообщит `Started` (до [maxTry] раз по 200 мс). Возвращает сразу, если признак уже есть.
+  Future<bool> _waitServing({int maxTry = 10}) async {
+    for (var i = 0; i < maxTry; i++) {
+      if (isBackgroundServing) return true;
+      await Future.delayed(const Duration(milliseconds: 200));
+    }
+    return isBackgroundServing;
+  }
+
   @override
   Future<bool> stop() async {
     await stopMethodChannel();
-    if (!await waitUntilPort(portBack, false, null, maxTry: 10)) {
+    if (!await waitUntilPort(_backPort, false, null, maxTry: 10)) {
       return false;
     }
 
@@ -199,7 +268,7 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
 
   @override
   Future<bool> isActiveBg() async {
-    return await isPortOpen("127.0.0.1", portBack);
+    return await isPortOpen("127.0.0.1", _backPort);
   }
 }
 
