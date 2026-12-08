@@ -5,7 +5,9 @@
 # Сценарии: 1 обычный выпуск (как раньше) · 2 выпуск моста · 3 выпуск нового (подготовка --hold, включение) · 4 откат только
 # android_app · 5 откат только android · 6 защиты (заморозка, теги -rc, подмена файла) · 7 сервер, где уже лежит старый
 # latest.json (восстановление состояния) и порог версии 0.1.106 · 8 режим публикации: по умолчанию «на склад» (hold) для любого
-# тега и любой ветки, сразу в latest.json — только явно (маркер publish=now, --publish-now, галочка при ручном запуске, activate).
+# тега и любой ветки, сразу в latest.json — только явно (маркер publish=now, --publish-now, галочка при ручном запуске, activate) ·
+# 9 Windows не отстаёт от верхнего version (T-027 шаг 8, находка 2): запись, после которой Windows-клиент ставил бы тот же zip снова
+# и снова (rollback windows, publish --no-windows, activate одной секции), — отказ ДО записи; обход только --allow-windows-lag.
 # Запуск: bash scripts/test_release_scenarios.sh      Код выхода 0 = все проверки PASS.
 set -euo pipefail
 
@@ -57,6 +59,11 @@ expect_fail() { # <регулярка в сообщении> <команда...>
     echo "  FAIL ожидали отказ с '$pat', получили rc=$rc:"; printf '%s\n' "$out" | tail -5 | sed 's/^/      /'
     FAILED=1
   fi
+}
+
+expect_ok() { # <описание> <команда...>: команда должна завершиться с кодом 0
+  local desc="$1"; shift
+  if "$@" >"$W/ok.txt" 2>&1; then echo "  PASS $desc"; else echo "  FAIL $desc"; sed 's/^/      /' "$W/ok.txt" | tail -5; FAILED=1; fi
 }
 
 # chk <primary|mirror> "<что проверяем>" "<python-выражение: m = манифест, ex(имя) = файл есть, sha(имя), link(имя) = на что указывает ссылка>"
@@ -250,8 +257,11 @@ print("  подготовлен старый latest.json версии 0.1.105 (�
 PY
 DRY_MIRRORS="" release 0.1.106 bridge | tail -3
 chk primary "состояние восстановлено из старого манифеста: android был 0.1.105 (обычный), стал мост 0.1.106" "m['version']=='0.1.106' and m['android']['arm64']['file']=='pixellnet-bridge-0.1.106-arm64.apk' and ex('pixellnet-0.1.105-arm64.apk')"
-DRY_MIRRORS="" admin rollback windows 0.1.105 | tail -2
-chk primary "откат ТОЛЬКО windows на 0.1.105: версия всё равно не ниже 0.1.106, android не тронут" "m['version']=='0.1.106' and m['windows']['zip']['file']=='pxl-win-v0.1.105.zip' and m['android']['arm64']['file']=='pixellnet-bridge-0.1.106-arm64.apk'"
+# Раньше здесь стояло «откат ТОЛЬКО windows на 0.1.105 проходит, версия всё равно 0.1.106» — то есть тест закреплял сам цикл: клиент
+# Windows 0.1.105 видел бы «0.1.106 > 0.1.105» и ставил бы тот же pxl-win-v0.1.105.zip снова и снова. Теперь — отказ ДО записи.
+CUR_SHA7=$(sha_of latest.json)
+expect_fail "windows 0.1.105 ниже верхнего version 0.1.106" env DRY_MIRRORS="" bash "$UP" rollback windows 0.1.105
+chk primary "откат ТОЛЬКО windows на 0.1.105 отклонён ДО записи: latest.json те же байты, версия 0.1.106, windows 0.1.106, android не тронут" "sha('latest.json')=='$CUR_SHA7' and m['version']=='0.1.106' and m['windows']['zip']['file']=='pxl-win-v0.1.106.zip' and m['android']['arm64']['file']=='pixellnet-bridge-0.1.106-arm64.apk'"
 echo "  — маркер publish=hold внутри релиза (так будут идти теги этой ветки, .github/android-release-variant):"
 mkassets "$W/assets" app 0.1.107 hold
 DRY_MIRRORS="" ASSETS_DIR="$W/assets" bash "$UP" v0.1.107 2>&1 | grep -E "kind=|HOLD|staged" | sed 's/^/    | /'
@@ -354,6 +364,59 @@ expect_fail "противоречие" python3 -X utf8 "$RM" --root "$WWW3" publ
 chk primary "8.13 после отказа манифест не тронут" "sha('latest.json')=='$CUR_SHA'"
 python3 -X utf8 "$RM" --root "$WWW3" publish --kind legacy --version 0.1.210 --now 2>&1 | sed 's/^/    | /'
 chk primary "8.13 publish --now: манифест записан" "m['version']=='0.1.210' and m['android']['arm64']['file']=='pixellnet-0.1.210-arm64.apk'"
+
+# ============================================================================================================================
+heading "9. WINDOWS НЕ ОТСТАЁТ ОТ ВЕРХНЕГО version (T-027 шаг 8, находка 2): отстающая запись — отказ ДО записи"
+# Клиент Windows (0.1.105 и новее) сравнивает с собой ВЕРХНИЙ version, а файл берёт из windows.zip. Верхний выше версии Windows —
+# клиент «обновляется» на тот же zip снова и снова. Каждая защита ниже — со сценарием, где она ДОЛЖНА отказать, и проверкой, что
+# отказ случился ДО записи (те же байты latest.json), плюс контроль «нормальный путь проходит» (иначе защита = «запретить всё»).
+export DRY_RUN_DIR="$W/srv4"
+mkdir -p "$DRY_RUN_DIR/primary/www" "$DRY_RUN_DIR/mirror/www"
+WWW4="$(pypath "$DRY_RUN_DIR/primary/www")"; RM="$ROOT/scripts/release_manifest.py"
+release 0.1.105 legacy --publish-now | tail -1
+release 0.1.106 bridge | tail -1
+release 0.1.107 app --hold | tail -1
+CUR_SHA=$(sha_of latest.json)
+both "9.0 исходно: манифест 0.1.106 (мост + Windows 0.1.106), новое приложение 0.1.107 на складе (вместе с Windows 0.1.107)" "m['version']=='0.1.106' and m['windows']['zip']['file']=='pxl-win-v0.1.106.zip' and 'android_app' not in m"
+
+echo "-- 9.1 activate ОДНОЙ секции (android_app 0.1.107) при Windows 0.1.106 -> отказ"
+expect_fail "windows 0.1.106 ниже верхнего version 0.1.107" bash "$UP" activate android_app 0.1.107
+both "9.1 отказ ДО записи: latest.json те же байты на обоих серверах, нового приложения в манифесте нет" "sha('latest.json')=='$CUR_SHA' and 'android_app' not in m"
+
+echo "-- 9.2 контроль: activate all 0.1.107 проходит (Windows едет вместе с android_app)"
+admin activate all 0.1.107 | tail -2
+CUR_SHA=$(sha_of latest.json)
+both "9.2 версия 0.1.107, android_app 0.1.107, windows 0.1.107" "m['version']=='0.1.107' and m['android_app']['version']=='0.1.107' and m['windows']['zip']['file']=='pxl-win-v0.1.107.zip'"
+expect_ok "9.2 verify на согласованном манифесте: код 0" python3 -X utf8 "$RM" --root "$WWW4" verify
+
+echo "-- 9.3 откат ТОЛЬКО windows (0.1.107 -> предыдущий 0.1.106) при верхнем 0.1.107 -> отказ"
+expect_fail "windows 0.1.106 ниже верхнего version 0.1.107" bash "$UP" rollback windows
+both "9.3 отказ ДО записи: latest.json те же байты, Windows остался 0.1.107" "sha('latest.json')=='$CUR_SHA' and m['windows']['zip']['file']=='pxl-win-v0.1.107.zip'"
+
+echo "-- 9.4 publish --now --no-windows нового выпуска 0.1.108 при Windows 0.1.107 -> отказ (прямой вызов инструмента: обёртка --no-windows не передаёт)"
+{ printf 'PK\003\004'; head -c 1500 /dev/urandom; } > "$DRY_RUN_DIR/primary/www/pxllnet-0.1.108-arm64.apk"
+expect_fail "windows 0.1.107 ниже верхнего version 0.1.108" python3 -X utf8 "$RM" --root "$WWW4" publish --kind app --version 0.1.108 --now --no-windows
+chk primary "9.4 отказ ДО записи: latest.json те же байты, android_app остался 0.1.107" "sha('latest.json')=='$CUR_SHA' and m['version']=='0.1.107' and m['android_app']['version']=='0.1.107'"
+expect_ok "9.4 после отказа state.json цел: verify код 0 (снимок 0.1.108 не стал текущим)" python3 -X utf8 "$RM" --root "$WWW4" verify
+
+echo "-- 9.5 осознанный обход --allow-windows-lag: запись проходит с предупреждением, verify потом падает (код 1)"
+python3 -X utf8 "$RM" --root "$WWW4" publish --kind app --version 0.1.108 --now --no-windows --allow-windows-lag > "$W/last.txt" 2>&1 || true
+sed 's/^/    | /' "$W/last.txt" | tail -3
+said "WARNING: windows 0.1.107 ниже верхнего version 0.1.108" "9.5 предупреждение выведено"
+chk primary "9.5 манифест записан: версия 0.1.108, Windows остался 0.1.107 (осознанно)" "m['version']=='0.1.108' and m['windows']['zip']['file']=='pxl-win-v0.1.107.zip'"
+if grep -q '"windows-lag-allowed"' "$DRY_RUN_DIR/primary/www.state/state.json"; then echo "  PASS 9.5 обход записан в журнал state.json"; else echo "  FAIL 9.5 обход не записан в журнал"; FAILED=1; fi
+expect_fail "VERIFY FAIL: windows 0.1.107 ниже верхнего version 0.1.108" python3 -X utf8 "$RM" --root "$WWW4" verify
+
+echo "-- 9.6 стоп-краны при отставании: migration (не двигает верхний version) и снятие приложения (лечит) проходят без обхода"
+expect_ok "9.6 migration --enabled false при отставании не блокируется" python3 -X utf8 "$RM" --root "$WWW4" migration --enabled false
+expect_ok "9.6 rollback android_app none (верхний version падает до Windows) проходит без обхода" python3 -X utf8 "$RM" --root "$WWW4" rollback android_app none
+chk primary "9.6 приложения в манифесте нет, версия 0.1.107 = Windows 0.1.107" "'android_app' not in m and m['version']=='0.1.107' and m['windows']['zip']['file']=='pxl-win-v0.1.107.zip'"
+expect_ok "9.6 verify после лечения: код 0" python3 -X utf8 "$RM" --root "$WWW4" verify
+
+echo "-- 9.7 следующий обычный выпуск (Windows в комплекте) держит инвариант"
+release 0.1.109 app --publish-now | tail -1
+both "9.7 версия 0.1.109, android_app 0.1.109, windows 0.1.109" "m['version']=='0.1.109' and m['android_app']['version']=='0.1.109' and m['windows']['zip']['file']=='pxl-win-v0.1.109.zip'"
+expect_ok "9.7 verify: код 0" python3 -X utf8 "$RM" --root "$WWW4" verify
 
 echo
 if [ "$FAILED" = 0 ]; then echo "ИТОГ: все проверки PASS"; else echo "ИТОГ: ЕСТЬ FAIL"; exit 1; fi
