@@ -29,6 +29,7 @@ sourceSets {
             include 'com/hiddify/hiddify/migration/*.kt' // не рекурсивно: platform/ сюда не попадает
             include 'com/hiddify/hiddify/bg/LinkAnswer.kt' // T-027, находки 1–2 каталога В5.9: чистый Kotlin, без android.*
             include 'com/hiddify/hiddify/bg/CorePorts.kt' // T-027, шаг 4: порты gRPC по режиму сборки: чистый Kotlin, без android.*
+            include 'com/hiddify/hiddify/bg/GrpcSecret.kt' // T-027, Б-1: пароль внутреннего входа ядра — чистый Kotlin (склейка с SharedPreferences — GrpcSecretPlatform.kt, сюда не входит)
             include 'com/hiddify/hiddify/bg/policy/*.kt' // T-027, 7б: политика запуска службы, прибор CPU, опрос по экрану, повтор интерфейса — чистый Kotlin
         }
     }
@@ -57,6 +58,8 @@ test {
     systemProperty 'core.interface.mobile.dart', file('../../lib/hiddifycore/core_interface/core_interface_mobile.dart').absolutePath
     // T-027, шаг 4: схема ссылок pxllnet:// — Dart-сторона (принимает) и манифест (занимает только новое приложение)
     systemProperty 'link.parsers.dart', file('../../lib/utils/link_parsers.dart').absolutePath
+    // T-027, Б-1: сторона Dart пароля внутреннего входа ядра (заголовок, имя метода канала, длина должны совпасть с Kotlin)
+    systemProperty 'core.auth.dart', file('../../lib/hiddifycore/core_interface/core_auth.dart').absolutePath
     // Тесты читают эти файлы как текст (манифест, Gradle, исходники службы и Application, ресурсы, эталоны). Gradle об этом не знает,
     // поэтому без объявления правка, например, Application.kt оставляла бы тесты «UP-TO-DATE» и они не запускались бы (нашла мутация).
     inputs.file('../app/src/main/AndroidManifest.xml')
@@ -70,6 +73,7 @@ test {
     inputs.file('../../lib/hiddifycore/core_ports.dart')
     inputs.file('../../lib/hiddifycore/core_interface/core_interface_mobile.dart')
     inputs.file('../../lib/utils/link_parsers.dart')
+    inputs.file('../../lib/hiddifycore/core_interface/core_auth.dart')
     testLogging {
         events 'failed', 'skipped'
         exceptionFormat 'full'

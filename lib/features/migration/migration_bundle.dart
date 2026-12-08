@@ -128,6 +128,8 @@ abstract final class MigrationPrefs {
     'config_options_json', 'started_by_user', 'mixed-port', 'tproxy-port', 'redirect-port', 'direct-port',
     'clash-api-port', 'pixellnet.updater.last_check', 'pixellnet.updater.banner_dismissed_until',
     'update_last_installed_at', 'update_last_installed_version', 'notifications_asked', //
+    // T-027, Б-1: пароль внутреннего входа ядра (bg/GrpcSecret.kt) лежит в pixellnet_native и никуда не переносится: у моста и нового свои
+    'grpc_secret_v1',
   ];
   static const List<String> neverPrefixes = ['bg_guard_'];
 

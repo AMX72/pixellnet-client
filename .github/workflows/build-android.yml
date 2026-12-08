@@ -192,6 +192,12 @@ jobs:
       - name: Connection state tests (window, tray rule, cancel, notification line) - gate
         run: flutter test test/features/connection
 
+      # T-027, Б-1, шаг 2: пароль внутреннего входа ядра на Android, сторона окна. Настоящий gRPC-сервер с проверкой заголовка:
+      # клиенты из фабрики (обычный, потоковый, со своими CallOptions) проходят, клиент без пароля и с чужим — Unauthenticated;
+      # все каналы к ядру на мобильных системах создаёт одна фабрика, Windows не тронут. Kotlin-часть — «Kotlin contract tests» в job plan.
+      - name: Core gRPC secret tests (window side) - gate
+        run: flutter test test/hiddifycore
+
       - name: Setup Go
         uses: actions/setup-go@v5
         with:

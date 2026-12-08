@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:grpc/grpc.dart';
 import 'package:hiddify/core/model/directories.dart';
 import 'package:hiddify/core/utils/laststeam.dart';
+import 'package:hiddify/hiddifycore/core_interface/core_auth.dart';
 import 'package:hiddify/hiddifycore/core_interface/core_interface.dart';
 import 'package:hiddify/hiddifycore/core_ports.dart';
 import 'package:hiddify/hiddifycore/core_interface/mtls_channel_cred.dart';
@@ -34,6 +35,9 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
   int get portBack => CorePorts.current.grpcBack;
   int get portFront => CorePorts.current.grpcFront;
 
+  // T-027, Б-1: пароль внутреннего входа ядра (Android). Создаёт и хранит Kotlin; здесь он запрашивается один раз за процесс.
+  static final _secrets = CoreSecretSource(methodChannel);
+
   bool _isBgClientAvailable = false;
   bool _debug = false;
 
@@ -46,13 +50,12 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
         ? MTLSChannelCredentials(serverPublicKey: serverPublicKey, clientKey: cert)
         : const ChannelCredentials.insecure();
     _debug = debug;
-    final helloClient = HelloClient(
-      ClientChannel(
-        '127.0.0.1',
-        port: portFront,
-        options: ChannelOptions(credentials: channelOption),
-      ),
-    );
+    // T-027, Б-1: на Android ядро отвечает только с паролем — он на каждом вызове всех трёх клиентов (core_auth.dart). Нет пароля — исключение
+    // (PlatformException из канала или StateError), его превращает в отказ запуска HiddifyCoreService.setup; ядро без пароля не стартует.
+    // iOS сюда тоже приходит, но у него другой вход: заголовок не нужен.
+    final secret = Platform.isAndroid ? await _secrets.get() : null;
+    final clients = CoreClients.create(secret: secret, front: portFront, back: portBack, credentials: channelOption);
+    final helloClient = clients.hello;
     final status = statusChannel.receiveBroadcastStream().map(CoreStatus.fromEvent);
     final alerts = alertsChannel.receiveBroadcastStream().map(CoreStatus.fromEvent);
 
@@ -86,21 +89,8 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
     // var chanelOption = ChannelOptions(
     //   credentials: MTLSChannelCredentials(serverPublicKey: serverPublicKey, clientPrivateKey: cert.privateKey as ECPrivateKey),
     // );
-    fgClient = CoreClient(
-      ClientChannel(
-        '127.0.0.1',
-        port: portFront,
-        options: ChannelOptions(credentials: channelOption),
-      ),
-    );
-
-    bgClient = CoreClient(
-      ClientChannel(
-        '127.0.0.1',
-        port: portBack,
-        options: ChannelOptions(credentials: channelOption),
-      ),
-    );
+    fgClient = clients.fg;
+    bgClient = clients.bg;
     return "";
   }
 

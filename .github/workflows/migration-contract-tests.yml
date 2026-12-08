@@ -23,6 +23,10 @@ on:
       - 'android/app/src/main/kotlin/com/hiddify/hiddify/constant/**'
       - 'android/app/src/main/kotlin/com/hiddify/hiddify/MainActivity.kt'
       - 'android/app/src/main/kotlin/com/hiddify/hiddify/PlatformSettingsHandler.kt'
+      - 'android/app/src/main/kotlin/com/hiddify/hiddify/MethodHandler.kt'
+      - 'android/app/src/main/kotlin/com/hiddify/hiddify/utils/**'
+      - 'lib/hiddifycore/core_interface/**'
+      - 'test/hiddifycore/**'
       - 'lib/features/migration/**'
       - 'lib/hiddifycore/core_ports.dart'
       - 'lib/hiddifycore/core_interface/core_interface_mobile.dart'
@@ -101,3 +105,7 @@ jobs:
       # тянут utils.dart и идут в «Build Android» после генерации кода.
       - name: Dart contract tests
         run: flutter test test/features/migration
+
+      # T-027, Б-1, шаг 2: пароль внутреннего входа ядра, сторона окна (core_auth.dart тянет только grpc и готовый protobuf — codegen не нужен)
+      - name: Core gRPC secret tests (window side)
+        run: flutter test test/hiddifycore
