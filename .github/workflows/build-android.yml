@@ -234,6 +234,13 @@ jobs:
         working-directory: hiddify-core
         run: go test -count=1 -v -ldflags=-checklinkname=0 -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_grpc,with_awg,tfogo_checklinkname0,with_conntrack" ./v2/grpcguard/ ./v2/grpcguard/hcoretest/
 
+      # T-022: срок у DNS-кэша ядра — ответ живёт 10 минут (disable_expire выключен, rewrite_ttl 600 во всех правилах).
+      # Ворота: собранный конфиг проверяется как его получает sing-box, затем DNS-клиент sing-box на этом конфиге
+      # с поддельными часами: через 10 минут запись устарела и имя спрошено заново. Вернуть «без срока» или сутки — тест красный.
+      - name: Core DNS cache expiry tests (10 min TTL, disable_expire off) - gate
+        working-directory: hiddify-core
+        run: go test -count=1 -v -ldflags=-checklinkname=0 -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_grpc,with_awg,tfogo_checklinkname0,with_conntrack" -run DNSCache ./v2/config/pixellnettest/
+
       - name: Build hiddify-core Android AAR (from source with PIXELLNET patches)
         working-directory: hiddify-core
         run: |

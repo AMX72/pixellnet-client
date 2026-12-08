@@ -179,10 +179,24 @@ index 0c76f1e..1b284be 100644
  			Type:   C.RuleSetTypeRemote,
  			Tag:    badoption.Listable[string]{"geoip-" + hopt.Region},
 diff --git a/v2/config/dns.go b/v2/config/dns.go
-index a9d199c..03724bc 100644
+index a9d199c..a4c40e7 100644
 --- a/v2/config/dns.go
 +++ b/v2/config/dns.go
-@@ -44,7 +44,8 @@ func getDnsAddress(d string) string {
+@@ -30,7 +30,12 @@ var DnsRemoteTags = []string{
+ 	DNSTricksDirectTag,
+ }
+ 
+-var DEFAULT_DNS_TTL = uint32(60 * 60 * 24)
++// PIXELLNET T-022: a DNS answer lives 10 minutes, in the core's cache and on the system (Windows
++// gets this TTL through the NRPT rule, the apps on Android through the TUN). With a day here and
++// no expiry below, a site that moved to another IP stayed unreachable until the user reconnected.
++// sing-box keeps a cached answer for the rewritten TTL (dns/client.go: applyResponseOptions, then
++// storeCache), so the rules' rewrite_ttl is the cache lifetime too.
++var DEFAULT_DNS_TTL = uint32(60 * 10)
+ 
+ func getDnsAddress(d string) string {
+ 	// the system resolver is no host: "udp://local" was a server named "local"
+@@ -44,7 +49,8 @@ func getDnsAddress(d string) string {
  }
  
  func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string][]string) error {
@@ -192,7 +206,7 @@ index a9d199c..03724bc 100644
  	fallbackAddr := "https://8.8.8.8/dns-query"
  	if remoteAddr == fallbackAddr {
  		fallbackAddr = "https://1.0.0.1/dns-query"
-@@ -90,11 +91,18 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
+@@ -90,11 +96,18 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
  	}
  	// through a blocked proxy a UDP query only times out, while TCP fails at once, so every TCP
  	// server goes first, then UDP, then TLS
@@ -216,6 +230,15 @@ index a9d199c..03724bc 100644
  	}
  	// Behind extra security every remote server answers through the hop. When the hop is down or
  	// still coming up, names must still resolve (for the hop itself, among others), so the group
+@@ -143,7 +156,7 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
+ 		RawDNSOptions: option.RawDNSOptions{
+ 			DNSClientOptions: option.DNSClientOptions{
+ 				IndependentCache: opt.IndependentDNSCache && !C.IsIos,
+-				DisableExpire:    true,
++				DisableExpire:    false, // PIXELLNET T-022: cached answers expire (DEFAULT_DNS_TTL)
+ 			},
+ 			Final: DNSMultiRemoteTag,
+ 
 diff --git a/v2/config/pixellnet.go b/v2/config/pixellnet.go
 new file mode 100644
 index 0000000..f833fc2
@@ -614,6 +637,203 @@ index 0000000..475f10a
 +			require.NotContains(t, out.Options.(*option.BalancerOutboundOptions).Outbounds, awgTag)
 +		case config.OutboundSelectTag:
 +			require.Contains(t, out.Options.(*option.SelectorOutboundOptions).Outbounds, awgTag)
++		}
++	}
++}
+diff --git a/v2/config/pixellnettest/dns_cache_test.go b/v2/config/pixellnettest/dns_cache_test.go
+new file mode 100644
+index 0000000..793078f
+--- /dev/null
++++ b/v2/config/pixellnettest/dns_cache_test.go
+@@ -0,0 +1,191 @@
++package pixellnettest
++
++// PIXELLNET T-022: a DNS answer the core caches must expire, after 10 minutes at most. The core
++// used to keep answers for as long as it ran (disable_expire) and told the system to keep them
++// for a day (rewrite_ttl 86400), so a site that moved to another IP stayed unreachable until the
++// user reconnected (errors-log 2026-11-27, rosbotanic.ru).
++//
++// sing-box keeps a cached answer for the TTL it rewrote (dns/client.go: finishExchange takes the
++// TTL from applyResponseOptions, which is rewrite_ttl when a rule sets it, and storeCache adds the
++// answer with that lifetime unless disable_expire is on). So both settings matter: the flag and
++// the rules' rewrite_ttl. The tests check the config as sing-box gets it (the same JSON round
++// trip as hcore/service.go), then run the sing-box DNS client on it with a fake clock.
++//
++//	go test -count=1 -ldflags=-checklinkname=0 -tags "with_awg,..." -run DNSCache ./v2/config/pixellnettest/
++
++import (
++	"context"
++	stdjson "encoding/json"
++	"fmt"
++	"net/netip"
++	"sync/atomic"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/hiddify/hiddify-core/v2/config"
++	mDNS "github.com/miekg/dns"
++	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/dns"
++	"github.com/sagernet/sing-box/experimental/libbox"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/json"
++	"github.com/stretchr/testify/require"
++)
++
++// dnsCacheTTL is the owner's decision of 08.12.2026: 10 minutes.
++const dnsCacheTTL = 600
++
++// dnsCacheVariants are settings that add DNS rules of their own: the region rules (.ru,
++// geosite-ru, the Yandex and VK suffixes), fake DNS, and the connection test domains.
++func dnsCacheVariants() map[string]*config.HiddifyOptions {
++	plain := config.DefaultHiddifyOptions()
++	ru := config.DefaultHiddifyOptions()
++	ru.Region = "ru"
++	fake := config.DefaultHiddifyOptions()
++	fake.Region = "ru"
++	fake.EnableFakeDNS = true
++	tests := config.DefaultHiddifyOptions()
++	tests.Region = "ru"
++	tests.ConnectionTestUrls = []string{"https://www.gstatic.com/generate_204", "http://cp.cloudflare.com/"}
++	return map[string]*config.HiddifyOptions{"default": plain, "region ru": ru, "fake dns": fake, "test urls": tests}
++}
++
++// builtDNS is the DNS part of the config the core starts sing-box with: built, encoded as
++// hcore/service.go does, and parsed back as sing-box does. raw is the same part as plain JSON.
++func builtDNS(t *testing.T, opt *config.HiddifyOptions) (*option.DNSOptions, map[string]any) {
++	t.Helper()
++	ctx := libbox.BaseContext(nil)
++	options, err := config.BuildConfig(ctx, opt, &config.ReadOptions{Options: profile(t, []string{"A", "B"})})
++	require.NoError(t, err)
++	content, err := json.MarshalContext(ctx, options)
++	require.NoError(t, err)
++	parsed, err := json.UnmarshalExtendedContext[option.Options](ctx, content)
++	require.NoError(t, err)
++	require.NotNil(t, parsed.DNS)
++	var raw map[string]any
++	require.NoError(t, stdjson.Unmarshal(content, &raw))
++	rawDNS, ok := raw["dns"].(map[string]any)
++	require.True(t, ok, "the config has no dns section")
++	return parsed.DNS, rawDNS
++}
++
++// rawRewriteTTLs collects rewrite_ttl of every DNS rule, logical rules included (path -> value).
++func rawRewriteTTLs(rules []any, path string, into map[string]any) {
++	for i, item := range rules {
++		rule, ok := item.(map[string]any)
++		if !ok {
++			continue
++		}
++		at := fmt.Sprintf("%s[%d]", path, i)
++		if value, ok := rule["rewrite_ttl"]; ok {
++			into[at] = value
++		}
++		if nested, ok := rule["rules"].([]any); ok {
++			rawRewriteTTLs(nested, at+".rules", into)
++		}
++	}
++}
++
++func TestDNSCacheConfigHasExpiryAndTenMinuteTTL(t *testing.T) {
++	for name, opt := range dnsCacheVariants() {
++		t.Run(name, func(t *testing.T) {
++			parsed, raw := builtDNS(t, opt)
++			require.False(t, parsed.DisableExpire, "disable_expire is on: cached answers never expire")
++			_, has := raw["disable_expire"]
++			require.False(t, has, "the config sets disable_expire")
++			rules, _ := raw["rules"].([]any)
++			require.NotEmpty(t, rules)
++			ttls := map[string]any{}
++			rawRewriteTTLs(rules, "dns.rules", ttls)
++			require.NotEmpty(t, ttls, "no DNS rule sets rewrite_ttl")
++			for at, value := range ttls {
++				require.EqualValues(t, dnsCacheTTL, value, "%s: rewrite_ttl", at)
++			}
++			// the last rule answers every name no other rule takes, ordinary sites among them
++			last, _ := rules[len(rules)-1].(map[string]any)
++			require.EqualValues(t, dnsCacheTTL, last["rewrite_ttl"], "the catch-all DNS rule: rewrite_ttl")
++		})
++	}
++}
++
++// countingTransport answers every A query with 203.0.113.7 and the TTL a real server might give
++// (a day, like the stale answer of 27.11), and counts the queries that reached it.
++type countingTransport struct {
++	adapter.DNSTransport
++	queries atomic.Int32
++}
++
++func (t *countingTransport) Tag() string { return "counting" }
++
++func (t *countingTransport) Exchange(_ context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
++	t.queries.Add(1)
++	return dns.FixedResponse(message.Id, message.Question[0], []netip.Addr{netip.MustParseAddr("203.0.113.7")}, 86400), nil
++}
++
++func (t *countingTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(*mDNS.Msg, error)) {
++	callback(t.Exchange(ctx, message))
++}
++
++// cachingRules are the DNS route rules whose answers go to the cache (fake DNS does not cache).
++func cachingRules(t *testing.T, parsed *option.DNSOptions) map[string]option.DNSRouteActionOptions {
++	t.Helper()
++	found := map[string]option.DNSRouteActionOptions{}
++	for i, rule := range parsed.Rules {
++		if rule.Type != C.RuleTypeDefault && rule.Type != "" {
++			continue
++		}
++		action := rule.DefaultOptions.DNSRuleAction
++		if action.Action != C.RuleActionTypeRoute && action.Action != "" {
++			continue
++		}
++		if action.RouteOptions.DisableCache {
++			continue
++		}
++		found[fmt.Sprintf("dns.rules[%d] -> %s", i, action.RouteOptions.Server)] = action.RouteOptions
++	}
++	require.NotEmpty(t, found)
++	return found
++}
++
++func TestDNSCacheEntryExpiresAfterTenMinutes(t *testing.T) {
++	for name, opt := range dnsCacheVariants() {
++		parsed, _ := builtDNS(t, opt)
++		for at, route := range cachingRules(t, parsed) {
++			t.Run(name+" "+at, func(t *testing.T) {
++				synctest.Test(t, func(t *testing.T) {
++					client := dns.NewClient(dns.ClientOptions{
++						Context:       context.Background(),
++						DisableExpire: parsed.DisableExpire,
++						CacheCapacity: parsed.CacheCapacity,
++					})
++					client.Start()
++					transport := &countingTransport{}
++					queryOptions := adapter.DNSQueryOptions{RewriteTTL: route.RewriteTTL}
++					ask := func() *mDNS.Msg {
++						message := new(mDNS.Msg)
++						message.SetQuestion("moved.example.", mDNS.TypeA)
++						response, err := client.Exchange(context.Background(), transport, message, queryOptions, nil)
++						require.NoError(t, err)
++						require.NotEmpty(t, response.Answer)
++						return response
++					}
++					first := ask()
++					require.EqualValues(t, 1, transport.queries.Load())
++					require.LessOrEqual(t, first.Answer[0].Header().Ttl, uint32(dnsCacheTTL), "TTL the system gets")
++
++					// the clock of the synctest bubble: the sleeps take no real time
++					time.Sleep(dnsCacheTTL / 2 * time.Second)
++					cached := ask()
++					require.EqualValues(t, 1, transport.queries.Load(), "within the TTL the answer comes from the cache")
++					require.Less(t, cached.Answer[0].Header().Ttl, uint32(dnsCacheTTL), "a cached answer counts its TTL down")
++
++					time.Sleep(dnsCacheTTL/2*time.Second + time.Second)
++					ask()
++					require.EqualValues(t, 2, transport.queries.Load(), "after 10 minutes the cached answer expired and the name was asked again")
++				})
++			})
 +		}
 +	}
 +}
