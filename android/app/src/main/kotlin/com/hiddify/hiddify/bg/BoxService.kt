@@ -209,6 +209,15 @@ class BoxService(
             // v0.1.93: при быстром перезапуске (смена ключа) предыдущее ядро может ещё
             // закрываться и держать gRPC-порт → Mobile.setup падал, юзер видел
             // «Непредвиденный сбой: createService». Повторяем до 5 раз, добивая остатки.
+            // T-027, Б-1: без пароля ядро не поднимает вход gRPC (v2/grpcguard). Пароль один на установку и берётся здесь же:
+            // служба, поднятая системой без окна, создаёт его сама. Не получили — ядро не запускаем, значение в журнал не пишем.
+            val grpcSecret = try {
+                GrpcSecret.get()
+            } catch (e: Exception) {
+                Log.e(TAG, "grpc secret unavailable")
+                stopAndAlert(Alert.CreateService, "grpc secret unavailable")
+                return
+            }
             var setupError: Exception? = null
             for (attempt in 1..5) {
                 try {
@@ -220,7 +229,7 @@ class BoxService(
                             it.fixAndroidStack = com.hiddify.hiddify.bg.Bugs.fixAndroidStack
                             it.mode=4L//mode.toLong()
                             it.listen= "127.0.0.1:${Settings.grpcServiceModePort}"
-                            it.secret=""
+                            it.secret = grpcSecret
                             it.debug = Settings.debugMode
                         },platformInterface)
                     setupError = null

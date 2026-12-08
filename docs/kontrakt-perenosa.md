@@ -174,7 +174,7 @@ T-027, шаг 2 (А2.7 и А2.8 строятся на нём). Версия до
 | `pixellnet.referral.ref_code` | строка |
 | `pixellnet.referral.bonus_days`, `.pending`, `.confirmed`, `.cached_at` | целое |
 
-**Не переносим** (проверяется тестом, ни один не в списке): `debug_mode`, `pixellnet.install_id`, `working_dir`, `base_dir`, `tmp_dir`, `grpc_port`, `active_config_path`, `config_options_json`, `started_by_user`, `mixed-port`, `tproxy-port`, `redirect-port`, `direct-port`, `clash-api-port`, `pixellnet.updater.last_check`, `pixellnet.updater.banner_dismissed_until`, `update_last_installed_at`, `update_last_installed_version`, `notifications_asked`, всё с `bg_guard_`.
+**Не переносим** (проверяется тестом, ни один не в списке): `debug_mode`, `pixellnet.install_id`, `working_dir`, `base_dir`, `tmp_dir`, `grpc_port`, `active_config_path`, `config_options_json`, `started_by_user`, `mixed-port`, `tproxy-port`, `redirect-port`, `direct-port`, `clash-api-port`, `pixellnet.updater.last_check`, `pixellnet.updater.banner_dismissed_until`, `update_last_installed_at`, `update_last_installed_version`, `notifications_asked`, `grpc_secret_v1` (пароль внутреннего входа ядра, T-027 Б-1: у моста и нового свои), всё с `bg_guard_`.
 
 Раздельное подключение — не в `prefs`, а в `per_app` (действующие списки пакетов). Таблица `app_proxy_entries` с флагами выбора не переносится.
 

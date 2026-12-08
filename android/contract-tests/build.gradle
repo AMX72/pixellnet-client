@@ -28,6 +28,7 @@ sourceSets {
             srcDir '../app/src/main/kotlin'
             include 'com/hiddify/hiddify/migration/*.kt' // не рекурсивно: platform/ сюда не попадает
             include 'com/hiddify/hiddify/bg/LinkAnswer.kt' // T-027, находки 1–2 каталога В5.9: чистый Kotlin, без android.*
+            include 'com/hiddify/hiddify/bg/GrpcSecret.kt' // T-027, Б-1: пароль внутреннего входа ядра — чистый Kotlin (склейка с SharedPreferences — GrpcSecretPlatform.kt, сюда не входит)
             include 'com/hiddify/hiddify/bg/policy/*.kt' // T-027, 7б: политика запуска службы, прибор CPU, опрос по экрану, повтор интерфейса — чистый Kotlin
         }
     }
@@ -51,6 +52,8 @@ test {
     systemProperty 'res.dir', file('../app/src/main/res').absolutePath
     // T-027: сторона Dart метода `link_state` (имя метода и ключ аргумента должны совпасть с Kotlin)
     systemProperty 'link.dart', file('../../lib/features/connection/notifier/link_notice_sync.dart').absolutePath
+    // T-027, Б-1: сторона Dart пароля внутреннего входа ядра (заголовок, имя метода канала, длина должны совпасть с Kotlin)
+    systemProperty 'core.auth.dart', file('../../lib/hiddifycore/core_interface/core_auth.dart').absolutePath
     // Тесты читают эти файлы как текст (манифест, Gradle, исходники службы и Application, ресурсы, эталоны). Gradle об этом не знает,
     // поэтому без объявления правка, например, Application.kt оставляла бы тесты «UP-TO-DATE» и они не запускались бы (нашла мутация).
     inputs.file('../app/src/main/AndroidManifest.xml')
@@ -61,6 +64,7 @@ test {
     inputs.dir('../../test/fixtures/migration')
     inputs.file('../../lib/features/migration/migration_contract.dart')
     inputs.file('../../lib/features/connection/notifier/link_notice_sync.dart')
+    inputs.file('../../lib/hiddifycore/core_interface/core_auth.dart')
     testLogging {
         events 'failed', 'skipped'
         exceptionFormat 'full'

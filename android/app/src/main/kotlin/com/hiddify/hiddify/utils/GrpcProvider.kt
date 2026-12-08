@@ -18,6 +18,8 @@ package com.hiddify.hiddify.utils
 
 import com.hiddify.core.api.v2.hcore.CoreClient
 import com.hiddify.hiddify.Settings
+import com.hiddify.hiddify.bg.GrpcSecret
+import com.hiddify.hiddify.bg.GrpcSecretNames
 import com.squareup.wire.GrpcClient
 import io.grpc.CallOptions
 import io.grpc.ManagedChannelBuilder
@@ -33,6 +35,7 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Protocol.HTTP_1_1
@@ -43,6 +46,18 @@ import java.util.concurrent.TimeUnit
 object GrpcClientProvider {
     private val okHttpClient = OkHttpClient.Builder()
         .protocols(listOf(Protocol.H2_PRIOR_KNOWLEDGE))
+        // T-027, Б-1: ядро отвечает на вызов только с паролем в заголовке (v2/grpcguard). Читаем его на каждом запросе:
+        // он лежит в памяти, а служба, поднятая системой, могла создать его только что. Нет пароля — запрос не уходит.
+        .addInterceptor(
+            Interceptor { chain ->
+                val secret = try {
+                    GrpcSecret.get()
+                } catch (e: Exception) {
+                    throw IOException("grpc secret unavailable")
+                }
+                chain.proceed(chain.request().newBuilder().header(GrpcSecretNames.HEADER, secret).build())
+            },
+        )
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)
