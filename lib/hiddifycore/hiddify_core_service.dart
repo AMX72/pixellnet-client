@@ -31,9 +31,19 @@ import 'package:riverpod_annotation/riverpod_annotation.dart';
 import 'package:rxdart/rxdart.dart';
 
 class HiddifyCoreService with InfraLogger {
-  /// [coreInterface] — только для тестов (test/hiddifycore/core_front_order_test.dart); приложение зовёт `HiddifyCoreService(ref)`.
-  HiddifyCoreService(this.ref, {CoreInterface? coreInterface}) : core = coreInterface ?? getCoreInterface();
+  /// [coreInterface], [stoppedDelay] — только для тестов (test/hiddifycore/core_front_order_test.dart, core_background_gate_test.dart);
+  /// приложение зовёт `HiddifyCoreService(ref)`.
+  HiddifyCoreService(this.ref, {CoreInterface? coreInterface, Duration stoppedDelay = const Duration(seconds: 2)})
+    : core = coreInterface ?? getCoreInterface(),
+      _stoppedDelay = stoppedDelay {
+    // T-027, Б-1 (остаток Н-1): состояние службы связи от Kotlin. Фоновые потоки открываем и закрываем по нему (см. `_onServiceStatus`).
+    // Без защиты паролем (Windows, iOS) `serviceStatus == null` — подписки нет, всё как раньше.
+    _serviceSub = core.serviceStatus?.listen(_onServiceStatus);
+    ref.onDispose(() => _serviceSub?.cancel());
+  }
   final Ref ref;
+  final Duration _stoppedDelay;
+  StreamSubscription<CoreStatus>? _serviceSub;
 
   // CoreHiddifyCoreService() {}
   final CoreInterface core;
@@ -70,11 +80,15 @@ class HiddifyCoreService with InfraLogger {
   TaskEither<String, Unit> validateConfigByPath(String path, String tempPath, bool debug) {
     return TaskEither(() async {
       try {
-        final response = await core.fgClient.parse(ParseRequest(tempPath: tempPath, configPath: path, debug: false));
+        final fg = await _front();
+        if (fg == null) return left(_frontUnavailable);
+        final response = await fg.parse(ParseRequest(tempPath: tempPath, configPath: path, debug: false));
         if (response.responseCode != ResponseCode.OK) return left("${response.responseCode} ${response.message}");
       } catch (e) {
         await setup().run();
-        final response = await core.fgClient.parse(ParseRequest(tempPath: tempPath, configPath: path, debug: false));
+        final fg = await _front();
+        if (fg == null) return left(_frontUnavailable);
+        final response = await fg.parse(ParseRequest(tempPath: tempPath, configPath: path, debug: false));
         if (response.responseCode != ResponseCode.OK) return left("${response.responseCode} ${response.message}");
       }
       return right(unit);
@@ -83,35 +97,122 @@ class HiddifyCoreService with InfraLogger {
 
   TaskEither<String, String> generateFullConfigByPath(String path) {
     return TaskEither(() async {
-      final response = await core.fgClient.parse(ParseRequest(configPath: path, debug: false));
+      final fg = await _front();
+      if (fg == null) return left(_frontUnavailable);
+      final response = await fg.parse(ParseRequest(configPath: path, debug: false));
       if (response.responseCode != ResponseCode.OK) return left("${response.responseCode} ${response.message}");
       return right(response.content);
     });
   }
 
+  // T-027, Б-1 (остаток Н-1): передний вход ядра между `closeFront` и следующим успешным `setup()`.
+  // Пока окно свёрнуто, `closeFront` закрыл передний вход, и его порт свободен: любой вызов с паролем туда — подарок тому, кто порт занял.
+  // Поэтому каждый вызов переднего клиента идёт через `_front()`: вход закрыт — сначала `setup()` (он говорит с портом только после того,
+  // как наш процесс его поднял, см. core_interface_mobile.dart), и только при успехе вызов; не вышло — вызова нет.
+  static const _frontUnavailable = 'the core front is not available';
+  Future<bool>? _frontRestore;
+
+  /// Передний вход подтверждён нашим `setup()`. Не на Android (без пароля) и пока вход открыт — сразу да.
+  Future<bool> _ensureFront() async {
+    if (!core.isPasswordGuarded) return true;
+    final closing = _closing;
+    if (closing != null) await closing; // `closeFront` ещё закрывает вход — дождаться, потом решать
+    if (!_frontClosed) return true;
+    return _frontRestore ??= setup().run().then((r) => r.isRight()).whenComplete(() => _frontRestore = null);
+  }
+
+  /// Передний клиент или `null`, если вход не удалось поднять (вызывать нечего).
+  Future<CoreClient?> _front() async => await _ensureFront() ? core.fgClient : null;
+
   TaskEither<String, Unit> setup() {
     return TaskEither(() async {
+      var frontConfirmed = false;
       try {
         final directories = ref.read(appDirectoriesProvider).requireValue;
         final debug = ref.read(debugModeNotifierProvider);
         final setupResponse = await core.setup(directories, debug, 3);
 
         if (setupResponse.isNotEmpty) {
+          if (core.isPasswordGuarded) _frontClosed = true; // вход не подтверждён: см. `_ensureFront`
           return left(setupResponse);
         }
         _frontClosed = false; // вход поднят и подтверждён (T-027, Б-1, Н-1): его снова можно закрыть при сворачивании
+        frontConfirmed = true;
 
         await startListeningLogs("fg", core.fgClient);
         // await startListeningStatus("fg", core.fgClient);
-        if (!core.isSingleChannel()) {
+        // T-027, Б-1 (остаток Н-1): фоновый вход — только когда его держит наша служба (Kotlin `Started`); до этого к фону не подключаемся
+        // вовсе. Событие `Started` придёт позже (холодный старт окна при работающей службе: сначала `Stopped`, потом `Started`) —
+        // тогда потоки откроет `_onServiceStatus`. Проверка стоит перед каждым открытием заново: состояние службы может смениться по ходу.
+        if (!core.isSingleChannel() && _mayUseBackground) {
           await startListeningLogs("bg", core.bgClient);
         }
         statusController.add(currentState);
-        await startListeningStatus("bg", core.bgClient);
+        if (_mayUseBackground) await startListeningStatus("bg", core.bgClient);
         // ref.read(coreRestartSignalProvider.notifier).restart();
         return right(unit);
       } catch (e) {
+        // `core.setup` бросил (PlatformException: порт занят чужим, нет пароля): вход не подтверждён — как и при отказе выше
+        if (!frontConfirmed && core.isPasswordGuarded) _frontClosed = true;
         return left(e.toString());
+      }
+    });
+  }
+
+  /// Фоновый порт держит наша служба (или защиты паролем нет, как на Windows и iOS): с ним можно говорить.
+  bool get _mayUseBackground => core.isBackgroundServing;
+
+  static const _backgroundUnavailable = 'the background service is not running';
+
+  /// Событие состояния службы от Kotlin. `Started` — порт держит наша служба: открываем фоновые потоки (холодный старт окна при уже
+  /// работающей службе: окно сначала видит `Stopped`, потом `Started`). `Stopped` — порт свободен: потоки закрываем и не открываем.
+  /// `Starting`/`Stopping` — только гасят признак «можно говорить» (его читают `_mayUseBackground` и мобильный `bgClient`): уже открытые
+  /// потоки сами закончатся вместе с сервером, новых вызовов не будет.
+  void _onServiceStatus(CoreStatus status) {
+    // события обрабатываем по очереди: быстрый Stopped → Started не должен обогнать сам себя (поздний Stopped «перебил» бы Started)
+    _serviceEvents = _serviceEvents.then((_) => _handleServiceStatus(status));
+  }
+
+  Future<void> _serviceEvents = Future.value();
+
+  Future<void> _handleServiceStatus(CoreStatus status) async {
+    try {
+      switch (status) {
+        case CoreStarted():
+          _pendingStop?.cancel();
+          _pendingStop = null;
+          // окно свёрнуто — потоки откроет setup() при возврате; ядро не поднято или вход не подтверждён — открывать нечем;
+          // идёт запуск из окна — потоки откроет сам start() (поток состояния раньше времени показал бы «Не подключено» посреди «Подключения…»)
+          // и событие могло устареть: пока оно ждало очереди, служба уже сменила состояние — тогда открывать нечего
+          if (_frontClosed || !core.isInitialized() || statusController.valueOrNull is CoreStarting || !_mayUseBackground) return;
+          await _openBackgroundStreams();
+        case CoreStopped():
+          await stopListenSingle("bg");
+          // раньше «служба остановилась» окно узнавало по концу потока состояния фона — теперь потока нет, сообщаем сами, с той же задержкой
+          if (statusController.valueOrNull is CoreStarted) _showStoppedAfterStarted(const CoreStatus.stopped());
+        case CoreStarting():
+        case CoreStopping():
+          break;
+      }
+    } catch (e) {
+      loggy.error("service status handler failed: ${e.runtimeType}");
+    }
+  }
+
+  Future<void> _openBackgroundStreams() async {
+    if (!core.isSingleChannel()) await startListeningLogs("bg", core.bgClient);
+    await startListeningStatus("bg", core.bgClient);
+  }
+
+  /// v0.1.93: «мигание» «Не подключено» при сворачивании/возврате приложения — STOPPED сразу после «работает» (без «останавливается»)
+  /// показываем с задержкой 2 с; если за это время пришло что-то другое, его не было. Один порядок для конца потока состояния и для
+  /// события «служба остановилась».
+  void _showStoppedAfterStarted(CoreStatus next) {
+    _pendingStop?.cancel();
+    _pendingStop = Timer(_stoppedDelay, () {
+      if (statusController.valueOrNull is CoreStarted) {
+        currentState = next;
+        statusController.add(next);
       }
     });
   }
@@ -141,13 +242,22 @@ class HiddifyCoreService with InfraLogger {
       // latestOptions = options;
       try {
         final settingsJson = _settingsJson(options);
-        final res = await core.fgClient.changeHiddifySettings(
+        // T-027, Б-1: передний вход не поднят — не вызываем; ошибка (а не `left`), как и раньше при отказе ядра: вызывающий
+        // (`applyConfigOption`) результат не читает, а исключение превращает в «связь не поднята».
+        final fg = await _front();
+        if (fg == null) throw StateError(_frontUnavailable);
+        final res = await fg.changeHiddifySettings(
           ChangeHiddifySettingsRequest(hiddifySettingsJson: settingsJson),
         );
         if (res.messageType != MessageType.EMPTY) return left("${res.messageType} ${res.message}");
-        await core.bgClient.changeHiddifySettings(
-          ChangeHiddifySettingsRequest(hiddifySettingsJson: settingsJson),
-        );
+        // фон — только пока его держит наша служба; иначе, как и раньше при «фон ещё не запущен», пропускаем
+        if (_mayUseBackground) {
+          await core.bgClient.changeHiddifySettings(
+            ChangeHiddifySettingsRequest(hiddifySettingsJson: settingsJson),
+          );
+        } else {
+          loggy.debug("background core is not started yet, settings go to the front only");
+        }
       } on GrpcError catch (e) {
         if (e.code == StatusCode.unavailable) {
           loggy.debug("background core is not started yet! $e");
@@ -171,6 +281,12 @@ class HiddifyCoreService with InfraLogger {
       if (background != const CoreStatus.started()) {
         statusController.add(currentState = const CoreStatus.stopped());
         return left(background.getCoreAlert() ?? const ConnectionFailure.unexpected("failed to start core"));
+      }
+      // T-027, Б-1 (остаток Н-1): запасной замок. `setupBackground` уже дождался от Kotlin `Started`; если признака всё же нет (служба
+      // успела остановиться), пароль в фоновый порт не уходит ни в потоки, ни в `start`.
+      if (!_mayUseBackground) {
+        statusController.add(currentState = const CoreStatus.stopped());
+        return left(const ConnectionFailure.unexpected("background service is not running"));
       }
       if (!core.isSingleChannel()) {
         await startListeningLogs("bg", core.bgClient);
@@ -263,7 +379,11 @@ class HiddifyCoreService with InfraLogger {
       loggy.debug("stopping");
       var errMsg = "";
       try {
-        final res = await core.bgClient.stop(Empty());
+        // T-027, Б-1: ядру говорим «остановись», только пока его держит наша служба. Служба не запущена (человек нажал «Отключить» на
+        // «Подключении…» или после сбоя) — порт свободен, туда ничего не шлём; службу остановит `core.stop()` ниже (Kotlin).
+        if (_mayUseBackground) {
+          final res = await core.bgClient.stop(Empty());
+        }
       } on GrpcError catch (e) {
         if (e.code == StatusCode.unknown && !(e.message?.contains("HTTP/2") ?? false)) {
           errMsg = e.message ?? "failed to stop core: $e";
@@ -285,6 +405,11 @@ class HiddifyCoreService with InfraLogger {
   TaskEither<String, Unit> restart(String path, String name, bool disableMemoryLimit) {
     return TaskEither(() async {
       loggy.debug("restarting");
+      // T-027, Б-1: службы нет — перезапускать нечего, порт свободен и туда ничего не шлём (как и раньше «ядро фона не запущено» не было сбоем)
+      if (!_mayUseBackground) {
+        loggy.debug("background core is not started, nothing to restart");
+        return right(unit);
+      }
       // if (!await core.restart(path, name)) {
       try {
         final res = await core.bgClient.restart(
@@ -341,7 +466,9 @@ class HiddifyCoreService with InfraLogger {
       return;
     }
     try {
-      yield* core.bgClient.outboundsInfo(Empty()).map((event) => event.items.isEmpty ? null : event.items.first);
+      yield* _whileServing<OutboundGroup?>(
+        () => core.bgClient.outboundsInfo(Empty()).map((event) => event.items.isEmpty ? null : event.items.first),
+      );
     } catch (e) {
       loggy.error("error watching group: $e");
       rethrow;
@@ -361,25 +488,36 @@ class HiddifyCoreService with InfraLogger {
     }
 
     try {
-      yield* core.bgClient
-          .mainOutboundsInfo(Empty())
-          .map((event) {
-            return latest = event.items.toList();
-          })
-          .startWith(latest);
+      yield* _whileServing<List<OutboundGroup>>(
+        () => core.bgClient
+            .mainOutboundsInfo(Empty())
+            .map((event) {
+              return latest = event.items.toList();
+            })
+            .startWith(latest),
+      );
     } catch (e) {
       loggy.error("error watching active groups: $e");
       rethrow;
     }
   }
 
+  /// T-027, Б-1 (остаток Н-1): поток фонового ядра существует только пока его держит наша служба. Служба не запущена — к фону не
+  /// подключаемся вовсе; `Started` — поток открывается сам, `Stopped` (и любое другое состояние) — закрывается, без ошибки. Без защиты
+  /// паролем (Windows, iOS) — просто [open], как раньше.
+  Stream<T> _whileServing<T>(Stream<T> Function() open) {
+    final service = core.serviceStatus;
+    if (service == null) return open();
+    return service.map((s) => s is CoreStarted).distinct().switchMap((serving) => serving ? open() : Stream<T>.empty());
+  }
+
   //
   // Stream<SingboxStatus> watchStatus() => _status;
 
-  ResponseStream<SystemInfo> watchStats() {
+  Stream<SystemInfo> watchStats() {
     loggy.debug("watching stats");
     try {
-      return core.bgClient.getSystemInfoStream(Empty());
+      return _whileServing<SystemInfo>(() => core.bgClient.getSystemInfoStream(Empty()));
     } catch (e) {
       loggy.error("error watching stats: $e");
       rethrow;
@@ -390,6 +528,8 @@ class HiddifyCoreService with InfraLogger {
     return TaskEither(() async {
       loggy.debug("selecting outbound");
       try {
+        // T-027, Б-1: службы нет — порт свободен, команда не уходит (раньше она вернулась бы ошибкой «ядро недоступно»)
+        if (!_mayUseBackground) return left(_backgroundUnavailable);
         final res = await core.bgClient.selectOutbound(
           SelectOutboundRequest(groupTag: groupTag, outboundTag: outboundTag),
           options: CallOptions(timeout: const Duration(seconds: 1)),
@@ -408,6 +548,7 @@ class HiddifyCoreService with InfraLogger {
     return TaskEither(() async {
       loggy.debug("url test");
       try {
+        if (!_mayUseBackground) return left(_backgroundUnavailable);
         final res = await core.bgClient.urlTest(UrlTestRequest(tag: tag));
         if (res.code != ResponseCode.OK) return left("${res.code} ${res.message}");
 
@@ -432,8 +573,11 @@ class HiddifyCoreService with InfraLogger {
       yield [];
       return;
     }
-    await startListeningLogs("bg", core.bgClient);
-    await startListeningLogs("fg", core.fgClient);
+    // T-027, Б-1 (остаток Н-1): фон — только пока его держит наша служба (иначе его откроет `_onServiceStatus` по `Started`);
+    // передний вход — только подтверждённый нашим `setup()` (`_front`), не вышло — журнал фона и прошлых записей без переднего потока.
+    if (_mayUseBackground) await startListeningLogs("bg", core.bgClient);
+    final fg = await _front();
+    if (fg != null) await startListeningLogs("fg", fg);
     try {
       yield* logController.stream;
     } catch (e) {
@@ -495,7 +639,9 @@ class HiddifyCoreService with InfraLogger {
   // }
 
   Stream<CoreStatus> watchStatus() async* {
-    await startListeningStatus("bg", core.bgClient);
+    // T-027, Б-1 (остаток Н-1): поток состояния фона — только когда его держит наша служба; иначе его откроет `_onServiceStatus`
+    // по событию `Started`. Состояние окну отдаёт `statusController` в любом случае.
+    if (_mayUseBackground) await startListeningStatus("bg", core.bgClient);
     yield* statusController.stream;
     // .endWith(const CoreStatus.stopped());
   }
@@ -527,13 +673,7 @@ class HiddifyCoreService with InfraLogger {
             // Stopping / прямой stop() и отображается сразу; реальный обрыв — через 2 с.
             final shown = statusController.valueOrNull;
             if (next is CoreStopped && next.alert == null && shown is CoreStarted) {
-              _pendingStop?.cancel();
-              _pendingStop = Timer(const Duration(seconds: 2), () {
-                if (statusController.valueOrNull is CoreStarted) {
-                  currentState = next;
-                  statusController.add(next);
-                }
-              });
+              _showStoppedAfterStarted(next);
               return next;
             }
             _pendingStop?.cancel();
@@ -653,24 +793,36 @@ class HiddifyCoreService with InfraLogger {
     if (!core.isSingleChannel()) {
       if (_frontClosed) return;
       _frontClosed = true;
-      await stopListenSingle("fg");
-      await stopListenSingle("bg");
+      // пока закрытие идёт, `_ensureFront` ждёт его конца: иначе её `setup()` застал бы вход ещё поднятым, а следующий вызов — уже закрытым
+      final closing = Completer<void>();
+      _closing = closing.future;
       try {
-        await core.fgClient.close(CloseRequest(mode: SetupMode.GRPC_NORMAL_INSECURE));
-      } catch (e) {}
-      // На Android режима GRPC_NORMAL (mTLS) нет: после первого закрытия этот вызов только ушёл бы с паролем в уже свободный порт.
-      if (!PlatformUtils.isAndroid) {
+        await stopListenSingle("fg");
+        await stopListenSingle("bg");
         try {
-          await core.fgClient.close(CloseRequest(mode: SetupMode.GRPC_NORMAL));
+          await core.fgClient.close(CloseRequest(mode: SetupMode.GRPC_NORMAL_INSECURE));
         } catch (e) {}
+        // На Android режима GRPC_NORMAL (mTLS) нет: после первого закрытия этот вызов только ушёл бы с паролем в уже свободный порт.
+        if (!PlatformUtils.isAndroid) {
+          try {
+            await core.fgClient.close(CloseRequest(mode: SetupMode.GRPC_NORMAL));
+          } catch (e) {}
+        }
+      } finally {
+        _closing = null;
+        closing.complete();
       }
     }
   }
 
+  Future<void>? _closing;
+
   TaskEither<String, LANIPResponse> getLANIP() {
     return TaskEither(() async {
       try {
-        final response = await core.fgClient.getLANIP(Empty());
+        final fg = await _front();
+        if (fg == null) return left(_frontUnavailable);
+        final response = await fg.getLANIP(Empty());
         return right(response);
       } catch (e) {
         loggy.error("failed to get LAN IP: $e");

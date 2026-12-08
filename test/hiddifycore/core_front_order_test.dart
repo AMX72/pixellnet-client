@@ -139,6 +139,16 @@ class _Kotlin {
     }
   }
 
+  /// Служба связи сообщила состояние (Kotlin `service.status`, как LiveData: `Stopped`, `Starting`, `Started`, `Stopping`).
+  Future<void> emitStatus(String status) async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.handlePlatformMessage(
+      _statusChannel.name,
+      const JSONMethodCodec().encodeSuccessEnvelope({'status': status}),
+      (_) {},
+    );
+    await pumpEventQueue();
+  }
+
   void uninstall() {
     final binding = TestDefaultBinaryMessengerBinding.instance;
     for (final c in [_methodChannel, _statusChannel, _alertsChannel]) {
@@ -214,7 +224,8 @@ void main() {
 
       await core.setup(_dirs, false, 3);
 
-      // клиенты рабочие и несут пароль
+      // клиенты рабочие и несут пароль; фоновый клиент отдаётся только когда служба связи сообщила `Started` (остаток Н-1)
+      await kotlin.emitStatus('Started');
       await core.fgClient.getSystemInfo(Empty());
       await core.bgClient.getSystemInfo(Empty());
       expect(front.reached, ['sayHello', 'getSystemInfo']);
@@ -227,6 +238,7 @@ void main() {
       back = await _Port(log: log).start();
       final core = CoreInterfaceMobile(isAndroid: true, frontPort: front.port, backPort: back.port);
       await core.setup(_dirs, false, 3);
+      await kotlin.emitStatus('Started'); // служба работает: к фону окно может обращаться, и после отказа переднего входа тоже
       await core.fgClient.getSystemInfo(Empty());
       expect(front.headers.every((h) => h == _secret), isTrue, reason: 'пока вход подтверждён, пароль идёт');
       front.headers.clear();

@@ -103,6 +103,8 @@ jobs:
       - name: Dart contract tests
         run: flutter test test/features/migration
 
-      # T-027, Б-1, шаг 2: пароль внутреннего входа ядра, сторона окна (core_auth.dart тянет только grpc и готовый protobuf — codegen не нужен)
+      # T-027, Б-1, шаг 2: пароль внутреннего входа ядра, сторона окна (core_auth.dart тянет только grpc и готовый protobuf — codegen не нужен).
+      # Остальные тесты каталога (core_front_order_test, core_background_gate_test) подключают HiddifyCoreService, а он тянет freezed/riverpod
+      # (core_status.freezed.dart, *.g.dart): без build_runner они не соберутся. Их гоняет «Build Android» (flutter test test/hiddifycore) после генерации.
       - name: Core gRPC secret tests (window side)
-        run: flutter test test/hiddifycore
+        run: flutter test test/hiddifycore/core_auth_test.dart
