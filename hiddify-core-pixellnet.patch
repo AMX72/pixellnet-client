@@ -617,6 +617,1082 @@ index 0000000..475f10a
 +		}
 +	}
 +}
+diff --git a/v2/grpcguard/grpcguard.go b/v2/grpcguard/grpcguard.go
+new file mode 100644
+index 0000000..fb85256
+--- /dev/null
++++ b/v2/grpcguard/grpcguard.go
+@@ -0,0 +1,310 @@
++// Package grpcguard locks the core's loopback gRPC on Android (PIXELLNET, T-027 B-1).
++//
++// On Android the app's window drives the core over gRPC on 127.0.0.1 (modes *_INSECURE, no TLS).
++// Android does not separate apps on loopback: any app with the INTERNET permission could call the
++// core, read the addresses of our servers, stop or replace the connection, and read or overwrite
++// the app's files through the path arguments of Parse, ExportDiagnostics, Start and Restart.
++//
++// The checks are the ones the core already has for its privileged macOS services
++// (v2/hcore/adminbg: SecretHeader, MinSecretLength, Authenticate, AllowCoreRequest, ServerOptions),
++// moved here because adminbg imports hcore and hcore must use them (an import cycle otherwise).
++// What differs on Android: the window owns the core's lifecycle, so the method list is what the
++// window calls (lib/hiddifycore/hiddify_core_service.dart, core_interface_mobile.dart, Kotlin
++// ServiceNotification), and paths are allowed only inside <working dir>/configs.
++//
++// This package must not import hcore. Method names are written out; the test in ./hcoretest
++// checks them against every method the core registers.
++package grpcguard
++
++import (
++	"context"
++	"crypto/subtle"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/metadata"
++	"google.golang.org/grpc/status"
++)
++
++// SecretHeader and MinSecretLength are the same as adminbg's.
++const (
++	SecretHeader    = "x-hiddify-secret"
++	MinSecretLength = 32
++)
++
++// ConfigsDir is the folder of the working directory the window keeps its profiles in
++// (lib/features/profile/data/profile_path_resolver.dart): configs/<id>.json, configs/<id>.tmp.json.
++const ConfigsDir = "configs"
++
++// Methods of the gRPC services the core registers on its loopback server
++// (hcore.Core, hello.Hello, ezytel.Ezytel).
++const (
++	MethodStart                 = "/hcore.Core/Start"
++	MethodCoreInfoListener      = "/hcore.Core/CoreInfoListener"
++	MethodOutboundsInfo         = "/hcore.Core/OutboundsInfo"
++	MethodMainOutboundsInfo     = "/hcore.Core/MainOutboundsInfo"
++	MethodGetSystemInfo         = "/hcore.Core/GetSystemInfo"
++	MethodGetSystemInfoStream   = "/hcore.Core/GetSystemInfoStream"
++	MethodSetup                 = "/hcore.Core/Setup"
++	MethodParse                 = "/hcore.Core/Parse"
++	MethodChangeHiddifySettings = "/hcore.Core/ChangeHiddifySettings"
++	MethodStartService          = "/hcore.Core/StartService"
++	MethodStop                  = "/hcore.Core/Stop"
++	MethodRestart               = "/hcore.Core/Restart"
++	MethodHotReload             = "/hcore.Core/HotReload"
++	MethodSelectOutbound        = "/hcore.Core/SelectOutbound"
++	MethodUrlTest               = "/hcore.Core/UrlTest"
++	MethodUrlTestActive         = "/hcore.Core/UrlTestActive"
++	MethodUploadTest            = "/hcore.Core/UploadTest"
++	MethodDownloadTest          = "/hcore.Core/DownloadTest"
++	MethodClearSpeedTests       = "/hcore.Core/ClearSpeedTests"
++	MethodGenerateWarpConfig    = "/hcore.Core/GenerateWarpConfig"
++	MethodGetSystemProxyStatus  = "/hcore.Core/GetSystemProxyStatus"
++	MethodSetSystemProxyEnabled = "/hcore.Core/SetSystemProxyEnabled"
++	MethodLogListener           = "/hcore.Core/LogListener"
++	MethodClose                 = "/hcore.Core/Close"
++	MethodGetLANIP              = "/hcore.Core/GetLANIP"
++	MethodIsAdmin               = "/hcore.Core/IsAdmin"
++	MethodNeedAdminBgService    = "/hcore.Core/NeedAdminBgService"
++	MethodEnsureAdminBgService  = "/hcore.Core/EnsureAdminBgService"
++	MethodListCrashReports      = "/hcore.Core/ListCrashReports"
++	MethodExportDiagnostics     = "/hcore.Core/ExportDiagnostics"
++	MethodSayHello              = "/hello.Hello/SayHello"
++	MethodSayHelloStream        = "/hello.Hello/SayHelloStream"
++	MethodGetChannelInfo        = "/ezytel.Ezytel/GetChannelInfo"
++	MethodGetChannelMessages    = "/ezytel.Ezytel/GetChannelMessages"
++	MethodProxyImage            = "/ezytel.Ezytel/ProxyImage"
++	MethodParseChannels         = "/ezytel.Ezytel/ParseChannels"
++)
++
++// Access is what the Android server does with a method.
++type Access string
++
++const (
++	Allowed  Access = "allowed"  // called as is
++	Narrowed Access = "narrowed" // called, its arguments checked by AllowRequest
++	Denied   Access = "denied"   // PermissionDenied
++)
++
++// AndroidMethods classifies every method the core registers. A method missing here is denied;
++// hcoretest fails when the core registers a method this table does not name.
++var AndroidMethods = map[string]Access{
++	// the window: connection, status, channels, logs (hiddify_core_service.dart)
++	MethodStart:                 Narrowed, // bgClient.start: config path inside configs/, no content
++	MethodRestart:               Narrowed, // bgClient.restart: the same
++	MethodStop:                  Allowed,  // bgClient.stop
++	MethodParse:                 Narrowed, // fgClient.parse: content, or paths inside configs/
++	MethodChangeHiddifySettings: Allowed,  // fg and bg
++	MethodCoreInfoListener:      Allowed,  // bg status
++	MethodOutboundsInfo:         Allowed,  // bg channels
++	MethodMainOutboundsInfo:     Allowed,  // bg channels
++	MethodGetSystemInfoStream:   Allowed,  // bg traffic
++	MethodGetSystemInfo:         Allowed,  // Kotlin ServiceNotification (speed in the notification)
++	MethodSelectOutbound:        Allowed,  // bg manual channel
++	MethodUrlTest:               Allowed,  // bg channel test
++	MethodLogListener:           Allowed,  // fg and bg logs
++	MethodClose:                 Allowed,  // fgClient.close when the window pauses
++	MethodGetLANIP:              Allowed,  // fgClient.getLANIP (share over LAN)
++	MethodSayHello:              Allowed,  // core_interface_mobile.dart: is the core up
++
++	// not called by the window today; harmless, and allowed on the macOS service too (adminbg)
++	MethodUrlTestActive:     Allowed,
++	MethodUploadTest:        Allowed,
++	MethodDownloadTest:      Allowed,
++	MethodClearSpeedTests:   Allowed,
++	MethodExportDiagnostics: Narrowed, // inline only, no path, no extra files
++
++	// not called by the window on Android: lifecycle by other routes, desktop-only, unused
++	MethodSetup:                 Denied, // a second setup with the caller's paths and mode
++	MethodStartService:          Denied, // the window uses Start; Kotlin starts through JNI (Mobile.start)
++	MethodHotReload:             Denied, // takes a config like Start; unused
++	MethodGenerateWarpConfig:    Denied, // commented out in the window
++	MethodGetSystemProxyStatus:  Denied, // desktop
++	MethodSetSystemProxyEnabled: Denied, // desktop
++	MethodIsAdmin:               Denied, // desktop
++	MethodNeedAdminBgService:    Denied, // desktop
++	MethodEnsureAdminBgService:  Denied, // desktop
++	MethodListCrashReports:      Denied, // unused
++	MethodSayHelloStream:        Denied, // unused
++	MethodGetChannelInfo:        Denied, // ezytel, unused (fetches URLs for the caller)
++	MethodGetChannelMessages:    Denied,
++	MethodProxyImage:            Denied,
++	MethodParseChannels:         Denied,
++}
++
++// ValidateSecret refuses a secret shorter than MinSecretLength: the server is not created.
++func ValidateSecret(secret string) error {
++	if len(secret) < MinSecretLength {
++		return fmt.Errorf("grpc secret is missing or shorter than %d characters: the core does not listen without it", MinSecretLength)
++	}
++	return nil
++}
++
++// Authenticate is adminbg.Authenticate (one header, constant-time comparison), and it also
++// refuses when the server's own secret is short, so an empty secret never matches an empty header.
++func Authenticate(ctx context.Context, secret string) error {
++	md, _ := metadata.FromIncomingContext(ctx)
++	values := md.Get(SecretHeader)
++	if len(secret) < MinSecretLength || len(values) != 1 ||
++		subtle.ConstantTimeCompare([]byte(values[0]), []byte(secret)) != 1 {
++		return status.Error(codes.Unauthenticated, "invalid core credentials")
++	}
++	return nil
++}
++
++// AllowAndroidMethod lets through the methods AndroidMethods allows or narrows.
++func AllowAndroidMethod(method string) error {
++	switch AndroidMethods[method] {
++	case Allowed, Narrowed:
++		return nil
++	}
++	return status.Error(codes.PermissionDenied, "method not allowed on the core's control service")
++}
++
++// Getters of the generated request types (hcore.ParseRequest, StartRequest, ExportDiagnosticsRequest)
++// this package reads without importing hcore.
++type parseRequest interface {
++	GetContent() string
++	GetConfigPath() string
++	GetTempPath() string
++}
++
++type startRequest interface {
++	GetConfigPath() string
++	GetConfigContent() string
++}
++
++type diagnosticsRequest interface {
++	GetInline() bool
++	GetDestinationPath() string
++	GetExtraFiles() map[string][]byte
++}
++
++// Guard holds what the Android server checks every call against.
++type Guard struct {
++	secret     string
++	configsDir string
++}
++
++// New refuses a short secret. workingDir is the core's working directory (SetupRequest.WorkingDir);
++// paths in requests must lie inside its configs folder. An empty or relative working directory
++// allows no path at all.
++func New(secret, workingDir string) (*Guard, error) {
++	if err := ValidateSecret(secret); err != nil {
++		return nil, err
++	}
++	g := &Guard{secret: secret}
++	if workingDir != "" && filepath.IsAbs(workingDir) {
++		g.configsDir = filepath.Join(filepath.Clean(workingDir), ConfigsDir)
++	}
++	return g, nil
++}
++
++func deny(message string) error {
++	return status.Error(codes.PermissionDenied, message)
++}
++
++// AllowRequest checks the arguments of the narrowed methods (adminbg.AllowCoreRequest, widened to
++// what the window sends on Android). Any other method passes: AllowAndroidMethod decides on it.
++func (g *Guard) AllowRequest(method string, req any) error {
++	switch method {
++	case MethodParse:
++		in, ok := req.(parseRequest)
++		if !ok {
++			return deny("unexpected parse request")
++		}
++		// The window reads configs/<id>.tmp.json and writes configs/<id>.json
++		// (validateConfigByPath), or reads configs/<id>.json (generateFullConfigByPath).
++		for _, path := range []string{in.GetTempPath(), in.GetConfigPath()} {
++			if path != "" && !g.insideConfigs(path) {
++				return deny("parse: paths only inside the working directory's configs folder")
++			}
++		}
++	case MethodStart, MethodRestart:
++		in, ok := req.(startRequest)
++		if !ok {
++			return deny("unexpected start request")
++		}
++		// An empty path starts the last accepted request again (start.go loadLastStartRequestIfNeeded).
++		if in.GetConfigContent() != "" {
++			return deny("start: a config from the caller is not accepted, only a profile in configs")
++		}
++		if path := in.GetConfigPath(); path != "" && !g.insideConfigs(path) {
++			return deny("start: the config path only inside the working directory's configs folder")
++		}
++	case MethodExportDiagnostics:
++		in, ok := req.(diagnosticsRequest)
++		if !ok || !in.GetInline() || in.GetDestinationPath() != "" || len(in.GetExtraFiles()) > 0 {
++			return deny("only inline diagnostics, without a path or files")
++		}
++	}
++	return nil
++}
++
++// insideConfigs reports whether path is an absolute path strictly inside the configs folder,
++// with no ".." escape, not a symbolic link itself, and not reached through one.
++func (g *Guard) insideConfigs(path string) bool {
++	if g.configsDir == "" || strings.ContainsRune(path, 0) || !filepath.IsAbs(path) {
++		return false
++	}
++	clean := filepath.Clean(path)
++	if !within(g.configsDir, clean) {
++		return false
++	}
++	if info, err := os.Lstat(clean); err == nil && info.Mode()&os.ModeSymlink != 0 {
++		return false
++	}
++	// A folder on the way may be a link out of configs: compare the real paths when both exist.
++	realConfigs, err1 := filepath.EvalSymlinks(g.configsDir)
++	realParent, err2 := filepath.EvalSymlinks(filepath.Dir(clean))
++	if err1 == nil && err2 == nil && realParent != realConfigs && !within(realConfigs, realParent) {
++		return false
++	}
++	return true
++}
++
++// within reports whether path lies strictly below dir (both clean).
++func within(dir, path string) bool {
++	rel, err := filepath.Rel(dir, path)
++	if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) ||
++		strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
++		return false
++	}
++	return true
++}
++
++// ServerOptions is adminbg.ServerOptions with the Android method list and argument checks:
++// every unary and stream call needs the secret, then an allowed method, then allowed arguments.
++func (g *Guard) ServerOptions() []grpc.ServerOption {
++	return []grpc.ServerOption{
++		grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
++			if err := Authenticate(ctx, g.secret); err != nil {
++				return nil, err
++			}
++			if err := AllowAndroidMethod(info.FullMethod); err != nil {
++				return nil, err
++			}
++			if err := g.AllowRequest(info.FullMethod, req); err != nil {
++				return nil, err
++			}
++			return handler(ctx, req)
++		}),
++		grpc.StreamInterceptor(func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
++			if err := Authenticate(stream.Context(), g.secret); err != nil {
++				return err
++			}
++			if err := AllowAndroidMethod(info.FullMethod); err != nil {
++				return err
++			}
++			// Arguments are checked on unary calls only; a narrowed method never streams.
++			if AndroidMethods[info.FullMethod] == Narrowed {
++				return deny("method not allowed as a stream")
++			}
++			return handler(srv, stream)
++		}),
++	}
++}
+diff --git a/v2/grpcguard/grpcguard_test.go b/v2/grpcguard/grpcguard_test.go
+new file mode 100644
+index 0000000..99ee05f
+--- /dev/null
++++ b/v2/grpcguard/grpcguard_test.go
+@@ -0,0 +1,412 @@
++package grpcguard
++
++// PIXELLNET T-027 B-1: the core's loopback gRPC on Android answers nobody without the secret,
++// lets through only the window's methods, and takes no path outside <working dir>/configs.
++//
++//	go test ./v2/grpcguard/
++
++import (
++	"context"
++	"go/ast"
++	"go/parser"
++	"go/token"
++	"net"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/credentials/insecure"
++	healthpb "google.golang.org/grpc/health/grpc_health_v1"
++	"google.golang.org/grpc/metadata"
++	"google.golang.org/grpc/status"
++)
++
++var goodSecret = strings.Repeat("s", MinSecretLength)
++
++func withSecret(value string) context.Context {
++	return metadata.NewIncomingContext(context.Background(), metadata.Pairs(SecretHeader, value))
++}
++
++func wantCode(t *testing.T, err error, want codes.Code, what string) {
++	t.Helper()
++	if got := status.Code(err); got != want {
++		t.Fatalf("%s: code %v (%v), want %v", what, got, err, want)
++	}
++}
++
++func TestShortSecretRefused(t *testing.T) {
++	for _, secret := range []string{"", "x", goodSecret[:MinSecretLength-1]} {
++		if ValidateSecret(secret) == nil {
++			t.Fatalf("ValidateSecret(%d chars) passed", len(secret))
++		}
++		if g, err := New(secret, t.TempDir()); err == nil || g != nil {
++			t.Fatalf("New with a %d-char secret made a guard", len(secret))
++		}
++	}
++	if _, err := New(goodSecret, t.TempDir()); err != nil {
++		t.Fatalf("New with a %d-char secret: %v", MinSecretLength, err)
++	}
++}
++
++func TestAuthenticate(t *testing.T) {
++	wantCode(t, Authenticate(context.Background(), goodSecret), codes.Unauthenticated, "no metadata")
++	wantCode(t, Authenticate(metadata.NewIncomingContext(context.Background(), metadata.MD{}), goodSecret), codes.Unauthenticated, "no header")
++	wantCode(t, Authenticate(withSecret(strings.Repeat("t", MinSecretLength)), goodSecret), codes.Unauthenticated, "other secret")
++	wantCode(t, Authenticate(withSecret(goodSecret[:MinSecretLength-1]), goodSecret), codes.Unauthenticated, "prefix of the secret")
++	wantCode(t, Authenticate(withSecret(goodSecret+"x"), goodSecret), codes.Unauthenticated, "secret plus a character")
++	wantCode(t, Authenticate(withSecret(""), goodSecret), codes.Unauthenticated, "empty header")
++	two := metadata.NewIncomingContext(context.Background(), metadata.Pairs(SecretHeader, goodSecret, SecretHeader, goodSecret))
++	wantCode(t, Authenticate(two, goodSecret), codes.Unauthenticated, "two headers")
++	if err := Authenticate(withSecret(goodSecret), goodSecret); err != nil {
++		t.Fatalf("right secret: %v", err)
++	}
++	// a server that somehow holds an empty or short secret never matches an equal header
++	wantCode(t, Authenticate(withSecret(""), ""), codes.Unauthenticated, "empty server secret, empty header")
++	short := goodSecret[:MinSecretLength-1]
++	wantCode(t, Authenticate(withSecret(short), short), codes.Unauthenticated, "short server secret, equal header")
++}
++
++// TestAuthenticateConstantTime reads Authenticate: the secret is compared with
++// subtle.ConstantTimeCompare and never with == or != (a timing leak no functional test sees).
++func TestAuthenticateConstantTime(t *testing.T) {
++	file, err := parser.ParseFile(token.NewFileSet(), "grpcguard.go", nil, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var body *ast.BlockStmt
++	for _, decl := range file.Decls {
++		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == "Authenticate" {
++			body = fn.Body
++		}
++	}
++	if body == nil {
++		t.Fatal("Authenticate not found in grpcguard.go")
++	}
++	constantTime := false
++	ast.Inspect(body, func(n ast.Node) bool {
++		switch n := n.(type) {
++		case *ast.CallExpr:
++			if sel, ok := n.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "ConstantTimeCompare" {
++				if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "subtle" {
++					constantTime = true
++				}
++			}
++			if sel, ok := n.Fun.(*ast.SelectorExpr); ok {
++				switch sel.Sel.Name {
++				case "Compare", "EqualFold", "HasPrefix", "HasSuffix", "Equal":
++					t.Errorf("Authenticate compares with %s", sel.Sel.Name)
++				}
++			}
++		case *ast.BinaryExpr:
++			if n.Op == token.EQL || n.Op == token.NEQ {
++				if mentions(n.X, "secret") || mentions(n.Y, "secret") || mentions(n.X, "values") || mentions(n.Y, "values") {
++					if !isCall(n.X, "len") && !isCall(n.Y, "len") && !isCall(n.X, "ConstantTimeCompare") && !isCall(n.Y, "ConstantTimeCompare") {
++						t.Errorf("Authenticate compares the secret with %s", n.Op)
++					}
++				}
++			}
++		}
++		return true
++	})
++	if !constantTime {
++		t.Fatal("Authenticate does not use subtle.ConstantTimeCompare")
++	}
++}
++
++func mentions(e ast.Expr, name string) bool {
++	found := false
++	ast.Inspect(e, func(n ast.Node) bool {
++		if id, ok := n.(*ast.Ident); ok && id.Name == name {
++			found = true
++		}
++		return true
++	})
++	return found
++}
++
++// isCall reports whether e is a call of the function or method name.
++func isCall(e ast.Expr, name string) bool {
++	call, ok := e.(*ast.CallExpr)
++	if !ok {
++		return false
++	}
++	switch fun := call.Fun.(type) {
++	case *ast.Ident:
++		return fun.Name == name
++	case *ast.SelectorExpr:
++		return fun.Sel.Name == name
++	}
++	return false
++}
++
++func TestMethodTable(t *testing.T) {
++	// 30 hcore.Core + 2 hello.Hello + 4 ezytel.Ezytel; hcoretest checks the names against the core
++	if len(AndroidMethods) != 36 {
++		t.Fatalf("AndroidMethods has %d methods, want 36", len(AndroidMethods))
++	}
++	counts := map[Access]int{}
++	for method, access := range AndroidMethods {
++		counts[access]++
++		err := AllowAndroidMethod(method)
++		switch access {
++		case Allowed, Narrowed:
++			if err != nil {
++				t.Errorf("%s (%s): %v", method, access, err)
++			}
++		case Denied:
++			wantCode(t, err, codes.PermissionDenied, method)
++		default:
++			t.Errorf("%s: unknown access %q", method, access)
++		}
++	}
++	t.Logf("allowed %d, narrowed %d, denied %d", counts[Allowed], counts[Narrowed], counts[Denied])
++	for _, method := range []string{"", "/hcore.Core/Nope", "/grpc.health.v1.Health/Check", "/hcore.Core/start"} {
++		wantCode(t, AllowAndroidMethod(method), codes.PermissionDenied, "unknown method "+method)
++	}
++	// what must stay closed whatever else changes: setup again, desktop, ezytel
++	for _, method := range []string{MethodSetup, MethodStartService, MethodHotReload, MethodSetSystemProxyEnabled,
++		MethodEnsureAdminBgService, MethodProxyImage, MethodSayHelloStream} {
++		if AndroidMethods[method] != Denied {
++			t.Errorf("%s must be denied, is %q", method, AndroidMethods[method])
++		}
++	}
++	// what the window calls must stay open (hiddify_core_service.dart, core_interface_mobile.dart, ServiceNotification.kt)
++	for _, method := range []string{MethodStart, MethodRestart, MethodStop, MethodParse, MethodChangeHiddifySettings,
++		MethodCoreInfoListener, MethodOutboundsInfo, MethodMainOutboundsInfo, MethodGetSystemInfoStream, MethodGetSystemInfo,
++		MethodSelectOutbound, MethodUrlTest, MethodLogListener, MethodClose, MethodGetLANIP, MethodSayHello} {
++		if err := AllowAndroidMethod(method); err != nil {
++			t.Errorf("the window's %s: %v", method, err)
++		}
++	}
++}
++
++type fakeParse struct{ content, configPath, tempPath string }
++
++func (r fakeParse) GetContent() string    { return r.content }
++func (r fakeParse) GetConfigPath() string { return r.configPath }
++func (r fakeParse) GetTempPath() string   { return r.tempPath }
++
++type fakeStart struct{ configPath, configContent string }
++
++func (r fakeStart) GetConfigPath() string    { return r.configPath }
++func (r fakeStart) GetConfigContent() string { return r.configContent }
++
++type fakeDiagnostics struct {
++	inline bool
++	path   string
++	extra  map[string][]byte
++}
++
++func (r fakeDiagnostics) GetInline() bool                  { return r.inline }
++func (r fakeDiagnostics) GetDestinationPath() string       { return r.path }
++func (r fakeDiagnostics) GetExtraFiles() map[string][]byte { return r.extra }
++
++// workingDir makes <tmp>/files with configs/ and data/ as the app has them.
++func workingDir(t *testing.T) string {
++	t.Helper()
++	dir := filepath.Join(t.TempDir(), "files")
++	for _, sub := range []string{ConfigsDir, "data"} {
++		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
++			t.Fatal(err)
++		}
++	}
++	return dir
++}
++
++func TestAllowRequestPaths(t *testing.T) {
++	wd := workingDir(t)
++	g, err := New(goodSecret, wd)
++	if err != nil {
++		t.Fatal(err)
++	}
++	profile := filepath.Join(wd, ConfigsDir, "0b7c.json")
++	temp := filepath.Join(wd, ConfigsDir, "0b7c.tmp.json")
++	outside := []string{
++		filepath.Join(wd, "data", "current-config.json"),                   // the full config with keys (C2)
++		filepath.Join(filepath.Dir(wd), "shared_prefs", "Flutter.xml"),     // the app's settings (C4)
++		filepath.Join(wd, ConfigsDir, "..", "data", "current-config.json"), // .. out of configs
++		filepath.Join(wd, ConfigsDir),                                      // configs itself
++		filepath.Join(wd, ConfigsDir+"-evil", "x.json"),                    // a sibling with the same prefix
++		filepath.Join(ConfigsDir, "0b7c.json"),                             // relative: resolved against the core's cwd
++		profile + "\x00.txt",                                               // NUL
++	}
++	// written as a string, so filepath.Join does not clean the .. away
++	outside = append(outside, wd+string(filepath.Separator)+ConfigsDir+string(filepath.Separator)+".."+
++		string(filepath.Separator)+"data"+string(filepath.Separator)+"current-config.json")
++
++	ok := func(method string, req any, what string) {
++		t.Helper()
++		if err := g.AllowRequest(method, req); err != nil {
++			t.Errorf("%s: %v", what, err)
++		}
++	}
++	no := func(method string, req any, what string) {
++		t.Helper()
++		wantCode(t, g.AllowRequest(method, req), codes.PermissionDenied, what)
++	}
++
++	// Parse: the window's two calls, and content
++	ok(MethodParse, fakeParse{tempPath: temp, configPath: profile}, "validateConfigByPath")
++	ok(MethodParse, fakeParse{configPath: profile}, "generateFullConfigByPath")
++	ok(MethodParse, fakeParse{content: `{"outbounds":[]}`}, "content only")
++	for _, path := range outside {
++		no(MethodParse, fakeParse{tempPath: path}, "parse reads "+path)
++		no(MethodParse, fakeParse{tempPath: temp, configPath: path}, "parse writes "+path)
++		no(MethodParse, fakeParse{content: "x", configPath: path}, "parse writes content to "+path)
++	}
++	no(MethodParse, fakeStart{configPath: profile}, "parse with a request of another type")
++
++	// Start and Restart: a profile in configs, or the last accepted request
++	for _, method := range []string{MethodStart, MethodRestart} {
++		ok(method, fakeStart{configPath: profile}, method+" profile")
++		ok(method, fakeStart{}, method+" last request")
++		no(method, fakeStart{configContent: `{"outbounds":[]}`}, method+" with the caller's config (C3)")
++		no(method, fakeStart{configPath: profile, configContent: "x"}, method+" with path and content")
++		for _, path := range outside {
++			no(method, fakeStart{configPath: path}, method+" "+path)
++		}
++		no(method, fakeParse{configPath: profile}, method+" with a request of another type")
++	}
++
++	// ExportDiagnostics: inline only
++	ok(MethodExportDiagnostics, fakeDiagnostics{inline: true}, "inline diagnostics")
++	no(MethodExportDiagnostics, fakeDiagnostics{inline: true, path: profile}, "diagnostics with a path (C4)")
++	no(MethodExportDiagnostics, fakeDiagnostics{inline: true, path: outside[1]}, "diagnostics over the settings")
++	no(MethodExportDiagnostics, fakeDiagnostics{}, "diagnostics to a file")
++	no(MethodExportDiagnostics, fakeDiagnostics{inline: true, extra: map[string][]byte{"x": nil}}, "diagnostics with files")
++	no(MethodExportDiagnostics, nil, "diagnostics without a request")
++
++	// a guard without a usable working directory takes no path at all
++	for _, dir := range []string{"", "relative/files"} {
++		blind, err := New(goodSecret, dir)
++		if err != nil {
++			t.Fatal(err)
++		}
++		wantCode(t, blind.AllowRequest(MethodStart, fakeStart{configPath: profile}), codes.PermissionDenied, "no working dir "+dir)
++		if err := blind.AllowRequest(MethodParse, fakeParse{content: "x"}); err != nil {
++			t.Errorf("content with no working dir %q: %v", dir, err)
++		}
++	}
++}
++
++func TestAllowRequestSymlinks(t *testing.T) {
++	wd := workingDir(t)
++	g, err := New(goodSecret, wd)
++	if err != nil {
++		t.Fatal(err)
++	}
++	target := filepath.Join(wd, "data", "current-config.json")
++	if err := os.WriteFile(target, []byte("{}"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	link := filepath.Join(wd, ConfigsDir, "link.json")
++	if err := os.Symlink(target, link); err != nil {
++		t.Skipf("no symbolic links here: %v", err)
++	}
++	wantCode(t, g.AllowRequest(MethodParse, fakeParse{tempPath: link}), codes.PermissionDenied, "a link in configs to data")
++	dirLink := filepath.Join(wd, ConfigsDir, "sub")
++	if err := os.Symlink(filepath.Join(wd, "data"), dirLink); err != nil {
++		t.Skipf("no symbolic links to folders here: %v", err)
++	}
++	wantCode(t, g.AllowRequest(MethodStart, fakeStart{configPath: filepath.Join(dirLink, "current-config.json")}),
++		codes.PermissionDenied, "a folder link in configs to data")
++}
++
++// serve runs a server with the guard and methods under the core's names (health messages as the
++// payload: the interceptors see only the method name and the request).
++func serve(t *testing.T, g *Guard) *grpc.ClientConn {
++	t.Helper()
++	lis, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	server := grpc.NewServer(g.ServerOptions()...)
++	reply := &healthpb.HealthCheckResponse{Status: healthpb.HealthCheckResponse_SERVING}
++	unary := func(service, name string) grpc.MethodDesc {
++		return grpc.MethodDesc{MethodName: name, Handler: func(srv any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
++			in := new(healthpb.HealthCheckRequest)
++			if err := dec(in); err != nil {
++				return nil, err
++			}
++			handler := func(context.Context, any) (any, error) { return reply, nil }
++			return interceptor(ctx, in, &grpc.UnaryServerInfo{Server: srv, FullMethod: "/" + service + "/" + name}, handler)
++		}}
++	}
++	stream := func(name string) grpc.StreamDesc {
++		return grpc.StreamDesc{StreamName: name, ServerStreams: true, ClientStreams: true, Handler: func(srv any, s grpc.ServerStream) error {
++			return s.SendMsg(reply)
++		}}
++	}
++	server.RegisterService(&grpc.ServiceDesc{ServiceName: "hcore.Core", HandlerType: (*any)(nil),
++		Methods: []grpc.MethodDesc{unary("hcore.Core", "GetSystemInfo"), unary("hcore.Core", "Setup"), unary("hcore.Core", "Parse")},
++		Streams: []grpc.StreamDesc{stream("LogListener")}}, struct{}{})
++	server.RegisterService(&grpc.ServiceDesc{ServiceName: "hello.Hello", HandlerType: (*any)(nil),
++		Methods: []grpc.MethodDesc{unary("hello.Hello", "SayHello")},
++		Streams: []grpc.StreamDesc{stream("SayHelloStream")}}, struct{}{})
++	go server.Serve(lis)
++	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { conn.Close(); server.Stop() })
++	return conn
++}
++
++func call(conn *grpc.ClientConn, secret *string, method string) error {
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	if secret != nil {
++		ctx = metadata.AppendToOutgoingContext(ctx, SecretHeader, *secret)
++	}
++	return conn.Invoke(ctx, method, &healthpb.HealthCheckRequest{}, &healthpb.HealthCheckResponse{})
++}
++
++func callStream(conn *grpc.ClientConn, secret *string, method string) error {
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	if secret != nil {
++		ctx = metadata.AppendToOutgoingContext(ctx, SecretHeader, *secret)
++	}
++	s, err := conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true, ClientStreams: true}, method)
++	if err != nil {
++		return err
++	}
++	if err := s.CloseSend(); err != nil {
++		return err
++	}
++	return s.RecvMsg(&healthpb.HealthCheckResponse{})
++}
++
++// TestOverTheWire: what another app on the phone gets from the core's port.
++func TestOverTheWire(t *testing.T) {
++	g, err := New(goodSecret, workingDir(t))
++	if err != nil {
++		t.Fatal(err)
++	}
++	conn := serve(t, g)
++	other := strings.Repeat("o", MinSecretLength)
++	empty := ""
++	right := goodSecret
++
++	for _, method := range []string{MethodGetSystemInfo, MethodSayHello, MethodSetup, MethodParse} {
++		wantCode(t, call(conn, nil, method), codes.Unauthenticated, "no secret "+method)
++		wantCode(t, call(conn, &empty, method), codes.Unauthenticated, "empty secret "+method)
++		wantCode(t, call(conn, &other, method), codes.Unauthenticated, "other secret "+method)
++	}
++	for _, method := range []string{MethodLogListener, MethodSayHelloStream} {
++		wantCode(t, callStream(conn, nil, method), codes.Unauthenticated, "no secret stream "+method)
++		wantCode(t, callStream(conn, &other, method), codes.Unauthenticated, "other secret stream "+method)
++	}
++
++	wantCode(t, call(conn, &right, MethodGetSystemInfo), codes.OK, "right secret GetSystemInfo")
++	wantCode(t, call(conn, &right, MethodSayHello), codes.OK, "right secret SayHello")
++	wantCode(t, callStream(conn, &right, MethodLogListener), codes.OK, "right secret LogListener")
++	wantCode(t, call(conn, &right, MethodSetup), codes.PermissionDenied, "right secret, denied Setup")
++	wantCode(t, callStream(conn, &right, MethodSayHelloStream), codes.PermissionDenied, "right secret, denied SayHelloStream")
++	// a narrowed method whose request the guard cannot read is refused
++	wantCode(t, call(conn, &right, MethodParse), codes.PermissionDenied, "right secret, unreadable Parse request")
++}
+diff --git a/v2/grpcguard/hcoretest/android_server_test.go b/v2/grpcguard/hcoretest/android_server_test.go
+new file mode 100644
+index 0000000..6570da7
+--- /dev/null
++++ b/v2/grpcguard/hcoretest/android_server_test.go
+@@ -0,0 +1,248 @@
++// Package hcoretest checks the guard of v2/grpcguard inside the core (hcore), on its own like
++// v2/config/pixellnettest: hcore's own _test.go files do not build (helpers deleted upstream).
++//
++//	go test -tags with_awg ./v2/grpcguard/hcoretest
++package hcoretest
++
++// PIXELLNET T-027 B-1: the core's loopback gRPC on Android (modes *_INSECURE) does not listen
++// without a secret of 32+ characters, answers nobody without it, and refuses denied methods and
++// paths outside <working dir>/configs. Off Android (the Windows app) nothing changes.
++
++import (
++	"context"
++	"fmt"
++	"net"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/hiddify/hiddify-core/v2/ezytel"
++	"github.com/hiddify/hiddify-core/v2/grpcguard"
++	hcommon "github.com/hiddify/hiddify-core/v2/hcommon"
++	"github.com/hiddify/hiddify-core/v2/hcore"
++	"github.com/hiddify/hiddify-core/v2/hello"
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/credentials/insecure"
++	"google.golang.org/grpc/metadata"
++	"google.golang.org/grpc/status"
++)
++
++var secret = strings.Repeat("k", grpcguard.MinSecretLength)
++
++// TestEveryCoreMethodClassified: the guard's table names exactly the methods the core registers,
++// so a method the core gains is classified on purpose (it is denied until then).
++func TestEveryCoreMethodClassified(t *testing.T) {
++	registered := map[string]bool{}
++	for _, desc := range []grpc.ServiceDesc{hcore.Core_ServiceDesc, hello.Hello_ServiceDesc, ezytel.Ezytel_ServiceDesc} {
++		for _, m := range desc.Methods {
++			registered["/"+desc.ServiceName+"/"+m.MethodName] = true
++		}
++		for _, s := range desc.Streams {
++			name := "/" + desc.ServiceName + "/" + s.StreamName
++			registered[name] = true
++			if grpcguard.AndroidMethods[name] == grpcguard.Narrowed {
++				t.Errorf("%s is narrowed but streams: its arguments would not be checked", name)
++			}
++		}
++	}
++	for name := range registered {
++		if _, ok := grpcguard.AndroidMethods[name]; !ok {
++			t.Errorf("the core registers %s, grpcguard.AndroidMethods does not classify it", name)
++		}
++	}
++	for name := range grpcguard.AndroidMethods {
++		if !registered[name] {
++			t.Errorf("grpcguard.AndroidMethods names %s, the core has no such method", name)
++		}
++	}
++	t.Logf("%d of %d methods classified", len(grpcguard.AndroidMethods), len(registered))
++}
++
++func freeAddress(t *testing.T) string {
++	t.Helper()
++	lis, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	address := lis.Addr().String()
++	lis.Close()
++	return address
++}
++
++func listening(address string) bool {
++	conn, err := net.DialTimeout("tcp", address, 300*time.Millisecond)
++	if err != nil {
++		return false
++	}
++	conn.Close()
++	return true
++}
++
++func android(t *testing.T, on bool) {
++	t.Helper()
++	was := hcore.RequireGrpcSecret
++	hcore.RequireGrpcSecret = on
++	t.Cleanup(func() { hcore.RequireGrpcSecret = was })
++}
++
++func workingDir(t *testing.T) string {
++	t.Helper()
++	dir := filepath.Join(t.TempDir(), "files")
++	for _, sub := range []string{grpcguard.ConfigsDir, "data"} {
++		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
++			t.Fatal(err)
++		}
++	}
++	return dir
++}
++
++// TestNoSecretNoServer: an empty or short secret, the server is not created and the port stays
++// closed, for both of the window's modes; Setup refuses before it sets anything up.
++func TestNoSecretNoServer(t *testing.T) {
++	android(t, true)
++	wd := workingDir(t)
++	for _, mode := range []hcore.SetupMode{hcore.SetupMode_GRPC_NORMAL_INSECURE, hcore.SetupMode_GRPC_BACKGROUND_INSECURE} {
++		for _, bad := range []string{"", secret[:grpcguard.MinSecretLength-1]} {
++			address := freeAddress(t)
++			if _, err := hcore.StartGrpcServerByModeWithSecret(address, mode, bad, wd); err == nil {
++				hcore.CloseGrpcServer(mode)
++				t.Fatalf("mode %v: server started with a %d-char secret", mode, len(bad))
++			}
++			if _, err := hcore.StartGrpcServerByMode(address, mode); err == nil {
++				hcore.CloseGrpcServer(mode)
++				t.Fatalf("mode %v: server started without a secret", mode)
++			}
++			if listening(address) {
++				t.Fatalf("mode %v: %s listens after a refused %d-char secret", mode, address, len(bad))
++			}
++
++			cwd, _ := os.Getwd()
++			err := hcore.Setup(&hcore.SetupRequest{BasePath: wd, WorkingDir: wd, TempDir: wd, Listen: address, Mode: mode, Secret: bad}, nil)
++			if err == nil {
++				hcore.CloseGrpcServer(mode)
++				t.Fatalf("mode %v: Setup passed with a %d-char secret", mode, len(bad))
++			}
++			if now, _ := os.Getwd(); now != cwd {
++				os.Chdir(cwd)
++				t.Fatalf("mode %v: Setup with a %d-char secret set the core up (cwd %s)", mode, len(bad), now)
++			}
++			if listening(address) {
++				t.Fatalf("mode %v: %s listens after a refused Setup", mode, address)
++			}
++		}
++	}
++}
++
++func dial(t *testing.T, address string) *grpc.ClientConn {
++	t.Helper()
++	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { conn.Close() })
++	return conn
++}
++
++func ctxWith(t *testing.T, value *string) context.Context {
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	t.Cleanup(cancel)
++	if value != nil {
++		ctx = metadata.AppendToOutgoingContext(ctx, grpcguard.SecretHeader, *value)
++	}
++	return ctx
++}
++
++func wantCode(t *testing.T, err error, want codes.Code, what string) {
++	t.Helper()
++	if got := status.Code(err); got != want {
++		t.Fatalf("%s: code %v (%v), want %v", what, got, err, want)
++	}
++}
++
++// TestAndroidServer: the scenarios of the security review (C1-C5) against the core's real server.
++func TestAndroidServer(t *testing.T) {
++	android(t, true)
++	wd := workingDir(t)
++	mode := hcore.SetupMode_GRPC_BACKGROUND_INSECURE
++	address := freeAddress(t)
++	if _, err := hcore.StartGrpcServerByModeWithSecret(address, mode, secret, wd); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { hcore.CloseGrpcServer(mode) })
++	conn := dial(t, address)
++	core := hcore.NewCoreClient(conn)
++	hi := hello.NewHelloClient(conn)
++	other := strings.Repeat("o", grpcguard.MinSecretLength)
++	right := secret
++	inside := filepath.Join(wd, grpcguard.ConfigsDir, "missing.json")
++	currentConfig := filepath.Join(wd, "data", "current-config.json")
++	prefs := filepath.Join(filepath.Dir(wd), "shared_prefs", "FlutterSharedPreferences.xml")
++
++	for _, value := range []*string{nil, &other} {
++		who := "no secret"
++		if value != nil {
++			who = "other secret"
++		}
++		_, err := hi.SayHello(ctxWith(t, value), &hello.HelloRequest{Name: "test"})
++		wantCode(t, err, codes.Unauthenticated, who+": SayHello")
++		stream, err := core.OutboundsInfo(ctxWith(t, value), &hcommon.Empty{})
++		if err == nil {
++			_, err = stream.Recv()
++		}
++		wantCode(t, err, codes.Unauthenticated, who+": OutboundsInfo (C1)")
++		_, err = core.Parse(ctxWith(t, value), &hcore.ParseRequest{TempPath: currentConfig})
++		wantCode(t, err, codes.Unauthenticated, who+": Parse current-config (C2)")
++		_, err = core.Restart(ctxWith(t, value), &hcore.StartRequest{ConfigContent: `{"outbounds":[]}`})
++		wantCode(t, err, codes.Unauthenticated, who+": Restart with a config (C3)")
++		_, err = core.ExportDiagnostics(ctxWith(t, value), &hcore.ExportDiagnosticsRequest{DestinationPath: prefs})
++		wantCode(t, err, codes.Unauthenticated, who+": ExportDiagnostics over the settings (C4)")
++		_, err = core.Stop(ctxWith(t, value), &hcommon.Empty{})
++		wantCode(t, err, codes.Unauthenticated, who+": Stop (C5)")
++		_, err = core.Close(ctxWith(t, value), &hcore.CloseRequest{Mode: mode})
++		wantCode(t, err, codes.Unauthenticated, who+": Close (C5)")
++	}
++
++	// with the secret: the window's calls work, the rest is narrowed or denied
++	if _, err := hi.SayHello(ctxWith(t, &right), &hello.HelloRequest{Name: "test"}); err != nil {
++		t.Fatalf("right secret: SayHello: %v", err)
++	}
++	_, err := core.Setup(ctxWith(t, &right), &hcore.SetupRequest{Mode: hcore.SetupMode_GRPC_NORMAL_INSECURE, Listen: freeAddress(t)})
++	wantCode(t, err, codes.PermissionDenied, "right secret: Setup")
++	_, err = core.Parse(ctxWith(t, &right), &hcore.ParseRequest{TempPath: currentConfig})
++	wantCode(t, err, codes.PermissionDenied, "right secret: Parse reads data/current-config.json")
++	_, err = core.Parse(ctxWith(t, &right), &hcore.ParseRequest{Content: "{}", ConfigPath: prefs})
++	wantCode(t, err, codes.PermissionDenied, "right secret: Parse writes the settings")
++	_, err = core.ExportDiagnostics(ctxWith(t, &right), &hcore.ExportDiagnosticsRequest{Inline: true, DestinationPath: prefs})
++	wantCode(t, err, codes.PermissionDenied, "right secret: ExportDiagnostics with a path")
++	_, err = core.Start(ctxWith(t, &right), &hcore.StartRequest{ConfigPath: currentConfig})
++	wantCode(t, err, codes.PermissionDenied, "right secret: Start outside configs")
++	_, err = core.Restart(ctxWith(t, &right), &hcore.StartRequest{ConfigContent: `{"outbounds":[]}`})
++	wantCode(t, err, codes.PermissionDenied, "right secret: Restart with the caller's config")
++	_, err = core.SetSystemProxyEnabled(ctxWith(t, &right), &hcore.SetSystemProxyEnabledRequest{})
++	wantCode(t, err, codes.PermissionDenied, "right secret: SetSystemProxyEnabled")
++	// a path inside configs reaches the core (which then fails to read the missing file)
++	_, err = core.Parse(ctxWith(t, &right), &hcore.ParseRequest{TempPath: inside})
++	if code := status.Code(err); code == codes.PermissionDenied || code == codes.Unauthenticated {
++		t.Fatalf("right secret: Parse inside configs refused: %v", err)
++	}
++}
++
++// TestOffAndroidUnchanged: the Windows app's core (insecure mode, its client sends no header)
++// starts and answers as before.
++func TestOffAndroidUnchanged(t *testing.T) {
++	android(t, false)
++	mode := hcore.SetupMode_GRPC_NORMAL_INSECURE
++	address := freeAddress(t)
++	if _, err := hcore.StartGrpcServerByModeWithSecret(address, mode, "", ""); err != nil {
++		t.Fatalf("off Android: %v", err)
++	}
++	t.Cleanup(func() { hcore.CloseGrpcServer(mode) })
++	res, err := hello.NewHelloClient(dial(t, address)).SayHello(ctxWith(t, nil), &hello.HelloRequest{Name: "test"})
++	if err != nil {
++		t.Fatalf("off Android, no header: SayHello: %v", err)
++	}
++	fmt.Println("off Android SayHello:", res.GetMessage())
++}
+diff --git a/v2/hcore/grpc_server.go b/v2/hcore/grpc_server.go
+index bf34996..876bc01 100644
+--- a/v2/hcore/grpc_server.go
++++ b/v2/hcore/grpc_server.go
+@@ -24,9 +24,11 @@ import (
+ 	"github.com/hiddify/hiddify-core/v2/config"
+ 	"github.com/hiddify/hiddify-core/v2/db"
+ 	"github.com/hiddify/hiddify-core/v2/ezytel"
++	"github.com/hiddify/hiddify-core/v2/grpcguard"
+ 	hcommon "github.com/hiddify/hiddify-core/v2/hcommon"
+ 	"github.com/hiddify/hiddify-core/v2/hello"
+ 	hutils "github.com/hiddify/hiddify-core/v2/hutils"
++	C "github.com/sagernet/sing-box/constant"
+ 	"github.com/sagernet/sing-box/experimental/libbox"
+ 	"github.com/sagernet/sing-box/log"
+ 	E "github.com/sagernet/sing/common/exceptions"
+@@ -44,6 +46,13 @@ func Setup(params *SetupRequest, platformInterface libbox.PlatformInterface) err
+ 		Log(LogLevel_FATAL, LogType_CORE, err.Error())
+ 		<-time.After(5 * time.Second)
+ 	})
++	// PIXELLNET T-027 B-1: on Android an insecure mode without the secret sets nothing up and
++	// listens on nothing (not even pprof): the app passes the secret in SetupOptions.Secret.
++	if RequireGrpcSecret && isInsecureMode(params.Mode) {
++		if err := grpcguard.ValidateSecret(params.Secret); err != nil {
++			return err
++		}
++	}
+ 	if params.Debug {
+ 		go func() {
+ 			http.ListenAndServe("localhost:6060", nil)
+@@ -115,7 +124,7 @@ func Setup(params *SetupRequest, platformInterface libbox.PlatformInterface) err
+ 		statusPropagationPort = int64(params.FlutterStatusPort)
+ 	// case SetupMode_GRPC_BACKGROUND_INSECURE:
+ 	default:
+-		_, err := StartGrpcServerByMode(params.Listen, params.Mode)
++		_, err := StartGrpcServerByModeWithSecret(params.Listen, params.Mode, params.Secret, params.WorkingDir)
+ 		if err != nil {
+ 			return err
+ 		}
+@@ -190,8 +199,33 @@ var (
+ 	mu                                    = sync.Mutex{}
+ )
+ 
++// RequireGrpcSecret (PIXELLNET T-027 B-1): on Android the insecure modes, the window's loopback
++// gRPC without TLS, answer only calls with the secret (header grpcguard.SecretHeader), only the
++// window's methods, and take no path outside <working dir>/configs (v2/grpcguard). Android does not
++// separate apps on loopback. Off Android (the Windows app) nothing changes. Tests turn it on.
++var RequireGrpcSecret = C.IsAndroid
++
++func isInsecureMode(mode SetupMode) bool {
++	return mode == SetupMode_GRPC_BACKGROUND_INSECURE || mode == SetupMode_GRPC_NORMAL_INSECURE
++}
++
+ // StartGrpcServerByMode starts a gRPC server on the specified address with mTLS.
++// Without a secret it fails for the insecure modes on Android; Setup passes the secret.
+ func StartGrpcServerByMode(listenAddressG string, mode SetupMode) (*grpc.Server, error) {
++	return StartGrpcServerByModeWithSecret(listenAddressG, mode, "", "")
++}
++
++// StartGrpcServerByModeWithSecret starts the server of the mode; for the insecure modes on Android
++// it refuses a secret shorter than grpcguard.MinSecretLength before it listens.
++func StartGrpcServerByModeWithSecret(listenAddressG string, mode SetupMode, secret string, workingDir string) (*grpc.Server, error) {
++	var guard *grpcguard.Guard
++	if RequireGrpcSecret && isInsecureMode(mode) {
++		g, err := grpcguard.New(secret, workingDir)
++		if err != nil {
++			return nil, err
++		}
++		guard = g
++	}
+ 	// Validate the listen address
+ 	if !strings.Contains(listenAddressG, ":") {
+ 		return nil, fmt.Errorf("invalid listen address (no port): %s", listenAddressG)
+@@ -211,8 +245,12 @@ func StartGrpcServerByMode(listenAddressG string, mode SetupMode) (*grpc.Server,
+ 		return grpcServer[mode], nil
+ 	}
+ 
+-	if mode == SetupMode_GRPC_BACKGROUND_INSECURE || mode == SetupMode_GRPC_NORMAL_INSECURE {
+-		grpcServer[mode] = grpc.NewServer()
++	if isInsecureMode(mode) {
++		if guard != nil {
++			grpcServer[mode] = grpc.NewServer(guard.ServerOptions()...)
++		} else {
++			grpcServer[mode] = grpc.NewServer()
++		}
+ 	} else {
+ 		if err := loadServerCertificate(); err != nil {
+ 			return nil, err
 diff --git a/v2/hcore/proxy_info.go b/v2/hcore/proxy_info.go
 index debdb89..a2f65d0 100644
 --- a/v2/hcore/proxy_info.go

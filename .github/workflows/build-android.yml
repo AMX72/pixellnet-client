@@ -220,6 +220,14 @@ jobs:
           echo "--- patched builder.go lines ---"
           grep -A2 "PIXELLNET RU-bypass" v2/config/builder.go | head -10
 
+      # T-027 Б-1: пароль и урезанный список команд у внутреннего входа ядра (gRPC) на Android — v2/grpcguard из патча.
+      # Ворота до сборки AAR: без пароля и с чужим паролем — Unauthenticated; запрещённая команда — PermissionDenied;
+      # путь вне configs/ в Parse, Start, Restart, ExportDiagnostics — отказ; пустой или короткий пароль — ядро не слушает порт;
+      # каждая команда ядра (36 из 36) записана в таблицу; Windows (не Android) — без изменений.
+      - name: Core gRPC guard tests (secret, allowed methods, paths) - gate
+        working-directory: hiddify-core
+        run: go test -count=1 -v -ldflags=-checklinkname=0 -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_grpc,with_awg,tfogo_checklinkname0,with_conntrack" ./v2/grpcguard/ ./v2/grpcguard/hcoretest/
+
       - name: Build hiddify-core Android AAR (from source with PIXELLNET patches)
         working-directory: hiddify-core
         run: |
