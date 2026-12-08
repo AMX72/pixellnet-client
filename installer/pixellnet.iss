@@ -107,33 +107,42 @@ Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile
 // заняты; Inno повторяет удаление занятого файла 4 раза по 1 с и затем при /SUPPRESSMSGBOXES
 // отвечает "Abort" - код выхода 5, версия не обновлена. Теперь закрываем снова в четырёх местах:
 // 1) InitializeSetup (первый раз), 2) PrepareToInstall (до проверки занятых файлов),
-// 3) начало ssInstall (прямо перед копированием), 4) во время копирования: перед каждым файлом
-// (BeforeInstall, не чаще раза в 0,5 с) и по таймеру (раз в 0,4 с с ssInstall до ssPostInstall).
+// 3) начало ssInstall (прямо перед копированием), 4) во время копирования: перед файлами
+// (BeforeInstall, не чаще раза в 0,1 с) и по таймеру (раз в 0,25 с с ssInstall до ssPostInstall).
+// Приложение определяется по блокировке его exe в папке установки (открыть на запись нельзя): это
+// микросекунды, а taskkill - отдельный процесс (~1 с на этом ПК), и вызывается он только когда exe занят.
 // Таймер срабатывает и внутри ожидания Inno при занятом файле (там Sleep(1000) + ProcessEvents):
 // приложение закрывается, и следующая из четырёх попыток Inno проходит - это и есть повтор.
 // Закрывает taskkill во всех сеансах, поэтому работает и для установщика от SYSTEM (задача
 // удалённого обновления), где mutex приложения (он виден только в сеансе пользователя) не помог бы.
-// Приёмы SetTimer/CreateCallback/KillTimer - как в официальном примере Examples\CodeDll.iss.
+// Приёмы SetTimer/CreateCallback/KillTimer и ТИПЫ (Longword, Bool) - как в Examples\CodeDll.iss ТОЙ ЖЕ версии
+// Inno Setup (6.7.1 в CI): в ветке main этого примера - типы Inno Setup 7 (NativeInt, UINT_PTR), в 6.x их нет.
 // ВАЖНО: все строки в этом разделе - только ASCII (у файла нет BOM).
 
 const
   AppProcessName = 'pixellnet.exe';
   AutostartTaskName = 'PIXELLNET Autostart';
-  GuardIntervalMs = 500;
-  GuardTimerMs = 400;
+  GuardIntervalMs = 100;
+  GuardTimerMs = 250;
 
 function GetTickCount: Longint;
 external 'GetTickCount@kernel32.dll stdcall';
 
-function SetTimer(hWnd: HWND; nIDEvent: UINT_PTR; uElapse: UINT; lpTimerFunc: NativeInt): UINT_PTR;
+function CreateFileW(lpFileName: String; dwDesiredAccess, dwShareMode, lpSecurityAttributes, dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile: Longword): Longint;
+external 'CreateFileW@kernel32.dll stdcall';
+
+function CloseHandle(hObject: Longint): Bool;
+external 'CloseHandle@kernel32.dll stdcall';
+
+function SetTimer(hWnd, nIDEvent, uElapse, lpTimerFunc: Longword): Longword;
 external 'SetTimer@user32.dll stdcall';
 
-function KillTimer(hWnd: HWND; nIDEvent: UINT_PTR): BOOL;
+function KillTimer(hWnd, nIDEvent: Longword): Bool;
 external 'KillTimer@user32.dll stdcall';
 
 var
   LastGuardTick: Longint;
-  GuardTimerId: UINT_PTR;
+  GuardTimerId: Longword;
   KillBusy: Boolean;
 
 // Принудительно закрывает pixellnet.exe во всех сеансах. True - копия была найдена и закрыта
@@ -176,8 +185,54 @@ begin
   end;
 end;
 
-// BeforeInstall у файлов приложения: вызывается перед каждым файлом. Дёшево: один вызов
-// taskkill не чаще раза в GuardIntervalMs, считая от конца предыдущего.
+// True - exe приложения в папке установки занят, то есть приложение запущено (открыть его на запись
+// нельзя: ERROR_SHARING_VIOLATION; проверено на копии PING.EXE). Смотрит именно эту копию и работает из
+// любого сеанса. Дёшево (микросекунды), в отличие от taskkill. Если папка установки ещё не известна
+// ({app} недоступен) или exe нет - False.
+function AppIsRunning: Boolean;
+var
+  Path: String;
+  H: Longint;
+begin
+  Result := False;
+  try
+    Path := AddBackslash(ExpandConstant('{app}')) + AppProcessName;
+  except
+    Exit;
+  end;
+  if not FileExists(Path) then
+    Exit;
+  // GENERIC_WRITE, FILE_SHARE_READ or FILE_SHARE_WRITE, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL
+  H := CreateFileW(Path, $40000000, 3, 0, 3, $80, 0);
+  if (H = -1) or (H = 0) then
+    Result := True
+  else
+    CloseHandle(H);
+end;
+
+// То же, что CloseAppAndWait, но taskkill вызывается только если exe занят; для PrepareToInstall и
+// ssInstall, где папка установки уже известна. False - так и не освободился за ~6 с.
+function CloseAppIfRunning(const Stage: String): Boolean;
+var
+  Waited: Integer;
+begin
+  Result := True;
+  Waited := 0;
+  while AppIsRunning do begin
+    if KillApp then
+      Log('PIXELLNET installer: closed a running ' + AppProcessName + ' (' + Stage + ')');
+    Sleep(300);
+    Waited := Waited + 300;
+    if Waited >= 6000 then begin
+      Log('PIXELLNET installer: ' + AppProcessName + ' is still in use (' + Stage + '), stop waiting');
+      Result := False;
+      Exit;
+    end;
+  end;
+end;
+
+// BeforeInstall у файлов приложения: вызывается перед каждым файлом. Проверка занятости exe - не чаще
+// раза в GuardIntervalMs; taskkill - только если exe занят.
 procedure GuardAppBeforeFile;
 var
   Tick, Elapsed: Longint;
@@ -186,19 +241,23 @@ begin
   Elapsed := Tick - LastGuardTick;
   if (Elapsed >= 0) and (Elapsed < GuardIntervalMs) then
     Exit;
-  if KillApp then begin
-    Log('PIXELLNET installer: the app was started again during the file copy and has been closed');
-    Sleep(300);
+  LastGuardTick := Tick;
+  if AppIsRunning then begin
+    if KillApp then begin
+      Log('PIXELLNET installer: the app was started again during the file copy and has been closed');
+      Sleep(300);
+    end;
   end;
-  LastGuardTick := GetTickCount;
 end;
 
 // Таймер: закрывает приложение, если его запустили снова, пока Setup копирует файлы или ждёт
 // освобождения занятого файла. Вызывается из цикла сообщений Setup (ProcessEvents).
-procedure GuardTimerProc(Arg1: HWND; Arg2: UINT; Arg3: UINT_PTR; Arg4: DWORD);
+procedure GuardTimerProc(Arg1, Arg2, Arg3, Arg4: Longword);
 begin
-  if KillApp then
-    Log('PIXELLNET installer: the app was started again during the install and has been closed (timer)');
+  if AppIsRunning then begin
+    if KillApp then
+      Log('PIXELLNET installer: the app was started again during the install and has been closed (timer)');
+  end;
 end;
 
 procedure StartGuardTimer;
@@ -243,7 +302,7 @@ end;
 // Вызывается до проверки занятых файлов (CloseApplications): к её началу приложения уже нет.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  CloseAppAndWait('PrepareToInstall');
+  CloseAppIfRunning('PrepareToInstall');
   Result := '';
 end;
 
@@ -251,7 +310,7 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssInstall then begin
     // Прямо перед копированием файлов; дальше приложение держит таймер и BeforeInstall.
-    CloseAppAndWait('ssInstall');
+    CloseAppIfRunning('ssInstall');
     StartGuardTimer;
   end else if CurStep = ssPostInstall then begin
     // Файлы скопированы: таймер больше не нужен (иначе он закрыл бы запущенное после установки).
