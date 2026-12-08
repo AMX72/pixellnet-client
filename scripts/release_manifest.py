@@ -14,23 +14,28 @@
 Верхний `version` = максимум версий текущих секций android/android_app/windows; пока в android лежит мост — НИКОГДА не ниже
 MIN_TOP_VERSION (0.1.106), иначе клиенты 0.1.104/0.1.105 перестанут видеть мост. (До моста порога нет: клиент 0.1.105 не должен
 видеть «0.1.106» поверх файлов 0.1.105.)
+ИНВАРИАНТ (T-027, шаг 8, находка 2): версия ТЕКУЩЕЙ секции windows не ниже верхнего `version`. Windows-клиент (0.1.105 и новее)
+сравнивает с собой верхний `version`, а файл берёт из windows.zip: пока верхний выше, он «обновляется» на тот же zip снова и снова.
+Запись latest.json, после которой Windows отстаёт (publish --now --no-windows, activate/rollback одной секции, rollback windows),
+отклоняется ДО записи; осознанный обход — --allow-windows-lag. verify считает отставание ошибкой.
 
 Состояние — <state-dir>/state.json (по умолчанию <root>.state, вне веб-каталога): все снимки секций (файлы + SHA-256),
 указатель текущего снимка каждой секции, список замороженных секций, журнал. Манифест всегда собирается из текущих снимков.
 
 Команды:
-    publish --kind legacy|bridge|app --version X.Y.Z [--now] [--no-windows] [--force] [--allow-downgrade]
+    publish --kind legacy|bridge|app --version X.Y.Z [--now] [--no-windows] [--force] [--allow-downgrade] [--allow-windows-lag]
                               по умолчанию — «на склад» (hold): снимки и файлы сохранены, latest.json и ссылки НЕ тронуты;
                               записать сразу — только явным --now; потом включить: activate. --hold оставлен для совместимости
                               (то же, что по умолчанию); --hold вместе с --now — ошибка
-    activate <секция|all> <версия>        сделать снимок текущим (для held-выпуска; all = все секции этой версии)
-    rollback <секция> [<версия>|previous|none]   откат ОДНОЙ секции (none — только android_app: снять новое приложение)
+    activate <секция|all> <версия> [--force] [--allow-windows-lag]   сделать снимок текущим (для held-выпуска; all = все секции этой версии)
+    rollback <секция> [<версия>|previous|none] [--force] [--allow-windows-lag]   откат ОДНОЙ секции (none — только android_app: снять новое приложение)
     migration [--enabled true|false] [--min-bridge-version X] [--remind-from ДАТА | --remind-in-days N | --remind-clear]
     freeze|unfreeze <секция>
     rotate [--keep N]
     precheck [--kind K --version V] имя:sha256 ...   до заливки: правила выпуска (заморозка, версия не ниже текущей) и нет ли на
                               сервере файлов с теми же именами, но другим SHA-256 (защита от тихой перезаписи и от «сирот»)
-    verify          файлы текущих секций на месте, размер и SHA-256 = манифесту; манифест = состоянию; version >= MIN_TOP_VERSION
+    verify          файлы текущих секций на месте, размер и SHA-256 = манифесту; манифест = состоянию; version >= MIN_TOP_VERSION;
+                    Windows не отстаёт от верхнего version (код выхода 1, если отстаёт)
     show
 """
 import argparse
@@ -281,6 +286,34 @@ def top_version(st):
     return max(vs, key=vtuple) if vs else "0.0.0"
 
 
+def windows_lag(st):
+    """(версия текущей секции windows, верхний version), если Windows отстаёт от верхнего version; иначе None.
+
+    Windows-клиент сравнивает с собой ВЕРХНИЙ version, а скачивает windows.zip: при отставании он «обновляется» на тот же zip снова
+    и снова (T-027, шаг 8, находка 2). Секции windows нет — зацикливать нечего.
+    """
+    win = cur_snap(st, "windows")
+    if not win:
+        return None
+    top = top_version(st)
+    return (win["version"], top) if vtuple(win["version"]) < vtuple(top) else None
+
+
+def ensure_windows_not_behind(st, allow, action):
+    """Вызывать ПОСЛЕ изменения текущих снимков в памяти и ДО finalize: тогда отказ ничего не записывает (latest.json, ссылки,
+    state.json не тронуты). Явный обход — --allow-windows-lag (предупреждение и запись в журнал)."""
+    lag = windows_lag(st)
+    if not lag:
+        return
+    why = ("windows %s ниже верхнего version %s: клиенты Windows с версией ниже %s увидят «обновление», а скачают zip версии %s — "
+           "версия не растёт и обновление предлагается снова и снова (цикл)" % (lag[0], lag[1], lag[1], lag[0]))
+    if not allow:
+        die("%s после «%s». Windows двигают вместе с остальными секциями (activate all <версия>) или чинят выпуском вперёд; "
+            "осознанный обход — --allow-windows-lag" % (why, action))
+    say("  WARNING: %s (обход --allow-windows-lag; verify будет это показывать)" % why)
+    log(st, "windows-lag-allowed", windows=lag[0], top=lag[1], via=action)
+
+
 def assemble(st, published_at=None):
     m = {"version": top_version(st), "schema": 2, "published_at": published_at or now()}
     for sec in ("android", "android_app", "migration", "windows"):
@@ -480,6 +513,8 @@ def cmd_publish(a):
             return
         for sec in new:
             set_current(st, sec, ver, "publish")
+        # до finalize: отказ не оставляет следов (latest.json, ссылки и state.json не тронуты; файлы выпуска уже на сервере, это норма)
+        ensure_windows_not_behind(st, a.allow_windows_lag, "publish %s %s%s" % (a.kind, ver, " --no-windows" if a.no_windows else ""))
         finalize(root, sd, st, a.keep, "publish %s %s" % (a.kind, ver))
 
 
@@ -520,6 +555,8 @@ def cmd_switch(a):
             if a.cmd == "activate" and not a.target:
                 die("activate <секция> <версия>")
             switch_one(root, st, a.section, a.target, a.force, a.cmd)
+        if a.section == "all" or a.section in FILE_SECTIONS:  # migration и подобное верхний version не двигают — стоп-кран остаётся
+            ensure_windows_not_behind(st, a.allow_windows_lag, "%s %s %s" % (a.cmd, a.section, a.target or ""))
         if not st["current"].get("android_app"):
             mig = cur_snap(st, "migration")
             if mig and mig["data"].get("enabled"):
@@ -624,6 +661,10 @@ def verify_all(root, sd, st):
         s = cur_snap(st, sec)
         if s:
             problems += verify_entries(root, s["data"], "%s %s" % (sec, s["version"]))
+    lag = windows_lag(st)
+    if lag:
+        problems.append("windows %s ниже верхнего version %s: клиенты Windows с версией ниже %s увидят «обновление» и будут снова и "
+                        "снова ставить тот же zip (цикл)" % (lag[0], lag[1], lag[1]))
     path = os.path.join(root, "latest.json")
     if not os.path.isfile(path):
         problems.append("нет latest.json")
@@ -685,6 +726,7 @@ def build_parser():
     p.add_argument("--no-windows", action="store_true")
     p.add_argument("--force", action="store_true")
     p.add_argument("--allow-downgrade", action="store_true")
+    p.add_argument("--allow-windows-lag", action="store_true", help="разрешить запись, после которой Windows отстаёт от верхнего version (цикл обновления у клиентов)")
     p.set_defaults(fn=cmd_publish)
 
     for name in ("activate", "rollback"):
@@ -692,6 +734,7 @@ def build_parser():
         p.add_argument("section")
         p.add_argument("target", nargs="?")
         p.add_argument("--force", action="store_true")
+        p.add_argument("--allow-windows-lag", action="store_true", help="разрешить запись, после которой Windows отстаёт от верхнего version")
         p.set_defaults(fn=cmd_switch)
 
     p = sub.add_parser("migration")
