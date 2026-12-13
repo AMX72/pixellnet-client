@@ -97,6 +97,17 @@ jobs:
         shell: pwsh
         run: python scripts/check_installer.py
 
+      # 13.12.2026: в образе windows-latest у Git Bash пропал unzip → flutter-action/setup.sh падает
+      # с «unzip: command not found» (код 127). Ставим unzip до установки Flutter.
+      - name: Ensure unzip for flutter-action (windows-latest image)
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null 2>&1; then
+            choco install unzip --no-progress -y
+          fi
+          command -v unzip || ls /c/ProgramData/chocolatey/bin/unzip.exe
+          unzip -v | head -1
+
       - name: Setup Flutter 3.44.5
         uses: subosito/flutter-action@v2
         with:
