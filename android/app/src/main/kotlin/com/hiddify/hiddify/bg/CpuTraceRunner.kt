@@ -10,6 +10,7 @@ import android.os.Process
 import android.os.SystemClock
 import android.system.Os
 import android.system.OsConstants
+import android.net.TrafficStats
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.hiddify.hiddify.Application
@@ -19,6 +20,8 @@ import com.hiddify.hiddify.bg.policy.ProcStat
 import com.hiddify.hiddify.bg.policy.RingLog
 import com.hiddify.hiddify.bg.policy.ThreadSample
 import com.hiddify.hiddify.bg.policy.TraceCounters
+import com.hiddify.hiddify.bg.policy.TunCounters
+import com.hiddify.hiddify.bg.policy.TunTraffic
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -125,7 +128,33 @@ class CpuTraceRunner(
             isDeviceIdle = { Application.powerManager.isDeviceIdleMode },
             sink = { ring.append(it) },
             ticksPerSecond = clockTicksPerSecond(),
+            readTun = ::readTun,
+            mainTid = Process.myPid(), // у главного потока процесса tid == pid
         )
+    }
+
+    /**
+     * Байты туннеля (шаг 7в): `/proc/net/dev` → `/sys/class/net/tunN/statistics` → `TrafficStats` своего uid. Какой источник
+     * сработал, пишется в строку (`tun_src`): что из этого закрыто на конкретном телефоне, видно по файлу, а не по догадке.
+     */
+    private fun readTun(): TunCounters? = TunTraffic.read(
+        procNetDev = { readTextOrNull("/proc/net/dev") },
+        sys = {
+            TunTraffic.readSys(
+                listIfaces = { File("/sys/class/net").list()?.toList() },
+                readFile = ::readTextOrNull,
+            )
+        },
+        uid = {
+            val uid = Process.myUid()
+            TunTraffic.fromUid(TrafficStats.getUidRxBytes(uid), TrafficStats.getUidTxBytes(uid))
+        },
+    )
+
+    private fun readTextOrNull(path: String): String? = try {
+        File(path).readText()
+    } catch (e: Exception) {
+        null // закрыто для приложения (SELinux) или файла нет
     }
 
     private fun onScreenOff() {

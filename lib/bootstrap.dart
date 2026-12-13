@@ -82,7 +82,10 @@ Future<void> lazyBootstrap(WidgetsBinding widgetsBinding, Environment env, {List
     }
   });
 
-  final debug = container.read(debugModeNotifierProvider) || kDebugMode;
+  // T-027, 7в: сборка для профиля ядра (вход CI `pprof`, пакет `.prof`) — отладка ядра включена всегда, как бы ни стояла настройка:
+  // иначе ядро не откроет pprof на 127.0.0.1:6060. В обычной сборке (`Environment.pprof` — константа `false`) не делает ничего.
+  await enforceDebugModeForPprof(container);
+  final debug = container.read(debugModeNotifierProvider) || kDebugMode || Environment.pprof;
 
   if (PlatformUtils.isDesktop) {
     await _init("window controller", () => container.read(windowNotifierProvider.future));
@@ -106,6 +109,10 @@ Future<void> lazyBootstrap(WidgetsBinding widgetsBinding, Environment env, {List
   }
 
   Logger.bootstrap.info(appInfo.format());
+  if (Environment.pprof) {
+    // Журнал такой сборки не пересылать: при отладке ядро пишет в него весь собранный конфиг каналов (start.go:202-208).
+    Logger.bootstrap.warning("${Environment.pprofMarker}: measurement build, core debug mode on, pprof on 127.0.0.1:6060");
+  }
 
   await _init("profile repository", () => container.read(profileRepositoryProvider.future));
 
