@@ -1,3 +1,20 @@
+diff --git a/Makefile b/Makefile
+index 8d16bf6..6298ccc 100644
+--- a/Makefile
++++ b/Makefile
+@@ -106,8 +106,11 @@ lib_install: prepare
+ headers:
+ 	go build -buildmode=c-archive -o $(BINDIR)/ ./platform/desktop2
+ 
++# PIXELLNET T-027 7v: upstream 1bb0dcd added gcflags here that switch off Go optimisation and inlining (debug symbols);
++# the Go code of the core then runs unoptimised on the phone. They are removed: pprof takes names from the runtime.
++# CI fails the build if they are back (scripts/ci_check_core_flags.sh).
+ android: lib_install
+-	CGO_LDFLAGS="-O2 -g -s -w -Wl,-z,max-page-size=16384" gomobile bind -v -androidapi=21 -javapkg=com.hiddify.core -libname=hiddify-core -tags=$(TAGS) -trimpath -ldflags="$(LDFLAGS)" -target=android -gcflags "all=-N -l" -o $(BINDIR)/$(LIBNAME).aar github.com/sagernet/sing-box/experimental/libbox ./platform/mobile
++	CGO_LDFLAGS="-O2 -g -s -w -Wl,-z,max-page-size=16384" gomobile bind -v -androidapi=21 -javapkg=com.hiddify.core -libname=hiddify-core -tags=$(TAGS) -trimpath -ldflags="$(LDFLAGS)" -target=android -o $(BINDIR)/$(LIBNAME).aar github.com/sagernet/sing-box/experimental/libbox ./platform/mobile
+ 
+ ios-full: lib_install
+ 	gomobile bind -v  -target ios,iossimulator,tvos,tvossimulator,macos -libname=hiddify-core -tags=$(TAGS),$(IOS_ADD_TAGS) -trimpath -ldflags="$(LDFLAGS)" -o $(BINDIR)/$(PRODUCT_NAME).xcframework github.com/sagernet/sing-box/experimental/libbox ./platform/mobile 
 diff --git a/v2/config/builder.go b/v2/config/builder.go
 index 0c76f1e..1b284be 100644
 --- a/v2/config/builder.go

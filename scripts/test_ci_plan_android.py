@@ -10,13 +10,14 @@ import ci_plan_android as p  # noqa: E402
 IDENT = p.read_properties(p.IDENTITIES_FILE)
 
 
-def run(event, ref, variant=None, sbs=None, file_variant="legacy", publish="hold"):
+def run(event, ref, variant=None, sbs=None, file_variant="legacy", publish="hold", pprof=None):
     env = {
         "EVENT_NAME": event,
         "REF": ref,
         "REF_NAME": ref.split("/", 2)[-1],
         "INPUT_VARIANT": variant or "",
         "INPUT_SIDE_BY_SIDE": "true" if sbs else "",
+        "INPUT_PPROF": "" if pprof is None else ("true" if pprof else "false"),
     }
     return p.plan(env, {"variant": file_variant, "publish": publish}, IDENT)
 
@@ -123,6 +124,182 @@ class PlanTests(unittest.TestCase):
         for ref in ("refs/heads/main", "refs/heads/feat/x", "refs/heads/rc/0.1.106", "refs/heads/feat/bridge-0.1.106"):
             for it in run("push", ref):
                 self.assertEqual((it["release"], it["publish"]), ("false", "hold"), ref)
+
+
+class PprofPlanTests(unittest.TestCase):
+    """T-027, 7в: сборка для профиля ядра — только ручной запуск со входом pprof; одна сборка, пакет .prof, без выпуска."""
+
+    def test_normal_builds_never_have_pprof(self):
+        refs = ("refs/heads/main", "refs/heads/feat/x", "refs/heads/feat/bridge-0.1.106", "refs/heads/feat/app-0.1.107",
+                "refs/heads/rc/0.1.106", "refs/tags/v0.1.106", "refs/tags/v0.1.106-rc1", "refs/tags/v0.1.107")
+        for ref in refs:
+            for event in ("push", "workflow_dispatch"):
+                for pprof in (None, False):  # вход не передан (push) или стоит «выключено» (ручной запуск по умолчанию)
+                    for it in run(event, ref, file_variant="app", pprof=pprof):
+                        self.assertEqual(it["pprof"], "false", (event, ref, pprof))
+                        self.assertNotIn(".prof", it["suffix"], (event, ref))
+                        self.assertFalse(it["expect_package"].endswith(".prof"), (event, ref))
+        for variant in ("auto", "bridge", "app", "pair"):
+            for it in run("workflow_dispatch", "refs/heads/main", variant=variant, pprof=False):
+                self.assertEqual(it["pprof"], "false", variant)
+
+    def test_pprof_off_is_the_same_plan_as_no_input(self):
+        for ref in ("refs/heads/main", "refs/heads/feat/app-0.1.107", "refs/tags/v0.1.107"):
+            self.assertEqual(run("workflow_dispatch", ref, file_variant="app"), run("workflow_dispatch", ref, file_variant="app", pprof=False), ref)
+
+    def test_pprof_app_build(self):
+        items = run("workflow_dispatch", "refs/heads/feat/app-0.1.107", variant="app", pprof=True)
+        self.assertEqual(len(items), 1)
+        it = items[0]
+        self.assertEqual((it["kind"], it["mode"], it["suffix"], it["pprof"]), ("app", "app", ".prof", "true"))
+        self.assertEqual(it["expect_package"], "com.pxllnet.app.prof")
+        self.assertEqual((it["label"], it["expect_label"]), ("PXLLNET prof", "PXLLNET prof"))
+        self.assertEqual((it["expect_cert"], it["release"], it["publish"]), ("app", "false", "hold"))
+        self.assertEqual((it["id"], it["artifact"]), ("app-prof", "pixellnet-android-app-prof"))
+
+    def test_pprof_never_collides_with_beta_or_working_package(self):
+        pkg = run("workflow_dispatch", "refs/heads/main", variant="app", pprof=True)[0]["expect_package"]
+        self.assertNotIn(pkg, {"com.pxllnet.app", "com.pxllnet.app.mig", "com.pixellnet.vpn", "com.pixellnet.vpn.mig", "com.pixellnet.vpn.core5"})
+
+    def test_pprof_on_a_pair_branch_or_pair_variant_builds_only_the_app(self):
+        # ядро у моста и нового приложения одно — две одинаковые сборки профиля ни к чему
+        for variant in ("auto", "pair"):
+            items = run("workflow_dispatch", "refs/heads/feat/app-0.1.107", variant=variant, pprof=True)
+            self.assertEqual([i["kind"] for i in items], ["app"], variant)
+            self.assertEqual(items[0]["expect_package"], "com.pxllnet.app.prof")
+
+    def test_pprof_bridge_and_legacy(self):
+        it = run("workflow_dispatch", "refs/heads/main", variant="bridge", pprof=True)[0]
+        self.assertEqual((it["kind"], it["expect_package"], it["expect_label"], it["expect_cert"]), ("bridge", "com.pixellnet.vpn.prof", "PIXELLNET (старое) prof", "bridge"))
+        it = run("workflow_dispatch", "refs/heads/main", variant="auto", pprof=True)[0]  # обычная ветка: legacy
+        self.assertEqual((it["kind"], it["expect_package"], it["expect_label"]), ("legacy", "com.pixellnet.vpn.prof", "PIXELLNET prof"))
+        self.assertEqual(it["artifact"], "pixellnet-android-legacy-prof", "не имя артефакта обычной legacy-сборки")
+
+    def test_pprof_on_a_tag_ref_is_never_a_release(self):
+        # ручной запуск на теге: без pprof был бы выпуск (release=true), с pprof — никогда
+        base = run("workflow_dispatch", "refs/tags/v0.1.107", file_variant="app", publish="now")[0]
+        self.assertEqual(base["release"], "true")
+        it = run("workflow_dispatch", "refs/tags/v0.1.107", file_variant="app", publish="now", pprof=True)[0]
+        self.assertEqual((it["release"], it["publish"], it["pprof"]), ("false", "hold", "true"))
+
+    def test_entry_itself_never_makes_a_release_out_of_a_pprof_build(self):
+        # второй слой защиты: даже если вызвать entry() напрямую с просьбой о выпуске, pprof-сборка выпуском не станет
+        for kind in ("legacy", "bridge", "app"):
+            it = p.entry(kind, "", True, "now", IDENT, pprof=True)
+            self.assertEqual((it["release"], it["publish"], it["suffix"], it["pprof"]), ("false", "hold", ".prof", "true"), kind)
+        it = p.entry("app", "", True, "now", IDENT)  # без pprof — как просили
+        self.assertEqual((it["release"], it["publish"], it["pprof"]), ("true", "now", "false"))
+
+    def test_pprof_is_refused_outside_a_manual_run(self):
+        for event in ("push", "pull_request", "schedule"):
+            with self.assertRaises(SystemExit, msg=event):
+                run(event, "refs/heads/feat/app-0.1.107", pprof=True)
+
+    def test_only_the_word_true_turns_it_on(self):
+        for junk in ("yes", "1", "True ", "on", "TRUE"):
+            env = {"EVENT_NAME": "workflow_dispatch", "REF": "refs/heads/main", "REF_NAME": "main", "INPUT_VARIANT": "app", "INPUT_SIDE_BY_SIDE": "", "INPUT_PPROF": junk}
+            it = p.plan(env, {"variant": "legacy", "publish": "hold"}, IDENT)[0]
+            # «True » и «TRUE» после strip().lower() — это true (так присылает GitHub для boolean); «yes», «1», «on» — нет
+            self.assertEqual(it["pprof"], "true" if junk.strip().lower() == "true" else "false", junk)
+
+
+class CoreFlagsAndPprofWorkflowTests(unittest.TestCase):
+    """Тексты workflow и патча: ядро без -N -l, pprof-определение — только по просьбе, обе проверки на месте."""
+
+    @staticmethod
+    def _read(*parts):
+        with open(os.path.join(p.ROOT, *parts), encoding="utf-8", newline="") as f:
+            return f.read().replace("\r\n", "\n")
+
+    def setUp(self):
+        self.wf = self._read(".github", "workflows", "build-android.yml")
+
+    def test_pprof_input_is_a_boolean_that_is_off_by_default(self):
+        import re
+        m = re.search(r"\n      pprof:\n(?P<body>(?:        .*\n)+)", self.wf)
+        self.assertIsNotNone(m, "нет входа pprof у workflow_dispatch")
+        self.assertRegex(m.group("body"), r"type: boolean")
+        self.assertRegex(m.group("body"), r"default: false")
+
+    def test_the_plan_gets_the_input_and_the_build_gets_the_matrix_flag(self):
+        self.assertIn("INPUT_PPROF: ${{ inputs.pprof }}", self.wf)
+        self.assertIn("PPROF: ${{ matrix.pprof }}", self.wf)
+
+    def test_dart_define_exists_exactly_once_and_only_under_the_pprof_condition(self):
+        lines = self.wf.split("\n")
+        # сборка приложения получает определение в одном месте; строки «flutter test» (проверки самого определения) и комментарии не в счёт
+        found = [k for k, l in enumerate(lines)
+                 if "--dart-define=PIXELLNET_PPROF=true" in l and not l.lstrip().startswith("#") and "flutter test" not in l]
+        self.assertEqual(len(found), 1, "определение передаётся в одном месте")
+        i = found[0]
+        self.assertIn('if [ "${PPROF}" = "true" ]; then', lines[i - 1], "определение — только под условием плана")
+        self.assertIn("EXTRA+=(", lines[i])
+        self.assertIn("fi", lines[i + 1])
+        build = [l for l in lines if "flutter build apk" in l]
+        self.assertTrue(build and all("PIXELLNET_PPROF" not in l for l in build), "в самой команде сборки определения нет")
+
+    def test_no_other_workflow_passes_the_pprof_define(self):
+        d = os.path.join(p.ROOT, ".github", "workflows")
+        for name in sorted(os.listdir(d)):
+            if name.endswith((".yml", ".yaml")) and name != "build-android.yml":
+                self.assertNotIn("PIXELLNET_PPROF", self._read(".github", "workflows", name), name)
+
+    def test_flutter_build_still_uses_main_prod(self):
+        import re
+        logical = re.sub(r"\\\n\s*", " ", self.wf)
+        builds = re.findall(r"flutter build apk[^\n]*", logical)
+        self.assertEqual(len(builds), 1)
+        self.assertIn("-t lib/main_prod.dart", builds[0])
+
+    def test_marker_gate_runs_after_the_build_and_decides_by_the_matrix(self):
+        self.assertIn("scripts/ci_check_pprof.sh out", self.wf)
+        i = self.wf.index("scripts/ci_check_pprof.sh out")
+        self.assertGreater(i, self.wf.index("flutter build apk --release"))
+        self.assertLess(i, self.wf.index("Upload artifact"))
+        window = self.wf[i - 400:i + 100]
+        self.assertIn('if [ "${PPROF}" = "true" ]; then WANT=yes; else WANT=no; fi', window)
+        self.assertIn("PPROF: ${{ matrix.pprof }}", window)
+
+    def test_core_flags_are_checked_twice_dry_run_before_the_build_and_the_real_log_after(self):
+        dry = self.wf.index("make -n android")
+        real = self.wf.index("make android TAGS=")
+        self.assertLess(self.wf.index("git apply ../hiddify-core-pixellnet.patch"), dry, "ворота — после патча")
+        self.assertLess(dry, real)
+        self.assertIn("ci_check_core_flags.sh ../make-android-dryrun.log", self.wf)
+        self.assertIn("ci_check_core_flags.sh ../make-android.log", self.wf)
+        self.assertLess(real, self.wf.index("ci_check_core_flags.sh ../make-android.log"))
+        # конвейер с tee: без pipefail падение make не заметили бы
+        build = self.wf[real - 200:real + 400]
+        self.assertIn("set -o pipefail", build)
+        self.assertIn("2>&1 | tee ../make-android.log", build)
+
+    def test_the_core_patch_removes_the_flags_and_adds_none(self):
+        patch = self._read("hiddify-core-pixellnet.patch")
+        self.assertTrue(patch.startswith("diff --git a/Makefile b/Makefile\n"), "часть для Makefile")
+        part = patch.split("diff --git a/v2/", 1)[0]
+        removed = [l for l in part.split("\n") if l.startswith("-") and not l.startswith("---")]
+        added = [l for l in part.split("\n") if l.startswith("+") and not l.startswith("+++")]
+        self.assertEqual(len(removed), 1)
+        self.assertIn("gomobile bind", removed[0])
+        self.assertIn('-gcflags "all=-N -l"', removed[0], "убирается ровно строка с -N -l")
+        code = [l for l in added if not l.startswith("+#")]
+        self.assertEqual(len(code), 1)
+        self.assertIn("gomobile bind", code[0])
+        self.assertNotIn("gcflags", code[0], "в новой команде -gcflags нет вовсе (оптимизации и инлайн — по умолчанию Go)")
+        for l in added:
+            self.assertNotIn("-gcflags", l)
+            self.assertNotIn("-N -l", l)
+        # вся остальная строка сборки та же: убран только кусок с флагами
+        self.assertEqual(code[0][1:], removed[0][1:].replace(' -gcflags "all=-N -l"', ""))
+
+    def test_smoke_workflow_runs_both_gate_self_tests(self):
+        smoke = self._read(".github", "workflows", "android-gradle-smoke.yml")
+        self.assertIn("bash scripts/test_ci_check_core_flags.sh", smoke)
+        self.assertIn("bash scripts/test_ci_check_pprof.sh", smoke)
+
+    def test_dart_pprof_tests_run_in_both_modes(self):
+        self.assertIn("flutter test test/core/model/environment_pprof_test.dart", self.wf)
+        self.assertIn("flutter test --dart-define=PIXELLNET_PPROF=true test/core/model/environment_pprof_test.dart", self.wf)
 
 
 class EntrypointTests(unittest.TestCase):

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """План сборок Android для .github/workflows/build-android.yml (T-027 / А2.5).
 
-Читает окружение (EVENT_NAME, REF, REF_NAME, INPUT_VARIANT, INPUT_SIDE_BY_SIDE),
+Читает окружение (EVENT_NAME, REF, REF_NAME, INPUT_VARIANT, INPUT_SIDE_BY_SIDE, INPUT_PPROF),
 файл .github/android-release-variant и android/pixellnet-identities.properties,
 печатает в stdout строки для $GITHUB_OUTPUT: `matrix=<json>`.
 Человеческая сводка — в stderr (и в шаг Summary).
@@ -13,6 +13,10 @@
   4. ветка feat/bridge-*, feat/app-*, feat/mig-* — ПАРА β: com.pixellnet.vpn.mig + com.pxllnet.app.mig.
   5. прочие feat/** (и dispatch с side_by_side) — как раньше: com.pixellnet.vpn.core5, «PIXELLNET β».
   6. остальное         — как раньше: com.pixellnet.vpn без суффикса, без выпуска.
+  7. pprof (T-027, 7в) — ТОЛЬКО ручной запуск со входом pprof=true: план по правилам выше, затем ОДНА сборка (новое приложение,
+                         а если его нет в плане — первая), пакет с суффиксом .prof, метка «… prof», без выпуска и без заливки.
+                         В сборку уходит --dart-define=PIXELLNET_PPROF=true (отладка ядра, pprof на 127.0.0.1:6060). Ветки, теги
+                         и RC этого входа не имеют и такой сборки не получают.
 """
 import json
 import os
@@ -25,6 +29,7 @@ VARIANT_FILE = os.path.join(ROOT, ".github", "android-release-variant")
 IDENTITIES_FILE = os.path.join(ROOT, "android", "pixellnet-identities.properties")
 PAIR_BRANCH = re.compile(r"^feat/(bridge|app|mig)(-|$)")
 KINDS = ("legacy", "bridge", "app")
+PPROF_SUFFIX = ".prof"  # пакет сборки для профиля ядра: com.pxllnet.app.prof — не путается ни с β (.mig), ни с рабочим
 
 
 def read_properties(path):
@@ -53,11 +58,15 @@ def read_variant_file(path=VARIANT_FILE):
     return cfg
 
 
-def entry(kind, suffix, release, publish, identities):
-    """Одна сборка. kind: legacy | bridge | app."""
+def entry(kind, suffix, release, publish, identities, pprof=False):
+    """Одна сборка. kind: legacy | bridge | app. pprof — сборка для профиля ядра (свой пакет и метка, без выпуска)."""
     mode = "app" if kind == "app" else "bridge"  # режим Gradle (pixellnetMode); legacy = bridge по умолчанию
     base_package = identities[mode + ".package"]
-    if kind == "legacy":
+    if pprof:
+        # Не путать с β: другой пакет (.prof) и другая метка. Выпуска и заливки у такой сборки нет, что бы ни просили.
+        suffix, release, publish = PPROF_SUFFIX, False, "hold"
+        label = ("PIXELLNET" if kind == "legacy" else identities[mode + ".label"]) + " prof"
+    elif kind == "legacy":
         # «как раньше»: метка PIXELLNET (в .core5 — «PIXELLNET β»); без явной метки Gradle поставил бы «PIXELLNET (старое)» моста
         label = "PIXELLNET β" if suffix else "PIXELLNET"
     else:
@@ -70,6 +79,8 @@ def entry(kind, suffix, release, publish, identities):
     else:
         ident = kind + (suffix.replace(".", "-") if suffix else "")
         artifact = "pixellnet-android-" + ident
+    if pprof:
+        artifact = "pixellnet-android-" + ident  # у профиля своё имя артефакта и у legacy: старые скрипты за ним не ходят
     return {
         "id": ident,
         "kind": kind,
@@ -85,10 +96,25 @@ def entry(kind, suffix, release, publish, identities):
         "expect_cert": mode,  # какой отпечаток ждём в APK: bridge = v2, app = v3
         "expect_package": base_package + suffix,
         "expect_label": expect_label,
+        # "true" — в сборку уходит --dart-define=PIXELLNET_PPROF=true; метку в libapp.so проверяет scripts/ci_check_pprof.sh
+        "pprof": "true" if pprof else "false",
     }
 
 
 def plan(env, variant_cfg, identities):
+    """План сборок. Вход pprof — только у ручного запуска (workflow_dispatch); в остальных случаях просить его нечем и нечего."""
+    want_pprof = (env.get("INPUT_PPROF") or "").strip().lower() == "true"
+    if want_pprof and env.get("EVENT_NAME", "") != "workflow_dispatch":
+        raise SystemExit("INPUT_PPROF=true допустим только у ручного запуска (workflow_dispatch), а событие — %r" % env.get("EVENT_NAME", ""))
+    items = plan_base(env, variant_cfg, identities)
+    if not want_pprof:
+        return items
+    # профиль ядра — одна сборка: ядро у моста и нового приложения одно и то же, две одинаковых по расходу ни к чему
+    keep = [i for i in items if i["kind"] == "app"] or items[:1]
+    return [entry(i["kind"], PPROF_SUFFIX, False, "hold", identities, pprof=True) for i in keep]
+
+
+def plan_base(env, variant_cfg, identities):
     event = env.get("EVENT_NAME", "")
     ref = env.get("REF", "")
     name = env.get("REF_NAME", "")
@@ -133,8 +159,8 @@ def main():
     lines = ["План сборки Android (%d):" % len(items)]
     for it in items:
         lines.append(
-            "  - %s: пакет %s, режим Gradle %s, суффикс '%s', выпуск=%s, публикация=%s, отпечаток=%s"
-            % (it["id"], it["expect_package"], it["mode"], it["suffix"], it["release"], it["publish"], it["expect_cert"])
+            "  - %s: пакет %s, режим Gradle %s, суффикс '%s', выпуск=%s, публикация=%s, отпечаток=%s, pprof=%s"
+            % (it["id"], it["expect_package"], it["mode"], it["suffix"], it["release"], it["publish"], it["expect_cert"], it["pprof"])
         )
     text = "\n".join(lines)
     sys.stderr.write(text + "\n")
