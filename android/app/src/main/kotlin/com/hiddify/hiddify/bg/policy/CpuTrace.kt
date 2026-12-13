@@ -17,6 +17,10 @@ import java.util.TimeZone
  * идёт ли опрос уведомления, время последнего включения экрана. Потоки читаются не чаще раза в 5 минут и только при
  * выключенном экране; пока экран включён, прибор молчит и ничего не читает.
  *
+ * Шаг 7в (тест 19 показал: тратит ядро, а от чего — не видно): в конец строки дописаны номера горячих потоков (`hot_tid`, `:main` —
+ * главный поток процесса), процессор главного потока (`main_cpu`) и байты туннеля за период (`tun_rx`, `tun_tx`, `tun_src`) —
+ * см. [TraceFormat.sample] и [TunTraffic]. Начало строки не менялось.
+ *
  * Чистый Kotlin, без android.*: часы, чтение `/proc` и файл подставляются. Склейка — `bg/CpuTraceRunner.kt`.
  */
 data class ThreadSample(val tid: Int, val name: String, val ticks: Long)
@@ -130,11 +134,20 @@ object TraceFormat {
 
     /**
      * `2026-12-08T03:15:02+0500 tick dt=300s cpu=1234ms(0.41%) thr=79 hot=Thread-5:812ms,DefaultDispatch:120ms net=3 if=2
-     * poll=0 idle=1 screen_on=2026-12-07T23:40:11+0500`
+     * poll=0 idle=1 screen_on=2026-12-07T23:40:11+0500 hot_tid=5701:812ms,5702:120ms:main main_cpu=120ms tun_rx=40960
+     * tun_tx=2048 tun_src=proc`
      *
      * `net` — сетевые события за период (вызовы монитора сети по умолчанию), `if` — из них дошедшие до ядра
      * (`updateDefaultInterface`), `poll=1` — идёт опрос уведомления, `idle=1` — телефон в Doze, `screen_on=?` — включение
      * экрана с момента запуска процесса не видели.
+     *
+     * Всё после `screen_on` — шаг 7в, дописано В КОНЕЦ: прежний разбор (`noch_test19.py` до 7в) читает начало строки и хвоста не
+     * замечает. Поля хвоста есть всегда, неизвестное — `?`:
+     *  - `hot_tid` — те же потоки и в том же порядке, что в `hot`, но с номером потока (`tid`): имён у потоков Go мало
+     *    (`Thread-N`, у части — имя процесса), по номеру их различить можно; `:main` — главный поток процесса (`tid == pid`);
+     *  - `main_cpu` — процессор главного потока за период (он может не попасть в пятёрку горячих);
+     *  - `tun_rx`, `tun_tx` — байты туннеля за период (приращение), `?` — приращения нет (первый отсчёт, другой источник);
+     *  - `tun_src` — откуда читали сейчас: `proc`, `sys`, `uid` (запасной, грубее) или `none`.
      */
     fun sample(
         kind: String,
@@ -150,12 +163,21 @@ object TraceFormat {
         idle: Boolean,
         lastScreenOnMs: Long,
         tz: TimeZone,
+        tun: TunDelta? = null,
+        tunSrc: String = TunTraffic.SRC_NONE,
+        mainTid: Int = -1,
+        mainCpuMs: Long? = null,
     ): String {
         val pct = if (dtMs > 0) String.format(Locale.ROOT, "%.2f%%", cpuMs * 100.0 / dtMs) else "n/a"
         val hotText = if (hot.isEmpty()) "-" else hot.joinToString(",") { "${safe(it.name)}:${it.deltaTicks * msPerTick}ms" }
+        val hotTid = if (hot.isEmpty()) "-" else hot.joinToString(",") {
+            "${it.tid}:${it.deltaTicks * msPerTick}ms" + if (mainTid > 0 && it.tid == mainTid) ":main" else ""
+        }
         val screenOn = if (lastScreenOnMs > 0) time(lastScreenOnMs, tz) else "?"
         return "${time(wallMs, tz)} $kind dt=${dtMs / 1000}s cpu=${cpuMs}ms($pct) thr=$threadCount hot=$hotText " +
-            "net=$net if=$iface poll=${if (polling) 1 else 0} idle=${if (idle) 1 else 0} screen_on=$screenOn"
+            "net=$net if=$iface poll=${if (polling) 1 else 0} idle=${if (idle) 1 else 0} screen_on=$screenOn " +
+            "hot_tid=$hotTid main_cpu=${if (mainCpuMs != null) "${mainCpuMs}ms" else "?"} " +
+            "tun_rx=${tun?.rx ?: "?"} tun_tx=${tun?.tx ?: "?"} tun_src=$tunSrc"
     }
 
     fun event(kind: String, wallMs: Long, text: String, tz: TimeZone): String = "${time(wallMs, tz)} $kind $text".trimEnd()
@@ -178,6 +200,10 @@ class CpuTraceSession(
     private val sink: (String) -> Unit,
     private val ticksPerSecond: Int = 100,
     private val timeZone: TimeZone = TimeZone.getDefault(),
+    /** Шаг 7в: байты туннеля на момент снимка (см. [TunTraffic]); `null` — не читается. */
+    private val readTun: () -> TunCounters? = { null },
+    /** Шаг 7в: номер главного потока процесса (`Process.myPid()`; у главного `tid == pid`); `-1` — неизвестен. */
+    private val mainTid: Int = -1,
 ) {
     private class Snapshot(
         val elapsedMs: Long,
@@ -185,6 +211,7 @@ class CpuTraceSession(
         val threads: Map<Int, ThreadSample>,
         val net: Long,
         val iface: Long,
+        val tun: TunCounters?,
     )
 
     private var base: Snapshot? = null
@@ -237,8 +264,19 @@ class CpuTraceSession(
         base = null
     }
 
-    private fun snapshot(): Snapshot =
-        Snapshot(elapsedMs(), processCpuMs(), readThreads(), netEvents(), ifaceUpdates())
+    private fun snapshot(): Snapshot {
+        // байты туннеля — тем же ходом, что и потоки, и так же редко (раз в 5 минут при выключенном экране); сбой чтения — «нет данных»
+        val tun = try { readTun() } catch (e: Exception) { null }
+        return Snapshot(elapsedMs(), processCpuMs(), readThreads(), netEvents(), ifaceUpdates(), tun)
+    }
+
+    /** Процессор главного потока за период, мс; `null` — главный поток не известен или не виден в одном из снимков. */
+    private fun mainCpuMs(from: Snapshot, to: Snapshot): Long? {
+        if (mainTid <= 0) return null
+        val a = from.threads[mainTid] ?: return null
+        val b = to.threads[mainTid] ?: return null
+        return ((b.ticks - a.ticks).coerceAtLeast(0)) * (1000L / ticksPerSecond.coerceAtLeast(1))
+    }
 
     private fun write(kind: String, from: Snapshot, to: Snapshot) {
         val line = TraceFormat.sample(
@@ -255,6 +293,10 @@ class CpuTraceSession(
             idle = isDeviceIdle(),
             lastScreenOnMs = lastScreenOnMs,
             tz = timeZone,
+            tun = TunTraffic.delta(from.tun, to.tun),
+            tunSrc = to.tun?.src ?: TunTraffic.SRC_NONE,
+            mainTid = mainTid,
+            mainCpuMs = mainCpuMs(from, to),
         )
         sink(line)
     }

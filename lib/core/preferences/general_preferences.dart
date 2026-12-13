@@ -10,6 +10,7 @@ import 'package:hiddify/core/utils/preferences_utils.dart';
 import 'package:hiddify/features/per_app_proxy/model/per_app_proxy_mode.dart';
 import 'package:hiddify/features/window/notifier/window_notifier.dart';
 import 'package:hiddify/utils/platform_utils.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart' show ProviderContainer;
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
 part 'general_preferences.g.dart';
@@ -163,12 +164,22 @@ abstract class Preferences {
   static final showRouteGeneralOptions = PreferencesNotifier.create<bool, bool>("show-route-general-options", true);
 }
 
+/// T-027, 7в: у сборки для профиля ядра (`Environment.pprof`) отладка ядра включена ВСЕГДА, как бы ни стояла сохранённая настройка:
+/// иначе ядро не откроет pprof на 127.0.0.1:6060. У обычной сборки не делает ничего (`pprofBuild` — параметр, чтобы тест
+/// проверил оба случая без пересборки).
+Future<void> enforceDebugModeForPprof(ProviderContainer container, {bool pprofBuild = Environment.pprof}) async {
+  if (!pprofBuild) return;
+  if (!container.read(debugModeNotifierProvider)) {
+    await container.read(debugModeNotifierProvider.notifier).update(true);
+  }
+}
+
 @Riverpod(keepAlive: true)
 class DebugModeNotifier extends _$DebugModeNotifier {
   late final _pref = PreferencesEntry(
     preferences: ref.watch(sharedPreferencesProvider).requireValue,
     key: "debug_mode",
-    defaultValue: ref.read(environmentProvider) == Environment.dev,
+    defaultValue: Environment.debugModeDefault(ref.read(environmentProvider)),
   );
 
   @override

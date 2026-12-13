@@ -146,9 +146,65 @@ class CpuTraceTest {
         )
         assertEquals(
             "2023-11-14T22:13:20+0000 tick dt=300s cpu=1234ms(0.41%) thr=79 hot=Thread-5:810ms,Default_Dispatch:120ms " +
-                "net=3 if=2 poll=0 idle=1 screen_on=2023-11-14T19:26:40+0000",
+                "net=3 if=2 poll=0 idle=1 screen_on=2023-11-14T19:26:40+0000 " +
+                "hot_tid=1:810ms,2:120ms main_cpu=? tun_rx=? tun_tx=? tun_src=none",
             line,
         )
+    }
+
+    // ------------------------------------------------------------ шаг 7в: хвост строки (потоки по номерам, главный поток, байты туннеля)
+
+    private val oldFormat = Regex(
+        """^(\S+) tick dt=(\d+)s cpu=(\d+)ms\(([\d.]+|n/a)%?\) thr=(\d+) hot=(\S+) net=(\S*) if=(\S*) poll=(\d) idle=(\d) screen_on=(\S+)""",
+    )
+
+    @Test
+    fun `the new fields are only at the end - the start of the line is what the old parser reads`() {
+        val line = TraceFormat.sample(
+            kind = "tick", wallMs = 1_700_000_000_000L, dtMs = 300_000, cpuMs = 1_234, threadCount = 79,
+            hot = listOf(HotThread(10, "Thread-5", 81)), msPerTick = 10, net = 3, iface = 2, polling = false, idle = true,
+            lastScreenOnMs = 0L, tz = utc, tun = TunDelta(40_960, 2_048, "proc"), tunSrc = "proc", mainTid = 10, mainCpuMs = 810,
+        )
+        val m = oldFormat.find(line)
+        assertNotNull(m, "прежний разбор должен читать начало строки: $line")
+        assertEquals("Thread-5:810ms", m!!.groupValues[6])
+        assertEquals("?", m.groupValues[11])
+        // всё новое — после screen_on и в одном порядке
+        val tail = line.substringAfter(" screen_on=?")
+        assertEquals(" hot_tid=10:810ms:main main_cpu=810ms tun_rx=40960 tun_tx=2048 tun_src=proc", tail)
+    }
+
+    @Test
+    fun `hot thread ids go in the same order as the names, only the thread with tid equal to pid is marked main`() {
+        // у потоков Go одинаковые имена (имя процесса): по имени главный не отличить, по номеру — да
+        val hot = listOf(HotThread(200, "pxllnet.app.mig", 90), HotThread(100, "pxllnet.app.mig", 40), HotThread(300, "Thread-7", 10))
+        val line = TraceFormat.sample("tick", 0L, 300_000, 1_400, 40, hot, 10, 0, 0, false, false, 0L, utc, mainTid = 100)
+        assertTrue(line.contains(" hot=pxllnet.app.mig:900ms,pxllnet.app.mig:400ms,Thread-7:100ms "), line)
+        assertTrue(line.contains(" hot_tid=200:900ms,100:400ms:main,300:100ms "), line)
+    }
+
+    @Test
+    fun `an unknown main thread marks nothing as main`() {
+        val line = TraceFormat.sample("tick", 0L, 300_000, 100, 4, listOf(HotThread(1, "a", 5)), 10, 0, 0, false, false, 0L, utc)
+        assertTrue(line.contains(" hot_tid=1:50ms main_cpu=? "), line)
+        assertFalse(line.contains(":main"), line)
+        // pid 0 и меньше — тоже «неизвестен», а не совпадение с потоком номер 0
+        val zero = TraceFormat.sample("tick", 0L, 300_000, 100, 4, listOf(HotThread(0, "a", 5)), 10, 0, 0, false, false, 0L, utc, mainTid = 0)
+        assertFalse(zero.contains(":main"), zero)
+    }
+
+    @Test
+    fun `no hot threads - a dash in both lists, the tail is still complete`() {
+        val line = TraceFormat.sample("end", 0L, 0L, 0L, 5, emptyList(), 10, 0, 0, false, false, 0L, utc)
+        assertTrue(line.endsWith(" hot_tid=- main_cpu=? tun_rx=? tun_tx=? tun_src=none"), line)
+    }
+
+    @Test
+    fun `a full line with five hot threads stays far below the ring line limit`() {
+        val hot = (1..5).map { HotThread(20_000 + it, "pxllnet.app.mig", 100_000L) }
+        val line = TraceFormat.sample("tick", 1_700_000_000_000L, 300_000, 999_999_999, 999, hot, 10, Long.MAX_VALUE, Long.MAX_VALUE, true, true, 1_699_990_000_000L, utc,
+            tun = TunDelta(Long.MAX_VALUE, Long.MAX_VALUE, "proc"), tunSrc = "proc", mainTid = 20_001, mainCpuMs = Long.MAX_VALUE)
+        assertTrue(line.toByteArray().size < RingLog.MAX_LINE_BYTES / 2, "${line.length} знаков")
     }
 
     @Test
@@ -169,10 +225,13 @@ class CpuTraceTest {
         }
     }
 
-    private class Rig(val tz: TimeZone) {
+    private class Rig(val tz: TimeZone, mainTid: Int = -1) {
         val clock = Clock()
         val lines = mutableListOf<String>()
         var threadReads = 0
+        var tunReads = 0
+        var tun: TunCounters? = null
+        var tunFails = false
         var threads: Map<Int, ThreadSample> = mapOf(1 to ThreadSample(1, "main", 100), 2 to ThreadSample(2, "Thread-5", 100))
         var net = 0L
         var iface = 0L
@@ -189,6 +248,8 @@ class CpuTraceTest {
             isDeviceIdle = { idle },
             sink = { lines.add(it) },
             timeZone = tz,
+            readTun = { tunReads++; if (tunFails) throw IllegalStateException("closed") else tun },
+            mainTid = mainTid,
         )
     }
 
@@ -225,6 +286,108 @@ class CpuTraceTest {
         assertEquals(3, r.threadReads, "ровно одно чтение потоков на ход, не больше")
         assertTrue(r.lines[0].contains(" tick dt=300s cpu=600ms(0.20%) thr=2 hot=Thread-5:500ms,main:100ms net=3 if=2 poll=0 idle=0 screen_on=?"), r.lines[0])
         assertTrue(r.lines[1].contains(" tick dt=300s cpu=60ms(0.02%) thr=2 hot=main:10ms net=0 if=0"), r.lines[1])
+    }
+
+    @Test
+    fun `a tick carries the tunnel bytes of that period only, with the source they were read from`() {
+        val r = Rig(utc)
+        r.tun = TunCounters(1_000, 500, "proc")
+        r.session.screenOff()
+        r.clock.advance(300_000, 100)
+        r.tun = TunCounters(1_000 + 4_096, 500 + 1_024, "proc")
+        r.session.tick()
+        r.clock.advance(300_000, 100)
+        r.tun = TunCounters(1_000 + 4_096 + 10, 500 + 1_024 + 20, "proc")
+        r.session.tick()
+        assertTrue(r.lines[0].endsWith(" tun_rx=4096 tun_tx=1024 tun_src=proc"), r.lines[0])
+        assertTrue(r.lines[1].endsWith(" tun_rx=10 tun_tx=20 tun_src=proc"), r.lines[1])
+    }
+
+    @Test
+    fun `no tunnel counters at all is written as question marks and none, the line is still written`() {
+        val r = Rig(utc)
+        r.session.screenOff()
+        r.clock.advance(300_000, 100)
+        assertTrue(r.session.tick())
+        assertTrue(r.lines[0].endsWith(" tun_rx=? tun_tx=? tun_src=none"), r.lines[0])
+    }
+
+    @Test
+    fun `a failing reader of tunnel bytes does not stop the trace`() {
+        val r = Rig(utc)
+        r.tunFails = true
+        r.session.screenOff()
+        r.clock.advance(300_000, 100)
+        assertTrue(r.session.tick())
+        assertEquals(1, r.lines.size)
+        assertTrue(r.lines[0].endsWith(" tun_rx=? tun_tx=? tun_src=none"), r.lines[0])
+    }
+
+    @Test
+    fun `when the source changes between the two readings no difference is made up`() {
+        val r = Rig(utc)
+        r.tun = TunCounters(5_000, 5_000, "proc")
+        r.session.screenOff()
+        r.clock.advance(300_000, 100)
+        r.tun = TunCounters(9_000_000, 9_000_000, "uid") // /proc/net/dev закрылся, взяли байты своего uid
+        r.session.tick()
+        assertTrue(r.lines[0].endsWith(" tun_rx=? tun_tx=? tun_src=uid"), r.lines[0])
+        // следующий период — оба отсчёта уже из одного источника
+        r.clock.advance(300_000, 100)
+        r.tun = TunCounters(9_000_100, 9_000_200, "uid")
+        r.session.tick()
+        assertTrue(r.lines[1].endsWith(" tun_rx=100 tun_tx=200 tun_src=uid"), r.lines[1])
+    }
+
+    @Test
+    fun `tunnel bytes are read once per snapshot - never while the screen is on`() {
+        val r = Rig(utc)
+        r.tun = TunCounters(1, 1, "proc")
+        r.session.serviceStarted("pid=1")
+        r.session.screenOn()
+        repeat(5) { r.clock.advance(300_000, 100); r.session.tick() }
+        assertEquals(0, r.tunReads, "при включённом экране байты не читаем")
+        r.session.screenOff()
+        assertEquals(1, r.tunReads, "база — одно чтение")
+        repeat(3) { r.clock.advance(300_000, 100); r.session.tick() }
+        assertEquals(4, r.tunReads, "на каждом ходу — ровно одно чтение")
+    }
+
+    @Test
+    fun `the main thread is marked by pid and its own cpu is written even when it is not among the hot ones`() {
+        val r = Rig(utc, mainTid = 100)
+        // главный поток 100 и поток Go 200 с тем же именем процесса; ещё четыре потока погорячее
+        r.threads = mapOf(100 to ThreadSample(100, "pxllnet.app.mig", 1000), 200 to ThreadSample(200, "pxllnet.app.mig", 1000)) +
+            (1..4).associate { 300 + it to ThreadSample(300 + it, "Thread-$it", 0) }
+        r.session.screenOff()
+        r.clock.advance(300_000, 900)
+        r.threads = mapOf(100 to ThreadSample(100, "pxllnet.app.mig", 1012), 200 to ThreadSample(200, "pxllnet.app.mig", 1080)) +
+            (1..4).associate { 300 + it to ThreadSample(300 + it, "Thread-$it", 50L + it) }
+        r.session.tick()
+        val l = r.lines[0]
+        // пятёрка: 200 (80 тиков), 304 (54), 303 (53), 302 (52), 301 (51); главный (12 тиков) в неё не вошёл
+        assertTrue(l.contains(" hot_tid=200:800ms,304:540ms,303:530ms,302:520ms,301:510ms "), l)
+        assertFalse(l.contains(":main"), "главного в пятёрке нет — пометки нет: $l")
+        assertTrue(l.contains(" main_cpu=120ms "), l)
+    }
+
+    @Test
+    fun `the main thread inside the hot five carries the main mark and the cpu figure`() {
+        val r = Rig(utc, mainTid = 1)
+        r.session.screenOff()
+        r.clock.advance(300_000, 600)
+        r.threads = mapOf(1 to ThreadSample(1, "main", 130), 2 to ThreadSample(2, "Thread-5", 150))
+        r.session.tick()
+        assertTrue(r.lines[0].contains(" hot_tid=2:500ms,1:300ms:main main_cpu=300ms "), r.lines[0])
+    }
+
+    @Test
+    fun `a main thread that is not visible in a snapshot gives a question mark, not a made-up number`() {
+        val r = Rig(utc, mainTid = 999)
+        r.session.screenOff()
+        r.clock.advance(300_000, 10)
+        r.session.tick()
+        assertTrue(r.lines[0].contains(" main_cpu=? "), r.lines[0])
     }
 
     @Test
@@ -337,6 +500,23 @@ class CpuTraceTest {
         assertTrue(runner.contains("Process.getElapsedCpuTime()"))
         assertTrue(runner.contains("runCatching { s.tick() }"))
         assertTrue(runner.contains("runCatching { session?.screenOn() }"))
+    }
+
+    @Test
+    fun `runner - tunnel bytes come from proc, then sysfs, then the own uid, and the main thread is the pid`() {
+        val create = runner.substringAfter("private fun createSession(): CpuTraceSession {").substringBefore("private fun readTun()")
+        assertTrue(create.contains("readTun = ::readTun"), create)
+        assertTrue(create.contains("mainTid = Process.myPid()"), "у главного потока tid == pid: $create")
+        val read = runner.substringAfter("private fun readTun(): TunCounters? = TunTraffic.read(").substringBefore("private fun readTextOrNull")
+        val proc = read.indexOf("""readTextOrNull("/proc/net/dev")""")
+        val sys = read.indexOf("""File("/sys/class/net").list()""")
+        val uid = read.indexOf("TrafficStats.getUidRxBytes(uid)")
+        assertTrue(proc in 0 until sys && sys in 0 until uid, "порядок: proc, sys, uid (proc=$proc, sys=$sys, uid=$uid)")
+        assertTrue(read.contains("TrafficStats.getUidTxBytes(uid)") && read.contains("val uid = Process.myUid()"), read)
+        assertTrue(read.contains("TunTraffic.fromUid("), "«не поддерживается» (-1) отсекает fromUid: $read")
+        // закрытый файл — «не могу», а не падение службы
+        val file = runner.substringAfter("private fun readTextOrNull(")
+        assertTrue(file.contains("File(path).readText()") && file.contains("catch (e: Exception)") && file.contains("null"), file)
     }
 
     @Test

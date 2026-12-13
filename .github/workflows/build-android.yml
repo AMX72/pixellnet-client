@@ -34,6 +34,15 @@ on:
           - bridge
           - app
           - pair
+      # T-027, 7в: сборка для профиля ядра. Только ручной запуск; по умолчанию выключено. Одна сборка (новое приложение, а если его нет
+      # в плане — первая), пакет с суффиксом .prof (не путать с β .mig), метка «… prof», без выпуска и без заливки на сервер.
+      # В неё уходит --dart-define=PIXELLNET_PPROF=true: отладка ядра включена, ядро открывает pprof на 127.0.0.1:6060 (снять профиль —
+      # docs/app2/dokazatelstva/T-027_cpu-v-fone.md, раздел 7). Показатели расхода у неё НЕ как у обычной β: для поиска, не для цифр.
+      pprof:
+        description: 'pprof-сборка для профиля ядра: пакет .prof, отладка ядра включена, порт 6060 (не для людей, без выпуска)'
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: build-android-${{ github.ref }}
@@ -77,6 +86,7 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           INPUT_VARIANT: ${{ inputs.variant }}
           INPUT_SIDE_BY_SIDE: ${{ inputs.side_by_side }}
+          INPUT_PPROF: ${{ inputs.pprof }}
         run: python3 scripts/ci_plan_android.py >> "$GITHUB_OUTPUT"
 
   build:
@@ -188,6 +198,13 @@ jobs:
       - name: Core gRPC secret tests (window side) - gate
         run: flutter test test/hiddifycore
 
+      # T-027, 7в: сборка для профиля ядра. Без определения PIXELLNET_PPROF отладка ядра по умолчанию выключена (prod) и метки нет;
+      # с ним — включена, метка есть. Тест гоняем в обоих режимах: так видно, что определение вообще что-то меняет.
+      - name: pprof build tests (off by default, on with the define) - gate
+        run: |
+          flutter test test/core/model/environment_pprof_test.dart
+          flutter test --dart-define=PIXELLNET_PPROF=true test/core/model/environment_pprof_test.dart
+
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
@@ -215,6 +232,17 @@ jobs:
           git apply ../hiddify-core-pixellnet.patch
           echo "--- patched builder.go lines ---"
           grep -A2 "PIXELLNET RU-bypass" v2/config/builder.go | head -10
+
+      # T-027, 7в: ядро Android собирается С оптимизациями Go. Upstream (1bb0dcd «add debug symbol») собирал цель `make android` с
+      # -gcflags "all=-N -l" (без оптимизаций и инлайна); наш патч (часть для Makefile) их убирает. Ворота ДО долгой сборки: итоговая
+      # команда, как её выполнит make (`make -n`), не содержит -N и -l; проверка не пустая (без строки gomobile bind — отказ).
+      # После сборки та же проверка идёт по настоящему журналу make (шаг «Build hiddify-core Android AAR»).
+      - name: Core build flags gate (no -N -l in make android, dry run) - gate
+        working-directory: hiddify-core
+        run: |
+          set -o pipefail
+          make -n android TAGS="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_grpc,with_awg,tfogo_checklinkname0,with_conntrack" | tee ../make-android-dryrun.log
+          bash ../scripts/ci_check_core_flags.sh ../make-android-dryrun.log
 
       # T-027 Б-1: пароль и урезанный список команд у внутреннего входа ядра (gRPC) на Android — v2/grpcguard из патча.
       # Ворота до сборки AAR: без пароля и с чужим паролем — Unauthenticated; запрещённая команда — PermissionDenied;
@@ -251,7 +279,10 @@ jobs:
           # Override TAGS: strip with_naive_outbound to avoid cronet-go relocation 315
           # (pre-compiled libcronet.a incompatible with Go 1.25 linker on Android).
           # Naive outbound не используется в наших каналах — безопасно выключить.
-          make android TAGS="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_grpc,with_awg,tfogo_checklinkname0,with_conntrack"
+          # T-027, 7в: журнал make сохраняем (make печатает строку рецепта до запуска) и проверяем, что в настоящей команде нет -N и -l
+          set -o pipefail
+          make android TAGS="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_grpc,with_awg,tfogo_checklinkname0,with_conntrack" 2>&1 | tee ../make-android.log
+          bash ../scripts/ci_check_core_flags.sh ../make-android.log
           ls -la bin/
           mkdir -p ../android/app/libs
           cp bin/hiddify-core.aar ../android/app/libs/libbox.aar
@@ -286,6 +317,7 @@ jobs:
           ANDROID_V3_KEY_PASSWORD: ${{ matrix.kind == 'app' && secrets.ANDROID_V3_KEY_PASSWORD || '' }}
           MODE: ${{ matrix.mode }}
           ID_SUFFIX: ${{ matrix.suffix }}
+          PPROF: ${{ matrix.pprof }}
           APP_LABEL: ${{ matrix.label }}
           ASSET_PREFIX: ${{ matrix.asset_prefix }}
           VERSION: ${{ steps.ver.outputs.version }}
@@ -297,6 +329,10 @@ jobs:
           fi
           if [ -n "${APP_LABEL}" ]; then
             EXTRA+=("--android-project-arg=pixellnetLabel=${APP_LABEL}")
+          fi
+          # T-027, 7в: определение для pprof-сборки — ТОЛЬКО здесь и только когда план её просил (вход pprof у ручного запуска)
+          if [ "${PPROF}" = "true" ]; then
+            EXTRA+=("--dart-define=PIXELLNET_PPROF=true")
           fi
           echo "Build: mode=${MODE} suffix='${ID_SUFFIX}' label='${APP_LABEL}' version=${VERSION} versionCode=${RUN_NUMBER}"
           flutter build apk --release \
@@ -316,6 +352,16 @@ jobs:
       # ядро открывает pprof на 127.0.0.1:6060, отладка включена по умолчанию, в номере версии «dev». Смотрим в сам libapp.so.
       - name: Check entrypoint is lib/main_prod.dart (prod, not dev)
         run: bash scripts/ci_check_entrypoint.sh out main_prod
+
+      # T-027, 7в: pprof-сборка — только по просьбе и только такая. Метка лежит в libapp.so, если в сборку ушло PIXELLNET_PPROF=true
+      # (Environment.pprofMarker): у pprof-сборки она ОБЯЗАНА быть (иначе проверка пустая), у любой другой — её НЕТ (тег, RC, ветка,
+      # обычный ручной запуск): отладка ядра и порт 6060 людям не достаются.
+      - name: Check pprof marker (only in the profiling build) - gate
+        env:
+          PPROF: ${{ matrix.pprof }}
+        run: |
+          if [ "${PPROF}" = "true" ]; then WANT=yes; else WANT=no; fi
+          bash scripts/ci_check_pprof.sh out "$WANT"
 
       # Подпись, пакет и метка готовых APK — до заливки в артефакты и релиз.
       - name: Verify APK (signature, package, label)
