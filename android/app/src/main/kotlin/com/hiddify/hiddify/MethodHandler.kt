@@ -17,6 +17,7 @@ import com.hiddify.hiddify.bg.GrpcSecret
 import com.hiddify.hiddify.bg.GrpcSecretNames
 import com.hiddify.hiddify.bg.policy.ChannelOutcome
 import com.hiddify.hiddify.bg.policy.ReplySink
+import com.hiddify.hiddify.bg.policy.ServiceSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
@@ -138,7 +139,7 @@ class MethodHandler(private val scope: CoroutineScope) : FlutterPlugin,
 //                        }
                         Settings.startCoreAfterStartingService = false
 
-                        mainActivity.startService()
+                        mainActivity.startService(ServiceSource.DART_START)
                         true
                     }.deliverOnMain(result)
                 }
@@ -153,7 +154,7 @@ class MethodHandler(private val scope: CoroutineScope) : FlutterPlugin,
                             Log.w(TAG, "service is not running")
                             //    return@launch success(true)
                         }
-                        BoxService.stop()
+                        BoxService.stop(ServiceSource.DART_STOP)
                         true
                     }.deliverOnMain(result)
                 }

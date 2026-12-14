@@ -3,6 +3,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 
 import android.content.Intent
+import com.hiddify.hiddify.bg.policy.ServiceSource
 import com.hiddify.hiddify.MainActivity
 import com.hiddify.hiddify.Settings
 import kotlinx.coroutines.DelicateCoroutinesApi
@@ -25,7 +26,7 @@ class BootReceiver : BroadcastReceiver() {
             if (Settings.startedByUser) {
                 withContext(Dispatchers.Main) {
                     Settings.startCoreAfterStartingService=true //H
-                    BoxService.start()
+                    BoxService.start(ServiceSource.BOOT)
                 }
             }
         }

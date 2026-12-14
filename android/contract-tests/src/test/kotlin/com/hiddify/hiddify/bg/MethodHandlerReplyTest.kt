@@ -99,8 +99,8 @@ class MethodHandlerReplyTest {
         }
         assertEquals(1, count(setup, """Mobile\.setup\("""), "Mobile.setup( в ветке один раз")
         // у Start сбой startService() — тоже внутри
-        assertTrue(branch("Start").substringAfter("""ChannelOutcome.of("start_failed") {""").substringBefore("}.deliverOnMain(result)").contains("mainActivity.startService()"))
-        assertTrue(branch("Stop").substringAfter("""ChannelOutcome.of("stop_failed") {""").substringBefore("}.deliverOnMain(result)").contains("BoxService.stop()"))
+        assertTrue(branch("Start").substringAfter("""ChannelOutcome.of("start_failed") {""").substringBefore("}.deliverOnMain(result)").contains("mainActivity.startService(ServiceSource.DART_START)"))
+        assertTrue(branch("Stop").substringAfter("""ChannelOutcome.of("stop_failed") {""").substringBefore("}.deliverOnMain(result)").contains("BoxService.stop(ServiceSource.DART_STOP)"))
     }
 
     @Test
