@@ -49,16 +49,35 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
 
   late LastStream<CoreStatus> _status;
 
+  /// Сколько ждём, пока человек ответит на системное окно перед запуском службы (разрешение «Запрос на подключение», уведомления на
+  /// Android 13+), — см. [_waitForPersonsAnswer]. Обычное ожидание старта службы (20 × 200 мс + 10 × 200 мс на порт ≈ 6 с) ответа человека
+  /// не ждёт: первое «Подключить» на свежей установке срывалось «Непредвиденный сбой: startService - starting background core...»,
+  /// а служба поднималась уже после ответа и без ядра (сборка 0.1.107-2, POCO: окно открыто ≈ 13 с).
+  static const defaultDialogPatience = Duration(minutes: 2);
+
   /// Для тестов (test/hiddifycore/core_front_order_test.dart): [isAndroid] подменяет платформу, [frontPort] и [backPort] — порты
   /// фальшивых серверов. Приложение зовёт `CoreInterfaceMobile()` без параметров (core_interface_wrapper.dart).
-  CoreInterfaceMobile({bool? isAndroid, int? frontPort, int? backPort})
-    : _isAndroid = isAndroid ?? Platform.isAndroid,
-      _frontPortOverride = frontPort,
-      _backPortOverride = backPort;
+  /// [dialogPatience], [startWaitTries], [portWaitTries] — сроки ожиданий запуска; в тестах секунды заменены на миллисекунды.
+  CoreInterfaceMobile({
+    bool? isAndroid,
+    int? frontPort,
+    int? backPort,
+    Duration dialogPatience = defaultDialogPatience,
+    int startWaitTries = 20,
+    int portWaitTries = 10,
+  }) : _isAndroid = isAndroid ?? Platform.isAndroid,
+       _frontPortOverride = frontPort,
+       _backPortOverride = backPort,
+       _dialogPatience = dialogPatience,
+       _startWaitTries = startWaitTries,
+       _portWaitTries = portWaitTries;
 
   final bool _isAndroid;
   final int? _frontPortOverride;
   final int? _backPortOverride;
+  final Duration _dialogPatience;
+  final int _startWaitTries;
+  final int _portWaitTries;
   int get _backPort => _backPortOverride ?? portBack;
 
   // T-027, Б-1 (остаток Н-1): состояние службы связи по событию Kotlin (`service.status`; gRPC фона для этого не годится — в свободный
@@ -174,22 +193,29 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
     // if (!await waitUntilPort(portBack, false, stop)) return const CoreStatus.stopped(alert: CoreAlert.createService);
     if (!await stop()) return const CoreStatus.stopped(alert: CoreAlert.createService);
     _status.clean();
-    await methodChannel.invokeMethod("start", {
+    // Ответ Kotlin: `true` — запуск службы запрошен; `false` — до запуска человек отвечает на системное окно (уведомления, «Запрос на
+    // подключение»), служба поднимется только после его ответа. Нет ответа (iOS отвечает `true`, старые сборки — без значения) — `true`.
+    final reply = await methodChannel.invokeMethod<bool>("start", {
       "path": path,
       "name": name,
       "grpcPort": _backPort,
       "startBg": true,
       "debug": _debug,
     });
+    final launched = reply ?? true;
 
     _isBgClientAvailable = true;
     loggy.info("Waiting for starting core");
+    if (!launched) {
+      final answer = await _waitForPersonsAnswer();
+      if (answer != null) return answer;
+    }
     // T-027, Б-1 (мелочи #228): `break` внутри `switch` выходит только из `switch`, а не из цикла, поэтому после `Started` (Kotlin дал его
     // за 0,07 с) цикл всё равно крутился до конца — 20 × 200 мс = лишние 4 с на каждое «Подключить». Выходим из цикла по метке.
     // Гонки это не открывает: дальше стоят настоящие проверки — порт фона открыт (`waitUntilPort`) и признак «служба запущена»
     // из того же потока состояния (`_waitServing`); «Подключение…» не ждёт ничего, кроме них.
     waitStarted:
-    for (var i = 0; i < 20; i++) {
+    for (var i = 0; i < _startWaitTries; i++) {
       try {
         final res = await _status.get(timeout: const Duration(seconds: 1));
 
@@ -212,7 +238,7 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
     }
     loggy.info("Waiting for starting core finished");
 
-    if (!await waitUntilPort(_backPort, true, null, maxTry: 10)) {
+    if (!await waitUntilPort(_backPort, true, null, maxTry: _portWaitTries)) {
       await stopMethodChannel();
       return const CoreStatus.stopped(alert: CoreAlert.startService, message: "starting background core...");
     }
@@ -224,6 +250,38 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
       return const CoreStatus.stopped(alert: CoreAlert.startService, message: "starting background core...");
     }
     return const CoreStarted();
+  }
+
+  /// Первое «Подключить»: Kotlin сказал, что до запуска службы человек отвечает на системное окно, — служба поднимется только после его
+  /// ответа, а это секунды (на POCO ≈ 13 с), не доли секунды. Раньше окно ждало те же ≈ 6 с, что и без вопроса, сдавалось с
+  /// «starting background core...», а служба вставала уже после «Разрешить» и без ядра: нет туннеля, второе «Подключить» работало.
+  ///
+  /// Ждём, пока служба сообщит `Started` (возвращаем `null` — дальше обычное ожидание, оно сразу видит `Started`) или придёт ошибка с
+  /// причиной — отказ в разрешении: её возвращаем как есть. Вышел срок [_dialogPatience] — тоже `null`: обычное ожидание закончится
+  /// тем же сбоем, что и раньше. Состояние читаем из `_status` каждый раз заново: окно по возврату (`setup()`) заменяет его на новый
+  /// поток, а возврат окна после системного окна — как раз этот случай.
+  Future<CoreStatus?> _waitForPersonsAnswer() async {
+    loggy.info("Waiting for the system dialog to be answered");
+    final end = DateTime.now().add(_dialogPatience);
+    while (DateTime.now().isBefore(end)) {
+      try {
+        final res = await _status.get(timeout: const Duration(seconds: 1));
+        switch (res) {
+          case CoreStarted():
+            loggy.info("The system dialog is answered, the service is up");
+            return null;
+          case CoreStopped():
+            if (res.alert != null) return res;
+          case CoreStopping():
+          case CoreStarting():
+        }
+      } on TimeoutException {
+        // событий пока нет — человек ещё думает
+      }
+      await Future.delayed(const Duration(milliseconds: 200));
+    }
+    loggy.warning("The system dialog was not answered in $_dialogPatience");
+    return null;
   }
 
   /// Ждёт, пока служба сообщит `Started` (до [maxTry] раз по 200 мс). Возвращает сразу, если признак уже есть.
