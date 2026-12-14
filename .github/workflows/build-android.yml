@@ -248,6 +248,8 @@ jobs:
       # Ворота до сборки AAR: без пароля и с чужим паролем — Unauthenticated; запрещённая команда — PermissionDenied;
       # путь вне configs/ в Parse, Start, Restart, ExportDiagnostics — отказ; пустой или короткий пароль — ядро не слушает порт;
       # каждая команда ядра (36 из 36) записана в таблицу; Windows (не Android) — без изменений.
+      # T-027 (14.12, P0 разбора CPU в фоне): в том же пакете — снимки горутин пишет один писатель на процесс, раз в 10 минут
+      # (настоящий Setup окна и службы много раз подряд; раньше каждый Setup добавлял ещё одного писателя).
       - name: Core gRPC guard tests (secret, allowed methods, paths) - gate
         working-directory: hiddify-core
         run: go test -count=1 -v -ldflags=-checklinkname=0 -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_grpc,with_awg,tfogo_checklinkname0,with_conntrack" ./v2/grpcguard/ ./v2/grpcguard/hcoretest/
