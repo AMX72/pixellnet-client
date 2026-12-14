@@ -329,6 +329,19 @@ class CoreFlagsAndPprofWorkflowTests(unittest.TestCase):
         self.assertIn("+\toptions.Experimental = &option.ExperimentalOptions{\n", patch)
         self.assertIn("+\t\toptions.Experimental.ClashAPI = &option.ClashAPIOptions{\n", patch)
 
+    def test_the_core_patch_keeps_the_service_platform_from_the_window(self):
+        # T-027 (14.12, находка 8.5/8.6): Setup окна (платформа nil) не затирает платформу службы; Close службы её отпускает.
+        # Тесты — в пакете hcoretest, который уже идёт в воротах «Core gRPC guard tests» до сборки AAR.
+        patch = self._read("hiddify-core-pixellnet.patch")
+        self.assertIn("diff --git a/v2/hcore/platform_ref.go", patch)
+        self.assertIn("diff --git a/v2/grpcguard/hcoretest/platform_test.go", patch)
+        self.assertIn("+\trememberPlatformLocked(params.Mode, platformInterface)\n", patch)
+        self.assertIn("+\treleasePlatform(mode)\n", patch)
+        # прежние безусловные присваивания в Setup ушли
+        self.assertNotIn("+\tstatic.globalPlatformInterface = platformInterface\n\ttcpConn", patch)
+        self.assertIn("-\tstatic.globalPlatformInterface = platformInterface\n", patch)
+        self.assertIn("./v2/grpcguard/ ./v2/grpcguard/hcoretest/", self.wf)
+
 
 class EntrypointTests(unittest.TestCase):
     def test_every_flutter_build_uses_main_prod(self):

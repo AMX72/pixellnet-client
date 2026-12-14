@@ -2205,6 +2205,230 @@ index 0000000..e9340dd
 +		t.Fatalf("the snapshot interval is %v, want at least 10 minutes", hcore.GoroutineSnapshotInterval)
 +	}
 +}
+diff --git a/v2/grpcguard/hcoretest/platform_test.go b/v2/grpcguard/hcoretest/platform_test.go
+new file mode 100644
+index 0000000..dea4995
+--- /dev/null
++++ b/v2/grpcguard/hcoretest/platform_test.go
+@@ -0,0 +1,205 @@
++package hcoretest
++
++// PIXELLNET T-027 (14.12.2026, finding 8.5/8.6 of the CPU analysis): the window's Setup (platform
++// nil) does not take the service's platform away from the core, and the platform goes with the
++// service's Close.
++//
++// On Android the process has the service's core (mode 4, the real platform) and the window's
++// (mode 3, platformInterface nil), and the window's Setup runs each time the window comes back.
++// Setup stored what it was given, so the window's nil replaced the service's platform; the next
++// start of the core (gRPC Start, Restart, HotReload: start.go reads static.globalPlatformInterface)
++// had no platform and the TUN inbound tried to open the tun device itself, which an app cannot do.
++//
++// The tests call the real Setup and Close, as the window and the service do, and read what start.go
++// would read (hcore.PlatformInUse).
++
++import (
++	"context"
++	"reflect"
++	"testing"
++	"time"
++
++	"github.com/hiddify/hiddify-core/v2/hcore"
++	"github.com/sagernet/sing-box/experimental/libbox"
++)
++
++// fakePlatform is the service's platform. Only what Setup calls is implemented: libbox.BaseContext
++// asks for LocalDNSTransport; a call to any other method (a nil embedded interface) fails the test.
++type fakePlatform struct {
++	libbox.PlatformInterface
++	name string
++}
++
++func (*fakePlatform) LocalDNSTransport() libbox.LocalDNSTransport { return nil }
++
++func setupWithPlatform(t *testing.T, wd string, mode hcore.SetupMode, secret string, platform libbox.PlatformInterface) {
++	t.Helper()
++	err := hcore.Setup(&hcore.SetupRequest{BasePath: wd, WorkingDir: wd, TempDir: wd, Listen: freeAddress(t), Mode: mode, Secret: secret}, platform)
++	if err != nil {
++		t.Fatalf("Setup of mode %v: %v", mode, err)
++	}
++	t.Cleanup(func() { hcore.CloseGrpcServer(mode) })
++}
++
++// closeMode is Mobile.close of a mode (hcore.Close); it must come back (it stops the core, there is none).
++func closeMode(t *testing.T, mode hcore.SetupMode) {
++	t.Helper()
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		hcore.Close(mode)
++	}()
++	select {
++	case <-done:
++	case <-time.After(20 * time.Second):
++		t.Fatalf("Close of mode %v did not come back", mode)
++	}
++}
++
++// ctxID is the identity of a context made by libbox.BaseContext (a pointer): two calls give two contexts.
++func ctxID(t *testing.T, ctx context.Context) uintptr {
++	t.Helper()
++	if ctx == nil {
++		t.Fatal("the base context is nil")
++	}
++	v := reflect.ValueOf(ctx)
++	if v.Kind() != reflect.Pointer {
++		t.Fatalf("the base context is a %v, not a pointer", v.Kind())
++	}
++	return v.Pointer()
++}
++
++// inUse is what the next start of the core is built from.
++func inUse(t *testing.T) (libbox.PlatformInterface, uintptr) {
++	t.Helper()
++	platform, ctx := hcore.PlatformInUse()
++	return platform, ctxID(t, ctx)
++}
++
++// releaseAll puts the process back to "no platform" for the next test: the service's Close.
++func releaseAll(t *testing.T) {
++	t.Helper()
++	t.Cleanup(func() {
++		closeMode(t, hcore.SetupMode_GRPC_BACKGROUND_INSECURE)
++		closeMode(t, hcore.SetupMode_GRPC_NORMAL_INSECURE)
++	})
++}
++
++// TestWindowSetupKeepsServicePlatform: the service's Setup with the platform, then the window's
++// Setup with none, once and each time the window comes back: the platform and the context stay.
++func TestWindowSetupKeepsServicePlatform(t *testing.T) {
++	android(t, true)
++	releaseAll(t)
++	wd := snapshotWorkingDir(t)
++	window, service := hcore.SetupMode_GRPC_NORMAL_INSECURE, hcore.SetupMode_GRPC_BACKGROUND_INSECURE
++	platform := &fakePlatform{name: "the service's"}
++
++	setupWithPlatform(t, wd, service, secret, platform)
++	got, ctx := inUse(t)
++	if got != libbox.PlatformInterface(platform) {
++		t.Fatalf("after the service's Setup the platform is %v, want the service's", got)
++	}
++
++	setupWithPlatform(t, wd, window, secret, nil)
++	if got, now := inUse(t); got != libbox.PlatformInterface(platform) || now != ctx {
++		t.Fatalf("after the window's first Setup: platform %v, context changed %v: the window took the service's platform away", got, now != ctx)
++	}
++	for i := 1; i <= 3; i++ {
++		hcore.CloseGrpcServer(window) // the window goes to the background
++		setupWithPlatform(t, wd, window, secret, nil)
++		if got, now := inUse(t); got != libbox.PlatformInterface(platform) || now != ctx {
++			t.Fatalf("after the window came back %d time(s): platform %v, context changed %v: the window took the service's platform away", i, got, now != ctx)
++		}
++	}
++}
++
++// TestWindowFirstThenService: the window's Setup comes first (no platform yet: nil is stored), then
++// the service's brings the platform, then the window comes back and the platform stays.
++func TestWindowFirstThenService(t *testing.T) {
++	android(t, true)
++	releaseAll(t)
++	wd := snapshotWorkingDir(t)
++	window, service := hcore.SetupMode_GRPC_NORMAL_INSECURE, hcore.SetupMode_GRPC_BACKGROUND_INSECURE
++	platform := &fakePlatform{name: "the service's"}
++
++	setupWithPlatform(t, wd, window, secret, nil)
++	if got, _ := inUse(t); got != nil {
++		t.Fatalf("the window's Setup alone left a platform: %v", got)
++	}
++	setupWithPlatform(t, wd, service, secret, platform)
++	if got, _ := inUse(t); got != libbox.PlatformInterface(platform) {
++		t.Fatalf("after the service's Setup the platform is %v, want the service's", got)
++	}
++	hcore.CloseGrpcServer(window)
++	setupWithPlatform(t, wd, window, secret, nil)
++	if got, _ := inUse(t); got != libbox.PlatformInterface(platform) {
++		t.Fatalf("after the window came back the platform is %v, want the service's", got)
++	}
++}
++
++// TestServiceCloseReleasesPlatform: the service's Close (Mobile.close(4)) lets go of the platform
++// and the context goes back to one without it; the window's Close does not; a new service's Setup
++// brings its new platform.
++func TestServiceCloseReleasesPlatform(t *testing.T) {
++	android(t, true)
++	releaseAll(t)
++	wd := snapshotWorkingDir(t)
++	window, service := hcore.SetupMode_GRPC_NORMAL_INSECURE, hcore.SetupMode_GRPC_BACKGROUND_INSECURE
++	first := &fakePlatform{name: "the first start"}
++	second := &fakePlatform{name: "the second start"}
++
++	setupWithPlatform(t, wd, service, secret, first)
++	setupWithPlatform(t, wd, window, secret, nil)
++	_, ctxWithPlatform := inUse(t)
++
++	closeMode(t, window) // the window's Close is not the service's: the platform stays
++	if got, now := inUse(t); got != libbox.PlatformInterface(first) || now != ctxWithPlatform {
++		t.Fatalf("the window's Close changed the platform: %v, context changed %v", got, now != ctxWithPlatform)
++	}
++
++	closeMode(t, service)
++	got, now := inUse(t)
++	if got != nil {
++		t.Fatalf("after the service's Close the core still holds the platform: %v", got)
++	}
++	if now == ctxWithPlatform {
++		t.Fatal("after the service's Close the base context is still the one made with the platform")
++	}
++
++	setupWithPlatform(t, wd, service, secret, second) // the connection starts again
++	if got, _ := inUse(t); got != libbox.PlatformInterface(second) {
++		t.Fatalf("after the new Setup of the service the platform is %v, want the new one", got)
++	}
++}
++
++// TestNoPlatformAtAllBehavesAsBefore: where the platform is always nil (the Windows app and the
++// desktop, here with the Android guard off as there) every Setup stores nil and builds the context
++// again, as it did before the change; Close with no platform changes nothing and does not fail.
++func TestNoPlatformAtAllBehavesAsBefore(t *testing.T) {
++	android(t, false)
++	releaseAll(t)
++	wd := snapshotWorkingDir(t)
++	window := hcore.SetupMode_GRPC_NORMAL_INSECURE
++
++	setupWithPlatform(t, wd, window, "", nil)
++	got, previous := inUse(t)
++	if got != nil {
++		t.Fatalf("a Setup with no platform left one: %v", got)
++	}
++	for i := 1; i <= 3; i++ {
++		hcore.CloseGrpcServer(window)
++		setupWithPlatform(t, wd, window, "", nil)
++		got, now := inUse(t)
++		if got != nil {
++			t.Fatalf("Setup %d with no platform left one: %v", i+1, got)
++		}
++		if now == previous {
++			t.Fatalf("Setup %d did not build the context again (it did, every Setup, before the change)", i+1)
++		}
++		previous = now
++	}
++	closeMode(t, window)
++	if got, _ := inUse(t); got != nil {
++		t.Fatalf("Close with no platform left one: %v", got)
++	}
++}
+diff --git a/v2/hcore/custom.go b/v2/hcore/custom.go
+index 1371fb3..cceaf3f 100644
+--- a/v2/hcore/custom.go
++++ b/v2/hcore/custom.go
+@@ -34,6 +34,8 @@ func Close(mode SetupMode) error {
+ 		Log(LogLevel_WARNING, LogType_CORE, "restoring the system proxy: ", proxyErr.Error())
+ 	}
+ 	CloseGrpcServer(mode)
++	// PIXELLNET T-027 (14.12): the mode that brought the platform is gone, the core lets go of it
++	releasePlatform(mode)
+ 
+ 	return err
+ }
 diff --git a/v2/hcore/diagnostics.go b/v2/hcore/diagnostics.go
 index 96e73d5..3a845f5 100644
 --- a/v2/hcore/diagnostics.go
@@ -2320,7 +2544,7 @@ index 96e73d5..3a845f5 100644
  }
  
 diff --git a/v2/hcore/grpc_server.go b/v2/hcore/grpc_server.go
-index bf34996..90a2376 100644
+index bf34996..d7b5084 100644
 --- a/v2/hcore/grpc_server.go
 +++ b/v2/hcore/grpc_server.go
 @@ -24,9 +24,11 @@ import (
@@ -2349,7 +2573,20 @@ index bf34996..90a2376 100644
  	if params.Debug {
  		go func() {
  			http.ListenAndServe("localhost:6060", nil)
-@@ -81,8 +90,8 @@ func Setup(params *SetupRequest, platformInterface libbox.PlatformInterface) err
+@@ -55,9 +64,10 @@ func Setup(params *SetupRequest, platformInterface libbox.PlatformInterface) err
+ 		Log(LogLevel_WARNING, LogType_CORE, "grpcServer already started")
+ 		return nil
+ 	}
+-	static.BaseContext = libbox.BaseContext(platformInterface)
++	// PIXELLNET T-027 (14.12): the window's Setup (no platform) must not take the service's platform
++	// away, see platform_ref.go
++	rememberPlatformLocked(params.Mode, platformInterface)
+ 	static.debug = params.Debug
+-	static.globalPlatformInterface = platformInterface
+ 	tcpConn := true // runtime.GOOS == "windows" // TODO add TVOS
+ 	libbox.Setup(
+ 		&libbox.SetupOptions{
+@@ -81,8 +91,8 @@ func Setup(params *SetupRequest, platformInterface libbox.PlatformInterface) err
  	sWorkingPath = params.WorkingDir
  	sSetupMode = params.Mode
  	cleanupLeftovers()
@@ -2360,7 +2597,7 @@ index bf34996..90a2376 100644
  	os.Chdir(sWorkingPath)
  	sTempPath = params.TempDir
  	sUserID = os.Getuid()
-@@ -115,7 +124,7 @@ func Setup(params *SetupRequest, platformInterface libbox.PlatformInterface) err
+@@ -115,7 +125,7 @@ func Setup(params *SetupRequest, platformInterface libbox.PlatformInterface) err
  		statusPropagationPort = int64(params.FlutterStatusPort)
  	// case SetupMode_GRPC_BACKGROUND_INSECURE:
  	default:
@@ -2369,7 +2606,7 @@ index bf34996..90a2376 100644
  		if err != nil {
  			return err
  		}
-@@ -190,8 +199,33 @@ var (
+@@ -190,8 +200,33 @@ var (
  	mu                                    = sync.Mutex{}
  )
  
@@ -2403,7 +2640,7 @@ index bf34996..90a2376 100644
  	// Validate the listen address
  	if !strings.Contains(listenAddressG, ":") {
  		return nil, fmt.Errorf("invalid listen address (no port): %s", listenAddressG)
-@@ -211,8 +245,12 @@ func StartGrpcServerByMode(listenAddressG string, mode SetupMode) (*grpc.Server,
+@@ -211,8 +246,12 @@ func StartGrpcServerByMode(listenAddressG string, mode SetupMode) (*grpc.Server,
  		return grpcServer[mode], nil
  	}
  
@@ -2418,6 +2655,73 @@ index bf34996..90a2376 100644
  	} else {
  		if err := loadServerCertificate(); err != nil {
  			return nil, err
+diff --git a/v2/hcore/platform_ref.go b/v2/hcore/platform_ref.go
+new file mode 100644
+index 0000000..d087231
+--- /dev/null
++++ b/v2/hcore/platform_ref.go
+@@ -0,0 +1,61 @@
++package hcore
++
++import (
++	"context"
++
++	"github.com/sagernet/sing-box/experimental/libbox"
++)
++
++// PIXELLNET T-027 (14.12.2026, the finding of the CPU analysis, 8.5 and 8.6): the platform the core
++// is started with is the SERVICE's, and the window must not take it away.
++//
++// On Android one process holds two cores' worth of Setup: the service's (mode 4, with the real
++// platform: it opens the TUN, protects the sockets) and the window's (mode 3, platformInterface nil:
++// it only listens for the window). The window's Setup runs each time the window comes back, and
++// Setup stored whatever it was given, so the window's nil replaced the service's platform in
++// static.globalPlatformInterface and static.BaseContext. A later start of the core (gRPC Start,
++// Restart, HotReload read them in start.go, restart.go, hotreload.go) then ran without a platform
++// and the TUN inbound tried to open the tun device itself ("configure tun interface: open tun:
++// permission denied"): the connection did not come up. The service's own Setup could not put the
++// platform back, it returns early while its server is up.
++//
++// So: a Setup without a platform does not replace a platform that is already set; the platform goes
++// away when the mode that brought it is closed (Close). Where the platform is always nil (Windows,
++// desktop) nothing changes: with nothing set, every Setup stores nil, as before.
++
++// platformMode is the mode whose Setup stored the platform now in static; guarded by mu, as Setup
++// and CloseGrpcServer are.
++var platformMode SetupMode
++
++// rememberPlatformLocked is Setup's store of the platform; mu must be held. A nil platform is
++// stored only when there is none yet (what the window's first Setup does, and every Setup on a
++// platform that has none), never over a real one.
++func rememberPlatformLocked(mode SetupMode, platformInterface libbox.PlatformInterface) {
++	if platformInterface == nil && static.globalPlatformInterface != nil {
++		return
++	}
++	static.BaseContext = libbox.BaseContext(platformInterface)
++	static.globalPlatformInterface = platformInterface
++	platformMode = mode
++}
++
++// releasePlatform is Close's: when the mode that brought the platform is closed (the service's
++// Mobile.close), the core does not keep a reference to a service that is gone. The context goes
++// back to the one with no platform in it, as for a core that was never given one.
++func releasePlatform(mode SetupMode) {
++	mu.Lock()
++	defer mu.Unlock()
++	if static.globalPlatformInterface == nil || platformMode != mode {
++		return
++	}
++	static.BaseContext = libbox.BaseContext(nil)
++	static.globalPlatformInterface = nil
++}
++
++// PlatformInUse is the platform and the base context the next start of the core is built from (what
++// start.go reads). For tests and diagnostics: it takes the Setup lock.
++func PlatformInUse() (libbox.PlatformInterface, context.Context) {
++	mu.Lock()
++	defer mu.Unlock()
++	return static.globalPlatformInterface, static.BaseContext
++}
 diff --git a/v2/hcore/proxy_info.go b/v2/hcore/proxy_info.go
 index debdb89..a2f65d0 100644
 --- a/v2/hcore/proxy_info.go
