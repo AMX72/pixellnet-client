@@ -26,6 +26,7 @@ import androidx.core.app.NotificationManagerCompat
 import com.google.gson.Gson
 import com.google.gson.annotations.SerializedName
 import com.hiddify.hiddify.Application.Companion.packageManager
+import com.hiddify.hiddify.bg.ServiceEventLog
 import com.hiddify.hiddify.migration.platform.ApkInspector
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
@@ -86,6 +87,8 @@ class PlatformSettingsHandler : FlutterPlugin, MethodChannel.MethodCallHandler, 
             BuildInfo("build_info"),
             // T-027: проверка скачанного APK до установки: пакет и подпись. target = "self" (обновлятор) | "peer" (мост → новое).
             VerifyApk("verify_apk"),
+            // П-0: последние записи «кто запускал и останавливал службу связи» (список строк) — для окна диагностики.
+            ServiceEvents("service_events"),
         }
 
         // MIUI: скрытая операция AppOps «Автозапуск» (видна как MIUIOP(10008)).
@@ -281,6 +284,10 @@ class PlatformSettingsHandler : FlutterPlugin, MethodChannel.MethodCallHandler, 
                     "sdk" to Build.VERSION.SDK_INT,
                 )
                 result.success(gson.toJson(info))
+            }
+
+            Trigger.ServiceEvents.method -> {
+                result.success(ServiceEventLog.lines())
             }
 
             Trigger.NetworkDiagnostics.method -> {

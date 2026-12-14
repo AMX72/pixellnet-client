@@ -27,6 +27,7 @@ import com.hiddify.hiddify.R
 import com.hiddify.hiddify.Settings
 import com.hiddify.hiddify.constant.Action
 import com.hiddify.hiddify.bg.policy.ScreenGatedPoll
+import com.hiddify.hiddify.bg.policy.ServiceSource
 import com.hiddify.hiddify.constant.Status
 //import com.hiddify.hiddify.utils.CommandClient
 import com.hiddify.core.libbox.Libbox
@@ -98,8 +99,9 @@ class ServiceNotification(private val status: MutableLiveData<Status>, private v
                                     0,
                                     Intent(Action.SERVICE_CLOSE).setPackage(
                                         Application.application.packageName
-                                    ),
-                                    flags
+                                    ).putExtra(ServiceSource.EXTRA, ServiceSource.NOTIFICATION),
+                                    // П-0: UPDATE_CURRENT, иначе система отдаёт уже созданное сообщение со старыми дополнениями
+                                    flags or PendingIntent.FLAG_UPDATE_CURRENT
                             )
                             ).build()
                     )

@@ -8,6 +8,7 @@ import android.provider.Settings
 import android.util.Log
 import com.hiddify.hiddify.BuildConfig
 import com.hiddify.hiddify.bg.BoxService
+import com.hiddify.hiddify.bg.policy.ServiceSource
 import com.hiddify.hiddify.migration.BridgeFiles
 import com.hiddify.hiddify.migration.BridgeMigrationBackend
 import com.hiddify.hiddify.migration.BridgeState
@@ -113,7 +114,7 @@ class AndroidFallbackSource(private val ctx: Context) : FallbackSource {
 /** Остановка связи: то же широковещательное сообщение, что у кнопки «Отключить» (BoxService.stop → служба закрывает ядро). */
 class ServiceCoreStopper : CoreStopper {
     override fun stopCore(): Boolean {
-        BoxService.stop()
+        BoxService.stop(ServiceSource.MIGRATION)
         return true
     }
 }

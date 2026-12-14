@@ -26,6 +26,8 @@ import com.hiddify.hiddify.constant.Action
 import com.hiddify.hiddify.constant.Alert
 import com.hiddify.hiddify.constant.Status
 import com.hiddify.hiddify.bg.policy.StartPolicy
+import com.hiddify.hiddify.bg.policy.ServiceEventRules
+import com.hiddify.hiddify.bg.policy.ServiceSource
 import com.hiddify.hiddify.bg.policy.SystemStartGuard
 import com.hiddify.hiddify.migration.platform.BridgeRuntime
 import com.hiddify.core.mobile.SetupOptions
@@ -98,25 +100,26 @@ class BoxService(
             return
         }
 
-        fun start() {
+        fun start(source: String) {
             // T-027: мост в режиме «надгробие» связь не поднимает (плитка, автозапуск после перезагрузки и т. п.)
             if (BridgeRuntime.isTombstone(Application.application)) {
                 Log.w(TAG, "start refused: the bridge is a tombstone")
+                ServiceEventLog.record(ServiceEventRules.TOMBSTONE_REFUSED, ServiceSource.normalize(source))
                 return
             }
             val intent = runBlocking {
                 withContext(Dispatchers.IO) {
-                    Intent(Application.application, Settings.serviceClass())
+                    Intent(Application.application, Settings.serviceClass()).putExtra(ServiceSource.EXTRA, ServiceSource.normalize(source))
                 }
             }
             ContextCompat.startForegroundService(Application.application, intent)
         }
 
-        fun stop() {
+        fun stop(source: String) {
             Application.application.sendBroadcast(
                     Intent(Action.SERVICE_CLOSE).setPackage(
                             Application.application.packageName
-                    )
+                    ).putExtra(ServiceSource.EXTRA, ServiceSource.normalize(source))
             )
         }
 
@@ -156,7 +159,7 @@ class BoxService(
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
                 Action.SERVICE_CLOSE -> {
-                    stopService()
+                    stopFrom(ServiceSource.normalize(intent.getStringExtra(ServiceSource.EXTRA)))
                 }
 
                 Action.LINK_STATE -> {
@@ -298,6 +301,7 @@ class BoxService(
      */
     private suspend fun giveUpStart(reason: String) {
         Log.w(TAG, "start given up: $reason")
+        ServiceEventLog.record(ServiceEventRules.STOP, ServiceSource.normalize(reason))
         Settings.recordSystemStartRefused(reason, System.currentTimeMillis())
         withContext(Dispatchers.Main) {
             if (receiverRegistered) {
@@ -376,6 +380,22 @@ class BoxService(
         }
     }
 
+    /**
+     * П-0: единственный вход в [stopService] — запись «кто остановил» делается ДО самой остановки (процесс может умереть на
+     * её середине). Службу, которая и так стоит, пишем как `stop_skip`: просьба пришла, делать нечего.
+     */
+    private fun stopFrom(source: String) {
+        ServiceEventLog.record(ServiceEventRules.forStop(status.value == Status.Stopped), source)
+        stopService()
+    }
+
+    /** П-0: кто запустил службу — по тому, что пришло в `onStartCommand` (правило — `ServiceSource.ofStart`). */
+    private fun sourceOf(intent: Intent?): String = ServiceSource.ofStart(
+        intentIsNull = intent == null,
+        isServiceInterface = intent?.action == VpnService.SERVICE_INTERFACE,
+        extra = intent?.getStringExtra(ServiceSource.EXTRA),
+    )
+
     private fun stopService() {
         if (status.value == Status.Stopped) return
         stopRequested = true
@@ -425,6 +445,7 @@ class BoxService(
     }
 
     private suspend fun stopAndAlert(type: Alert, message: String? = null) {
+        ServiceEventLog.record(ServiceEventRules.STOP, ServiceSource.forAlert(type.name))
         Settings.startedByUser = false
         stableResetJob?.cancel()
         cpuTrace.stop()
@@ -450,6 +471,7 @@ class BoxService(
         // и больше не просит перезапуска.
         if (BridgeRuntime.isTombstone(service)) {
             Log.w(TAG, "start refused: the bridge is a tombstone")
+            ServiceEventLog.record(ServiceEventRules.TOMBSTONE_REFUSED, sourceOf(intent))
             service.stopSelf()
             return Service.START_NOT_STICKY
         }
@@ -465,6 +487,7 @@ class BoxService(
             guard = startGuard,
             nowMs = System.currentTimeMillis(),
         )
+        ServiceEventLog.record(ServiceEventRules.forStart(decision.verdict), sourceOf(intent))
         if (!decision.proceed) {
             Log.w(TAG, "start not taken: ${decision.verdict}")
             if (decision.recordRefusal) {
@@ -522,13 +545,16 @@ class BoxService(
     }
 
     fun onDestroy() {
+        if (status.value != Status.Stopped) {
+            ServiceEventLog.record(ServiceEventRules.STOP, ServiceSource.DESTROYED)
+        }
         stableResetJob?.cancel()
         cpuTrace.stop()
         binder.close()
     }
 
     fun onRevoke() {
-        stopService()
+        stopFrom(ServiceSource.REVOKE)
     }
 
     internal fun sendNotification(notification: Notification) {

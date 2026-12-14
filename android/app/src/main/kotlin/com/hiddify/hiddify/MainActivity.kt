@@ -16,7 +16,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.lifecycleScope
 import com.hiddify.hiddify.bg.ServiceConnection
+import com.hiddify.hiddify.bg.ServiceEventLog
 import com.hiddify.hiddify.bg.ServiceNotification
+import com.hiddify.hiddify.bg.policy.ServiceEventRules
+import com.hiddify.hiddify.bg.policy.ServiceSource
 import com.hiddify.hiddify.constant.Alert
 import com.hiddify.hiddify.constant.ServiceMode
 import com.hiddify.hiddify.constant.Status
@@ -41,6 +44,11 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
     }
 
     private val connection = ServiceConnection(this, this)
+
+    // П-0: кто просил запуск (код из ServiceSource). Диалоги уведомлений и разрешения возвращаются в startService0 позже,
+    // поэтому источник ждёт в поле; он уходит службе дополнением к Intent и попадает в запись PXL-SVC.
+    @Volatile
+    private var startSource = ServiceSource.DART_START
 
     val logList = LinkedList<String>()
     var logCallback: ((Boolean) -> Unit)? = null
@@ -125,10 +133,12 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
     }
 
     @SuppressLint("NewApi")
-    fun startService() {
+    fun startService(source: String) {
+        startSource = source
         // T-027: «надгробие» — связь не запускаем, даже если Dart попросил
         if (BridgeRuntime.isTombstone(this)) {
             Log.w(TAG, "startService refused: the bridge is a tombstone")
+            ServiceEventLog.record(ServiceEventRules.TOMBSTONE_REFUSED, source)
             return
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !ServiceNotification.checkPermission() &&
@@ -151,7 +161,7 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
                     return@launch
                 }
             }
-            val intent = Intent(Application.application, Settings.serviceClass())
+            val intent = Intent(Application.application, Settings.serviceClass()).putExtra(ServiceSource.EXTRA, startSource)
             withContext(Dispatchers.Main) {
                 ContextCompat.startForegroundService(this@MainActivity, intent)
             }
@@ -199,6 +209,7 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
     //   1. Авто-recover: Flutter получил alert VpnPermissionRevoked → вызывает этот метод
     //   2. Ручной: кнопка "Переподключить" на HomePage
     fun requestVpnPermissionAndRetry() {
+        startSource = ServiceSource.DART_RECOVERY
         lifecycleScope.launch(Dispatchers.Main) {
             try {
                 val intent = VpnService.prepare(this@MainActivity)
@@ -262,7 +273,7 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
     ) {
         if (requestCode == NOTIFICATION_PERMISSION_REQUEST_CODE) {
             if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                startService()
+                startService(startSource)
             } else onServiceAlert(Alert.RequestNotificationPermission, null)
         }
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
@@ -271,10 +282,10 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == VPN_PERMISSION_REQUEST_CODE) {
-            if (resultCode == RESULT_OK) startService()
+            if (resultCode == RESULT_OK) startService(startSource)
             else onServiceAlert(Alert.RequestVPNPermission, null)
         } else if (requestCode == NOTIFICATION_PERMISSION_REQUEST_CODE) {
-            if (resultCode == RESULT_OK) startService()
+            if (resultCode == RESULT_OK) startService(startSource)
             else onServiceAlert(Alert.RequestNotificationPermission, null)
         }
     }

@@ -11,6 +11,7 @@ import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
 import com.hiddify.hiddify.bg.BoxService
 import com.hiddify.hiddify.bg.ServiceConnection
+import com.hiddify.hiddify.bg.policy.ServiceSource
 import com.hiddify.hiddify.constant.Status
 
 class ShortcutActivity : Activity(), ServiceConnection.Callback {
@@ -52,8 +53,8 @@ class ShortcutActivity : Activity(), ServiceConnection.Callback {
 
     override fun onServiceStatusChanged(status: Status) {
         when (status) {
-            Status.Started -> BoxService.stop()
-            Status.Stopped -> BoxService.start()
+            Status.Started -> BoxService.stop(ServiceSource.SHORTCUT)
+            Status.Stopped -> BoxService.start(ServiceSource.SHORTCUT)
             else -> {}
         }
         finish()

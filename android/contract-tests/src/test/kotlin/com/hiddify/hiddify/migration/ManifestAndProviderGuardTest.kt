@@ -131,8 +131,8 @@ class ManifestAndProviderGuardTest {
         assertTrue(block.contains("service.stopSelf()"), block)
         assertTrue(block.contains("return Service.START_NOT_STICKY"), block)
         // и запуск «снаружи» (плитка, автозапуск, Dart) тоже не стартует службу
-        assertTrue(code.substringAfter("fun start() {").substringBefore("runBlocking").contains("BridgeRuntime.isTombstone"))
-        assertTrue(src("MainActivity.kt").substringAfter("fun startService() {").substringBefore("Build.VERSION").contains("BridgeRuntime.isTombstone(this)"))
+        assertTrue(code.substringAfter("fun start(source: String) {").substringBefore("runBlocking").contains("BridgeRuntime.isTombstone"))
+        assertTrue(src("MainActivity.kt").substringAfter("fun startService(source: String) {").substringBefore("Build.VERSION").contains("BridgeRuntime.isTombstone(this)"))
     }
 
     @Test
