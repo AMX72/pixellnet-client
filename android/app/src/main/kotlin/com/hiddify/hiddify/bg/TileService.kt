@@ -12,6 +12,7 @@ import androidx.lifecycle.lifecycleScope
 import com.hiddify.hiddify.Application
 import com.hiddify.hiddify.MainActivity
 import com.hiddify.hiddify.Settings
+import com.hiddify.hiddify.bg.policy.ServiceSource
 import com.hiddify.hiddify.constant.ServiceMode
 import com.hiddify.hiddify.constant.Status
 import kotlinx.coroutines.Dispatchers
@@ -48,14 +49,14 @@ class TileService : TileService(), ServiceConnection.Callback {
         when (connection.status) {
             Status.Stopped -> {
                 Settings.startCoreAfterStartingService = true
-                BoxService.start()
+                BoxService.start(ServiceSource.TILE)
                 qsTile?.apply {
                     state = Tile.STATE_ACTIVE
                     updateTile()
                 }
             }
             Status.Started -> {
-                BoxService.stop()
+                BoxService.stop(ServiceSource.TILE)
                 qsTile?.apply {
                     state = Tile.STATE_INACTIVE
                     updateTile()

@@ -60,6 +60,8 @@ test {
     systemProperty 'link.parsers.dart', file('../../lib/utils/link_parsers.dart').absolutePath
     // T-027, Б-1: сторона Dart пароля внутреннего входа ядра (заголовок, имя метода канала, длина должны совпасть с Kotlin)
     systemProperty 'core.auth.dart', file('../../lib/hiddifycore/core_interface/core_auth.dart').absolutePath
+    // П-0: сторона Dart метода `service_events` (окно диагностики): канал и имя метода должны совпасть с Kotlin
+    systemProperty 'diagnostics.dart', file('../../lib/features/diagnostics/diagnostics_service.dart').absolutePath
     // Тесты читают эти файлы как текст (манифест, Gradle, исходники службы и Application, ресурсы, эталоны). Gradle об этом не знает,
     // поэтому без объявления правка, например, Application.kt оставляла бы тесты «UP-TO-DATE» и они не запускались бы (нашла мутация).
     inputs.file('../app/src/main/AndroidManifest.xml')
@@ -74,6 +76,7 @@ test {
     inputs.file('../../lib/hiddifycore/core_interface/core_interface_mobile.dart')
     inputs.file('../../lib/utils/link_parsers.dart')
     inputs.file('../../lib/hiddifycore/core_interface/core_auth.dart')
+    inputs.file('../../lib/features/diagnostics/diagnostics_service.dart')
     testLogging {
         events 'failed', 'skipped'
         exceptionFormat 'full'

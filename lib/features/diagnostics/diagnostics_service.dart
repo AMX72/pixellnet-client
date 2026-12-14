@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
 
@@ -15,6 +16,23 @@ class DiagnosticsService {
   DiagnosticsService._();
   static final instance = DiagnosticsService._();
 
+  static const _platformChannel = MethodChannel('com.hiddify.app/platform');
+
+  /// П-0 (разбор «связь отключается сама», 14.12.2026): последние записи службы связи Android — кто и когда её запускал и
+  /// останавливал (метод `service_events`; тот же список строит logcat с тегом `PXL-SVC`). Только Android; при любом
+  /// сбое — пусто. В записях нет адресов, ключей и данных людей: время, вид события, короткий код источника, номер процесса.
+  Future<List<String>> serviceEvents({MethodChannel? channel, bool? isAndroid}) async {
+    if (!(isAndroid ?? Platform.isAndroid)) return const [];
+    try {
+      final raw = await (channel ?? _platformChannel)
+          .invokeMethod<List<dynamic>>('service_events')
+          .timeout(const Duration(seconds: 3));
+      return [for (final e in raw ?? const <dynamic>[]) e.toString()];
+    } catch (_) {
+      return const [];
+    }
+  }
+
   /// Собирает JSON-snapshot размером ~5-20 КБ.
   /// [includeIpLookup=false] отключает ipapi.co запрос (при offline).
   Future<Map<String, dynamic>> collect({bool includeIpLookup = true}) async {
@@ -22,6 +40,7 @@ class DiagnosticsService {
     final device = await _deviceInfo();
     final app = await _appInfo();
     final network = includeIpLookup ? await _networkInfo() : {'skipped': true};
+    final service = await serviceEvents();
 
     return {
       'schema_version': 1,
@@ -30,6 +49,7 @@ class DiagnosticsService {
       'device': device,
       'network': network,
       'events': _eventBuffer.toList(),
+      if (service.isNotEmpty) 'service_events': service,
     };
   }
 
@@ -46,6 +66,15 @@ class DiagnosticsService {
       buf.writeln('## Recent events (${events.length})');
       buf.writeln('```');
       for (final e in events.reversed.take(50)) {
+        buf.writeln(e);
+      }
+      buf.writeln('```');
+    }
+    final service = snapshot['service_events'] as List<dynamic>? ?? [];
+    if (service.isNotEmpty) {
+      buf.writeln('## Service events (${service.length})');
+      buf.writeln('```');
+      for (final e in service) {
         buf.writeln(e);
       }
       buf.writeln('```');
