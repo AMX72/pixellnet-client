@@ -258,6 +258,8 @@ jobs:
       # Ворота до сборки AAR: без пароля и с чужим паролем — Unauthenticated; запрещённая команда — PermissionDenied;
       # путь вне configs/ в Parse, Start, Restart, ExportDiagnostics — отказ; пустой или короткий пароль — ядро не слушает порт;
       # каждая команда ядра (36 из 36) записана в таблицу; Windows (не Android) — без изменений.
+      # T-027 (14.12, P0 разбора CPU в фоне): в том же пакете — снимки горутин пишет один писатель на процесс, раз в 10 минут
+      # (настоящий Setup окна и службы много раз подряд; раньше каждый Setup добавлял ещё одного писателя).
       - name: Core gRPC guard tests (secret, allowed methods, paths) - gate
         working-directory: hiddify-core
         run: go test -count=1 -v -ldflags=-checklinkname=0 -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_grpc,with_awg,tfogo_checklinkname0,with_conntrack" ./v2/grpcguard/ ./v2/grpcguard/hcoretest/
@@ -268,6 +270,13 @@ jobs:
       - name: Core DNS cache expiry tests (10 min TTL, disable_expire off) - gate
         working-directory: hiddify-core
         run: go test -count=1 -v -ldflags=-checklinkname=0 -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_grpc,with_awg,tfogo_checklinkname0,with_conntrack" -run DNSCache ./v2/config/pixellnettest/
+
+      # T-027 (14.12, P1 разбора CPU в фоне): монитор каналов и cache_file — в конфиге и при выключенном Clash API (окна шлют его
+      # выключенным с 06.12). Без этого монитор шёл по умолчаниям sing-box: цикл раз в 5 минут, сон через 10, проверка по https.
+      # Ворота: интервал 10 мин и сон 30 мин по настройке, адрес проверки по http, cache_file `data/clash.db`, а Clash API (Р-4) в конфиге нет.
+      - name: Core monitor tests (monitoring and cache_file without Clash API) - gate
+        working-directory: hiddify-core
+        run: go test -count=1 -v -ldflags=-checklinkname=0 -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_grpc,with_awg,tfogo_checklinkname0,with_conntrack" -run Monitoring ./v2/config/pixellnettest/
 
       - name: Build hiddify-core Android AAR (from source with PIXELLNET patches)
         working-directory: hiddify-core
