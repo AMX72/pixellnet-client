@@ -301,6 +301,34 @@ class CoreFlagsAndPprofWorkflowTests(unittest.TestCase):
         self.assertIn("flutter test test/core/model/environment_pprof_test.dart", self.wf)
         self.assertIn("flutter test --dart-define=PIXELLNET_PPROF=true test/core/model/environment_pprof_test.dart", self.wf)
 
+    def test_core_idle_cpu_gates_run_after_the_patch_and_before_the_core_build(self):
+        # T-027 (14.12, P0 и P1 разбора CPU в фоне): тесты снимков горутин (пакет hcoretest) и монитора (-run Monitoring)
+        # идут после наложения патча и до сборки AAR; Windows тоже проверяет монитор (патч общий).
+        patched = self.wf.index("git apply ../hiddify-core-pixellnet.patch")
+        build = self.wf.index("make android TAGS=")
+        guard = self.wf.index("./v2/grpcguard/ ./v2/grpcguard/hcoretest/")
+        monitor = self.wf.index("-run Monitoring ./v2/config/pixellnettest/")
+        self.assertLess(patched, guard)
+        self.assertLess(guard, build)
+        self.assertLess(patched, monitor)
+        self.assertLess(monitor, build)
+        windows = self._read(".github", "workflows", "build-windows.yml")
+        self.assertIn("-run Monitoring ./v2/config/pixellnettest/", windows)
+        self.assertLess(windows.index("git apply ../hiddify-core-pixellnet.patch"), windows.index("-run Monitoring ./v2/config/pixellnettest/"))
+        self.assertLess(windows.index("-run Monitoring ./v2/config/pixellnettest/"), windows.index("make windows-amd64"))
+
+    def test_the_core_patch_carries_the_idle_cpu_changes_and_their_tests(self):
+        patch = self._read("hiddify-core-pixellnet.patch")
+        # P0: одно место запуска писателя, интервал 10 минут, тест на «один писатель»
+        self.assertIn("startGoroutineSnapshots(static.BaseContext, sWorkingPath, sSetupMode)", patch)
+        self.assertNotIn("+\tgo writeGoroutineSnapshots(static.BaseContext", patch)
+        self.assertIn("+const GoroutineSnapshotInterval = 10 * time.Minute", patch)
+        self.assertIn("diff --git a/v2/grpcguard/hcoretest/goroutine_snapshots_test.go", patch)
+        # P1: monitoring и cache_file вне условия Clash API, Clash API — внутри
+        self.assertIn("diff --git a/v2/config/pixellnettest/monitoring_test.go", patch)
+        self.assertIn("+\toptions.Experimental = &option.ExperimentalOptions{\n", patch)
+        self.assertIn("+\t\toptions.Experimental.ClashAPI = &option.ClashAPIOptions{\n", patch)
+
 
 class EntrypointTests(unittest.TestCase):
     def test_every_flutter_build_uses_main_prod(self):

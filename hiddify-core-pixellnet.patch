@@ -16,7 +16,7 @@ index 8d16bf6..6298ccc 100644
  ios-full: lib_install
  	gomobile bind -v  -target ios,iossimulator,tvos,tvossimulator,macos -libname=hiddify-core -tags=$(TAGS),$(IOS_ADD_TAGS) -trimpath -ldflags="$(LDFLAGS)" -o $(BINDIR)/$(PRODUCT_NAME).xcframework github.com/sagernet/sing-box/experimental/libbox ./platform/mobile 
 diff --git a/v2/config/builder.go b/v2/config/builder.go
-index 0c76f1e..1b284be 100644
+index 0c76f1e..3db394a 100644
 --- a/v2/config/builder.go
 +++ b/v2/config/builder.go
 @@ -50,7 +50,7 @@ const (
@@ -85,7 +85,73 @@ index 0c76f1e..1b284be 100644
  		outbounds = append([]option.Outbound{balancer, urlTest}, outbounds...)
  		selectorTags = append([]string{urlTest.Tag, balancer.Tag}, selectorTags...)
  		switch opt.DefaultProxy {
-@@ -984,6 +977,14 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
+@@ -401,34 +394,41 @@ func setExperimental(options *option.Options, hopt *HiddifyOptions) {
+ 			hopt.ConnectionTestUrls = []string{hopt.ConnectionTestUrl}
+ 		}
+ 	}
++	// PIXELLNET T-027 (14.12.2026, P1 of the CPU analysis): the monitoring and the cache file are the
++	// core's own and do not need the Clash API, so they are in the config whether it is on or not.
++	// Only the Clash API itself stays behind the setting, and the unified delay with it, as it was
++	// (a second request for each test: not restored here). Since 06.12 (3cdb01d, R-4) the apps send
++	// the Clash API off, and the whole block went with it, so the monitor ran on sing-box's
++	// defaults: a cycle every 5 minutes (not the setting's 10), asleep after 10 minutes of quiet
++	// (not 30), the test over https (a TLS handshake to the test address for every channel). With
++	// the screen off those are the core's timers.
++	options.Experimental = &option.ExperimentalOptions{
++		CacheFile: &option.CacheFileOptions{
++			Enabled: true, // WARP and MASQUE devices are stored by default
++			Path:    "data/clash.db",
++		},
++
++		Monitoring: &option.MonitoringOptions{
++			URLs:      hopt.ConnectionTestUrls,
++			IpInfoURL: hopt.IpInfoUrl,
++			// each proxy's IPv6 is verified once at its URL test, with the same test URL over
++			// IPv6, when the apps get IPv6 at all (see ipv6ForClients)
++			VerifyIPv6:     ipv6ForClients(hopt.IPv6Mode),
++			Interval:       badoption.Duration(hopt.URLTestInterval.Duration()),
++			DebounceWindow: badoption.Duration(time.Millisecond * 500),
++			IdleTimeout:    badoption.Duration(hopt.URLTestInterval.Duration().Nanoseconds() * 3),
++		},
++	}
+ 	if hopt.EnableClashApi {
+ 		if hopt.ClashApiSecret == "" {
+ 			hopt.ClashApiSecret = defaultClashApiSecret()
+ 		}
+-		options.Experimental = &option.ExperimentalOptions{
+-			UnifiedDelay: &option.UnifiedDelayOptions{
+-				Enabled: true,
+-			},
+-			ClashAPI: &option.ClashAPIOptions{
+-				ExternalController: fmt.Sprintf("%s:%d", "127.0.0.1", hopt.ClashApiPort),
+-				Secret:             hopt.ClashApiSecret,
+-			},
+-
+-			CacheFile: &option.CacheFileOptions{
+-				Enabled: true, // WARP and MASQUE devices are stored by default
+-				Path:    "data/clash.db",
+-			},
+-
+-			Monitoring: &option.MonitoringOptions{
+-				URLs:      hopt.ConnectionTestUrls,
+-				IpInfoURL: hopt.IpInfoUrl,
+-				// each proxy's IPv6 is verified once at its URL test, with the same test URL over
+-				// IPv6, when the apps get IPv6 at all (see ipv6ForClients)
+-				VerifyIPv6:     ipv6ForClients(hopt.IPv6Mode),
+-				Interval:       badoption.Duration(hopt.URLTestInterval.Duration()),
+-				DebounceWindow: badoption.Duration(time.Millisecond * 500),
+-				IdleTimeout:    badoption.Duration(hopt.URLTestInterval.Duration().Nanoseconds() * 3),
+-			},
++		options.Experimental.UnifiedDelay = &option.UnifiedDelayOptions{
++			Enabled: true,
++		}
++		options.Experimental.ClashAPI = &option.ClashAPIOptions{
++			ExternalController: fmt.Sprintf("%s:%d", "127.0.0.1", hopt.ClashApiPort),
++			Secret:             hopt.ClashApiSecret,
+ 		}
+ 	}
+ }
+@@ -984,6 +984,14 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
  		})
  	}
  	if !useAppRules && hopt.Region != "other" {
@@ -100,7 +166,7 @@ index 0c76f1e..1b284be 100644
  		dnsRules = append(dnsRules, option.DefaultDNSRule{
  			RawDefaultDNSRule: option.RawDefaultDNSRule{
  				DomainSuffix: []string{"." + hopt.Region},
-@@ -993,7 +994,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
+@@ -993,7 +1001,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
  				RouteOptions: option.DNSRouteActionOptions{
  					Server: DNSMultiDirectTag,
  					AbstractDNSRouteActionOptions: option.AbstractDNSRouteActionOptions{
@@ -109,7 +175,7 @@ index 0c76f1e..1b284be 100644
  						IPv6ByOutbound: ipv6ByOutbound(hopt, OutboundDirectTag),
  						RewriteTTL:     &DEFAULT_DNS_TTL,
  						BypassIfFailed: false,
-@@ -1028,7 +1029,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
+@@ -1028,7 +1036,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
  				RouteOptions: option.DNSRouteActionOptions{
  					Server: DNSMultiDirectTag,
  					AbstractDNSRouteActionOptions: option.AbstractDNSRouteActionOptions{
@@ -118,7 +184,7 @@ index 0c76f1e..1b284be 100644
  						IPv6ByOutbound: ipv6ByOutbound(hopt, OutboundDirectTag),
  						RewriteTTL:     &DEFAULT_DNS_TTL,
  						BypassIfFailed: false,
-@@ -1037,6 +1038,76 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
+@@ -1037,6 +1045,76 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
  			},
  		})
  
@@ -852,6 +918,131 @@ index 0000000..793078f
 +				})
 +			})
 +		}
++	}
++}
+diff --git a/v2/config/pixellnettest/monitoring_test.go b/v2/config/pixellnettest/monitoring_test.go
+new file mode 100644
+index 0000000..930f744
+--- /dev/null
++++ b/v2/config/pixellnettest/monitoring_test.go
+@@ -0,0 +1,119 @@
++package pixellnettest
++
++// PIXELLNET T-027 (14.12.2026, P1 of the CPU analysis): the channel monitor and the cache file are
++// in the config whether the Clash API is on or not.
++//
++// Since 06.12 (3cdb01d, R-4) the apps send enable-clash-api=false, and the builder put the whole
++// experimental block in the config only with the Clash API on. Without it sing-box's monitor ran
++// on its defaults: a cycle every 5 minutes (the setting says 10), asleep after 10 minutes of quiet
++// (30), the test by https (a TLS handshake to the test address for every channel); the cache file
++// was not the app's data/clash.db. The Clash API itself stays off (R-4: it opens /connections and
++// a port the detectors of Russian apps look for).
++//
++//	go test -count=1 -ldflags=-checklinkname=0 -tags "with_awg,..." -run Monitoring ./v2/config/pixellnettest/
++
++import (
++	stdjson "encoding/json"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/hiddify/hiddify-core/v2/config"
++	"github.com/sagernet/sing-box/experimental/libbox"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/json"
++	"github.com/stretchr/testify/require"
++)
++
++// The app's connection test address (lib/features/settings/data/config_option_repository.dart).
++const appConnectionTestURL = "http://captive.apple.com/hotspot-detect.html"
++
++// builtExperimental is the experimental part of the config the core starts sing-box with: built,
++// encoded as hcore/service.go does, and parsed back as sing-box does. raw is the same part as
++// plain JSON.
++func builtExperimental(t *testing.T, opt *config.HiddifyOptions) (*option.ExperimentalOptions, map[string]any) {
++	t.Helper()
++	ctx := libbox.BaseContext(nil)
++	options, err := config.BuildConfig(ctx, opt, &config.ReadOptions{Options: profile(t, []string{"A", "B"})})
++	require.NoError(t, err)
++	content, err := json.MarshalContext(ctx, options)
++	require.NoError(t, err)
++	parsed, err := json.UnmarshalExtendedContext[option.Options](ctx, content)
++	require.NoError(t, err)
++	require.NotNil(t, parsed.Experimental, "the config has no experimental section")
++	var raw map[string]any
++	require.NoError(t, stdjson.Unmarshal(content, &raw))
++	rawExperimental, ok := raw["experimental"].(map[string]any)
++	require.True(t, ok, "the config has no experimental section")
++	return parsed.Experimental, rawExperimental
++}
++
++// appOptions are the settings the app sends: the Clash API off, the test address and the
++// interval of the app's defaults.
++func appOptions(clashAPI bool) *config.HiddifyOptions {
++	opt := config.DefaultHiddifyOptions()
++	opt.EnableClashApi = clashAPI
++	opt.ConnectionTestUrl = appConnectionTestURL
++	opt.URLTestInterval = config.DurationInSeconds(600)
++	return opt
++}
++
++func TestMonitoringWithoutClashAPI(t *testing.T) {
++	experimental, raw := builtExperimental(t, appOptions(false))
++
++	// R-4: the Clash API stays off, in the options and in the JSON sing-box reads
++	require.Nil(t, experimental.ClashAPI, "the Clash API is in the config with enable-clash-api=false")
++	_, has := raw["clash_api"]
++	require.False(t, has, "clash_api is in the config with enable-clash-api=false")
++
++	// the monitor: the settings' 10 minutes, asleep after 30, the test over http
++	monitoring := experimental.Monitoring
++	require.NotNil(t, monitoring, "no monitoring: sing-box's defaults (5 min, https) rule")
++	require.Equal(t, 10*time.Minute, time.Duration(monitoring.Interval), "the monitor's interval")
++	require.Equal(t, 30*time.Minute, time.Duration(monitoring.IdleTimeout), "the monitor's idle timeout")
++	require.NotEmpty(t, monitoring.URLs, "the monitor's test addresses")
++	require.Equal(t, appConnectionTestURL, monitoring.URLs[0], "the first test address is the setting's")
++	require.True(t, strings.HasPrefix(monitoring.URLs[0], "http://"), "the first test address is over http")
++
++	// the cache file: the app's data/clash.db (selected channel, history, WARP devices), as in 0.1.105
++	cache := experimental.CacheFile
++	require.NotNil(t, cache, "no cache_file")
++	require.True(t, cache.Enabled, "cache_file is off")
++	require.Equal(t, "data/clash.db", cache.Path, "the cache file's path")
++}
++
++func TestMonitoringFollowsTheIntervalSetting(t *testing.T) {
++	for _, seconds := range []int{300, 600, 1800} {
++		opt := appOptions(false)
++		opt.URLTestInterval = config.DurationInSeconds(seconds)
++		experimental, _ := builtExperimental(t, opt)
++		want := time.Duration(seconds) * time.Second
++		require.Equal(t, want, time.Duration(experimental.Monitoring.Interval), "interval for %d s", seconds)
++		require.Equal(t, 3*want, time.Duration(experimental.Monitoring.IdleTimeout), "idle timeout for %d s", seconds)
++	}
++}
++
++// The Clash API on (Windows, a person who turned it on) builds what it built: the same monitor
++// and cache file, and the Clash API with the unified delay.
++func TestMonitoringWithClashAPIAsBefore(t *testing.T) {
++	experimental, _ := builtExperimental(t, appOptions(true))
++	require.NotNil(t, experimental.ClashAPI, "the Clash API is not in the config with enable-clash-api=true")
++	require.Equal(t, "127.0.0.1:16756", experimental.ClashAPI.ExternalController)
++	require.NotEmpty(t, experimental.ClashAPI.Secret)
++	require.NotNil(t, experimental.UnifiedDelay)
++	require.True(t, experimental.UnifiedDelay.Enabled)
++	require.Equal(t, 10*time.Minute, time.Duration(experimental.Monitoring.Interval))
++	require.Equal(t, 30*time.Minute, time.Duration(experimental.Monitoring.IdleTimeout))
++	require.True(t, experimental.CacheFile.Enabled)
++	require.Equal(t, "data/clash.db", experimental.CacheFile.Path)
++}
++
++// The monitor and the cache file do not depend on the Clash API: the same JSON with it on and off.
++func TestMonitoringSameWithAndWithoutClashAPI(t *testing.T) {
++	_, off := builtExperimental(t, appOptions(false))
++	_, on := builtExperimental(t, appOptions(true))
++	for _, section := range []string{"monitoring", "cache_file"} {
++		require.NotNil(t, off[section], "%s is not in the config without the Clash API", section)
++		require.Equal(t, on[section], off[section], "%s differs with the Clash API on and off", section)
 +	}
 +}
 diff --git a/v2/grpcguard/grpcguard.go b/v2/grpcguard/grpcguard.go
