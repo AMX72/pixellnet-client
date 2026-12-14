@@ -331,7 +331,8 @@ class MigrationNoticeSliver extends ConsumerWidget {
     return Column(
       children: [
         if (!dismissed && notice is MigrationNoticeFailed) MigrationFailedCard(retryable: notice.retryable),
-        if (!dismissed && notice is MigrationNoticeTooOld) const MigrationOldAppCard(),
+        // «Обновите PIXELLNET» — пока моста нет, выключено одним флагом `kShowOldAppCard` (migration_ui_state.dart).
+        if (ref.watch(oldAppCardVisibleProvider)) const MigrationOldAppCard(),
         if (banner) const _RemoveBanner(),
       ],
     );

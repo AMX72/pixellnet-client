@@ -186,3 +186,21 @@ final migrationNoticeProvider = Provider<MigrationNotice?>((ref) {
 
 /// Карточку закрыли («×» или «Позже») — до конца сеанса.
 final migrationNoticeDismissedProvider = StateProvider<bool>((ref) => false);
+
+/// Показывать ли подсказку «Обновите PIXELLNET — ключ перенесётся сюда сам» (старое приложение без моста, 0.1.105 и ниже).
+///
+/// ВЫКЛЮЧЕНО по решению П-4 (14.12.2026): моста (0.1.106) людям нет, новое приложение раздаётся первым, и обещание
+/// «ключ перенесётся сюда сам» было бы неправдой (находка 1 шага 4 выпуска 0.1.107). Когда мост выйдет — вернуть `true`
+/// этой одной константой. Карточка ([MigrationOldAppCard]), её тексты и определение «мост слишком старый»
+/// ([MigrationNoticeTooOld]) на месте и не менялись.
+const bool kShowOldAppCard = false;
+
+/// Значение флага для экранов; тест подставляет своё (`overrideWithValue`), чтобы проверить оба состояния.
+final oldAppCardEnabledProvider = Provider<bool>((ref) => kShowOldAppCard);
+
+/// Показать карточку «Обновите PIXELLNET»: флаг включён, мост слишком старый и человек её ещё не закрыл.
+/// Единственное место решения — главный экран ([MigrationNoticeSliver]) и приветствие смотрят сюда.
+final oldAppCardVisibleProvider = Provider<bool>((ref) {
+  if (!ref.watch(oldAppCardEnabledProvider)) return false;
+  return ref.watch(migrationNoticeProvider) is MigrationNoticeTooOld && !ref.watch(migrationNoticeDismissedProvider);
+});
