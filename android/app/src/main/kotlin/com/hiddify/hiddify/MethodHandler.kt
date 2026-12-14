@@ -139,8 +139,12 @@ class MethodHandler(private val scope: CoroutineScope) : FlutterPlugin,
 //                        }
                         Settings.startCoreAfterStartingService = false
 
+                        // Первое «Подключить»: до запуска службы человек отвечает на системное окно («Запрос на подключение», уведомления),
+                        // а окно (Dart) ждёт службу считанные секунды. Спрашиваем у системы ДО запуска и отвечаем окну: true — запуск
+                        // службы запрошен, false — ждите ответа человека (core_interface_mobile.dart: _waitForPersonsAnswer).
+                        val dialogExpected = mainActivity.systemDialogExpected()
                         mainActivity.startService(ServiceSource.DART_START)
-                        true
+                        !dialogExpected
                     }.deliverOnMain(result)
                 }
             }

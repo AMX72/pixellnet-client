@@ -20,6 +20,7 @@ import com.hiddify.hiddify.bg.ServiceEventLog
 import com.hiddify.hiddify.bg.ServiceNotification
 import com.hiddify.hiddify.bg.policy.ServiceEventRules
 import com.hiddify.hiddify.bg.policy.ServiceSource
+import com.hiddify.hiddify.bg.policy.StartDialogs
 import com.hiddify.hiddify.constant.Alert
 import com.hiddify.hiddify.constant.ServiceMode
 import com.hiddify.hiddify.constant.Status
@@ -135,6 +136,26 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
         runCatching { earlyNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
     }
 
+    // Первое «Подключить» с системным окном: «Запрос на подключение» (разрешение VPN) и на Android 13+ вопрос про уведомления.
+    // Человек отвечает секунды, а окно (Dart) ждёт службу ≈ 6 с — раньше сдавалось с «starting background core...», и служба вставала
+    // после «Разрешить» без ядра (сборка 0.1.107-2). Метод Dart `start` отвечает: `true` — запуск запрошен, `false` — ждите ответа
+    // человека (см. MethodHandler, StartDialogs). Спрашивать — ДО startService: он помечает вопрос про уведомления «заданным».
+    @SuppressLint("NewApi")
+    fun systemDialogExpected(): Boolean = StartDialogs.expected(
+        tombstone = BridgeRuntime.isTombstone(this),
+        notificationQuestionPending = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !ServiceNotification.checkPermission() && !notificationsAskedBefore(),
+        vpnMode = Settings.serviceMode == ServiceMode.VPN,
+        vpnPermissionMissing = {
+            try {
+                VpnService.prepare(this) != null
+            } catch (e: Exception) {
+                // startService0 → prepare() сам покажет причину (alert)
+                false
+            }
+        },
+    )
+
     @SuppressLint("NewApi")
     fun startService(source: String) {
         startSource = source
@@ -144,6 +165,10 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
             ServiceEventLog.record(ServiceEventRules.TOMBSTONE_REFUSED, source)
             return
         }
+        // Прежняя ошибка (отказ в разрешении, сбой прошлого запуска) к новому запуску не относится. LiveData повторяет её каждому новому
+        // подписчику, а окно подписывается заново при каждом возврате — в том числе с системного окна, посреди этого самого запуска, —
+        // и принимало бы старую ошибку за новую. EventHandler пустое значение пропускает.
+        serviceAlerts.value = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !ServiceNotification.checkPermission() &&
             !notificationsAskedBefore()
         ) {
