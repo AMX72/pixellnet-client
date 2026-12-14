@@ -58,6 +58,12 @@ jobs:
         working-directory: hiddify-core
         run: go test -count=1 -v -ldflags=-checklinkname=0 -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_grpc,with_awg,tfogo_checklinkname0,with_conntrack" -run DNSCache ./v2/config/pixellnettest/
 
+      # T-027 (14.12, P1 разбора CPU в фоне): патч общий с Android, и приложение шлёт Clash API выключенным на всех системах.
+      # Монитор каналов и cache_file — в конфиге и без него (интервал 10 мин, сон 30 мин, адрес проверки по http).
+      - name: Core monitor tests (monitoring and cache_file without Clash API) - gate
+        working-directory: hiddify-core
+        run: go test -count=1 -v -ldflags=-checklinkname=0 -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_grpc,with_awg,tfogo_checklinkname0,with_conntrack" -run Monitoring ./v2/config/pixellnettest/
+
       - name: Build hiddify-core.dll + HiddifyCli.exe
         working-directory: hiddify-core
         run: |
