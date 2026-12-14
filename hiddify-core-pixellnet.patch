@@ -1842,8 +1842,294 @@ index 0000000..6570da7
 +	}
 +	fmt.Println("off Android SayHello:", res.GetMessage())
 +}
+diff --git a/v2/grpcguard/hcoretest/goroutine_snapshots_test.go b/v2/grpcguard/hcoretest/goroutine_snapshots_test.go
+new file mode 100644
+index 0000000..e9340dd
+--- /dev/null
++++ b/v2/grpcguard/hcoretest/goroutine_snapshots_test.go
+@@ -0,0 +1,166 @@
++package hcoretest
++
++// PIXELLNET T-027 (14.12.2026, P0 of the CPU analysis): the goroutine snapshots of the core
++// (diagnostics.go) are written by ONE writer for the process, every ten minutes.
++//
++// Setup runs more than once in an Android process: for the window's core each time the window
++// comes back (it closes its server when it goes away), and for the service's core at each start of
++// the connection. Each Setup used to start a writer of its own, which nothing stopped (its context
++// is never cancelled), and each dumped every goroutine of the process once a minute. A day of use
++// left dozens of them: an idle phone with the screen off paid for it (stop the world, walk every
++// stack, write a file).
++//
++// The tests call the real Setup, as the window and the service do, and count the writers in the
++// process's goroutine profile. They are for one run in a process (-count=1, as the CI does): the
++// writer is the process's own.
++
++import (
++	"bytes"
++	"os"
++	"path/filepath"
++	"runtime/pprof"
++	"strconv"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/hiddify/hiddify-core/v2/hcore"
++)
++
++// snapshotWriters is how many goroutines of the process are in writeGoroutineSnapshots, by the
++// text of the goroutine profile: "<count> @ <addresses>" then the frames, a blank line after.
++func snapshotWriters(t *testing.T) int {
++	t.Helper()
++	var profile bytes.Buffer
++	if err := pprof.Lookup("goroutine").WriteTo(&profile, 1); err != nil {
++		t.Fatal(err)
++	}
++	writers := 0
++	for _, block := range strings.Split(profile.String(), "\n\n") {
++		if !strings.Contains(block, "hcore.writeGoroutineSnapshots") {
++			continue
++		}
++		header, _, _ := strings.Cut(block, " @ ")
++		count, err := strconv.Atoi(strings.TrimSpace(header[strings.LastIndex(header, "\n")+1:]))
++		if err != nil {
++			t.Fatalf("the goroutine profile block has no count (%v):\n%s", err, block)
++		}
++		writers += count
++	}
++	return writers
++}
++
++// snapshotWorkingDir is a working directory the test makes itself: Setup redirects the process's
++// stderr into a file under it, and Windows cannot delete a directory with an open file, which
++// t.TempDir would report as a failure of the test.
++func snapshotWorkingDir(t *testing.T) string {
++	t.Helper()
++	dir, err := os.MkdirTemp("", "hcoretest-snapshots-")
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, sub := range []string{"configs", "data"} {
++		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
++			t.Fatal(err)
++		}
++	}
++	cwd, _ := os.Getwd() // Setup moves the process into the working directory
++	t.Cleanup(func() {
++		os.Chdir(cwd)
++		os.RemoveAll(dir) // an open stderr file may stay on Windows
++	})
++	return dir
++}
++
++func setupAs(t *testing.T, wd string, mode hcore.SetupMode) {
++	t.Helper()
++	err := hcore.Setup(&hcore.SetupRequest{BasePath: wd, WorkingDir: wd, TempDir: wd, Listen: freeAddress(t), Mode: mode, Secret: secret}, nil)
++	if err != nil {
++		t.Fatalf("Setup of mode %v: %v", mode, err)
++	}
++	t.Cleanup(func() { hcore.CloseGrpcServer(mode) })
++}
++
++func snapshotFile(wd string, mode hcore.SetupMode, suffix string) string {
++	return filepath.Join(wd, "data", "goroutines-"+strings.ToLower(mode.String())+suffix+".txt")
++}
++
++func fileText(t *testing.T, path string) string {
++	t.Helper()
++	content, err := os.ReadFile(path)
++	if err != nil {
++		return "<" + err.Error() + ">"
++	}
++	return string(content)
++}
++
++// TestOneSnapshotWriterPerProcess: the window's Setup again and again (closing its server between,
++// as it does when it goes to the background), then the service's Setup: one writer all the time.
++func TestOneSnapshotWriterPerProcess(t *testing.T) {
++	android(t, true)
++	wd := snapshotWorkingDir(t)
++	window, service := hcore.SetupMode_GRPC_NORMAL_INSECURE, hcore.SetupMode_GRPC_BACKGROUND_INSECURE
++
++	setupAs(t, wd, window)
++	if got := snapshotWriters(t); got != 1 {
++		t.Fatalf("%d snapshot writers after the first Setup, want 1", got)
++	}
++	for i := 1; i <= 4; i++ {
++		hcore.CloseGrpcServer(window) // the window goes to the background
++		setupAs(t, wd, window)        // and comes back
++		if got := snapshotWriters(t); got != 1 {
++			t.Fatalf("%d snapshot writers after the window came back %d time(s), want 1", got, i)
++		}
++	}
++	setupAs(t, wd, service) // the connection starts: the service's core is another mode of the same process
++	if got := snapshotWriters(t); got != 1 {
++		t.Fatalf("%d snapshot writers after the service's Setup, want 1", got)
++	}
++	hcore.CloseGrpcServer(service)
++	setupAs(t, wd, service) // and starts again
++	if got := snapshotWriters(t); got != 1 {
++		t.Fatalf("%d snapshot writers after the service's second Setup, want 1", got)
++	}
++}
++
++// TestSnapshotOfThePreviousRunIsKept: the first Setup of a mode moves the file the previous run
++// left to .previous (the zip's goroutines/); a later Setup of the same process leaves .previous
++// alone, though by then this run's own file may be there (a Setup of the window does not push it
++// over the previous run's: that one would be lost after the first return of the window).
++func TestSnapshotOfThePreviousRunIsKept(t *testing.T) {
++	android(t, true)
++	wd := snapshotWorkingDir(t)
++	mode := hcore.SetupMode_GRPC_BACKGROUND_INSECURE // the other test has its own working directory: a Setup in a new one is the first there
++	file, previous := snapshotFile(wd, mode, ""), snapshotFile(wd, mode, ".previous")
++	if err := os.WriteFile(file, []byte("the previous run"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++
++	setupAs(t, wd, mode)
++	if got := fileText(t, previous); got != "the previous run" {
++		t.Fatalf("after the first Setup .previous is %q, want the previous run's file", got)
++	}
++	if _, err := os.Stat(file); err == nil {
++		t.Fatal("after the first Setup the snapshot file is still there: the previous run's file was not moved aside")
++	}
++
++	// the writer's tick (ten minutes) wrote this run's snapshot; the window comes back, Setup again
++	if err := os.WriteFile(file, []byte("this run"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	hcore.CloseGrpcServer(mode)
++	setupAs(t, wd, mode)
++	if got := fileText(t, previous); got != "the previous run" {
++		t.Fatalf("after a later Setup .previous is %q: this run's snapshot pushed the previous run's out", got)
++	}
++	if got := fileText(t, file); got != "this run" {
++		t.Fatalf("after a later Setup the snapshot file is %q: it was moved or changed", got)
++	}
++}
++
++// TestSnapshotIntervalIsNotShort: ten minutes at least (it was a minute).
++func TestSnapshotIntervalIsNotShort(t *testing.T) {
++	if hcore.GoroutineSnapshotInterval < 10*time.Minute {
++		t.Fatalf("the snapshot interval is %v, want at least 10 minutes", hcore.GoroutineSnapshotInterval)
++	}
++}
+diff --git a/v2/hcore/diagnostics.go b/v2/hcore/diagnostics.go
+index 96e73d5..3a845f5 100644
+--- a/v2/hcore/diagnostics.go
++++ b/v2/hcore/diagnostics.go
+@@ -13,6 +13,7 @@ import (
+ 	"slices"
+ 	"sort"
+ 	"strings"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/hiddify/hiddify-core/v2/config"
+@@ -44,10 +45,14 @@ var crashMarker = regexp.MustCompile(`(?m)^(panic: |fatal error: |runtime: |SIG[
+ 
+ // The goroutines that matter after a crash are the crashed run's, and a run killed by the
+ // system (an OOM kill, iOS ending the extension) writes nothing. So while the core is connected,
+-// its goroutines are written to goroutineSnapshotPath every goroutineSnapshotInterval, and the
++// its goroutines are written to goroutineSnapshotPath every GoroutineSnapshotInterval, and the
+ // next Setup keeps the previous run's file aside as goroutinePreviousPath for the zip. A Go
+ // panic also has every goroutine in its crash report (debug.SetTraceback("all")).
+-const goroutineSnapshotInterval = time.Minute
++//
++// PIXELLNET T-027 (14.12.2026, P0 of the CPU analysis): every ten minutes, not every minute (the
++// dump stops the world, walks every stack and writes a file: it must not be a wake-up of the
++// phone with the screen off), and one writer for the process, see startGoroutineSnapshots.
++const GoroutineSnapshotInterval = 10 * time.Minute
+ 
+ func goroutineSnapshotPath(workingPath string, mode SetupMode) string {
+ 	return filepath.Join(workingPath, "data", fmt.Sprintf("goroutines-%s.txt", strings.ToLower(mode.String())))
+@@ -67,10 +72,66 @@ func keepPreviousGoroutineSnapshot(workingPath string, mode SetupMode) {
+ 	os.Rename(snapshot, goroutinePreviousPath(workingPath, mode))
+ }
+ 
+-// writeGoroutineSnapshots writes the snapshot every interval while the core is running, until
+-// ctx ends. Setup starts it once per process.
+-func writeGoroutineSnapshots(ctx context.Context, workingPath string, mode SetupMode) {
+-	ticker := time.NewTicker(goroutineSnapshotInterval)
++// goroutineSnapshots is the process's one writer of the snapshots. Setup runs more than once in an
++// Android process: for the window's core each time the window comes back (the window closes its
++// server when it goes away, CloseGrpcServer, and the next Setup of the mode is let in), and for the
++// service's core at each start of the connection. Each of those Setups used to start a writer of
++// its own, and a writer ends only with its context, which is libbox.BaseContext, derived from
++// context.Background() and never cancelled: a day of use left dozens of writers, each dumping every
++// goroutine of the process once a minute.
++var goroutineSnapshots struct {
++	sync.Mutex
++	started bool
++	// the working directory of each mode that has had a Setup in this process; the writer writes
++	// the snapshot to the file of each of them (the window's and the service's modes are two cores
++	// in one process, and two files of the same dump)
++	targets map[SetupMode]string
++}
++
++// startGoroutineSnapshots is called by every Setup. The first Setup of a mode in the process moves
++// the previous run's file of that mode aside (a later Setup of the same process would move this
++// run's own, up to ten minutes old, over it and the previous run's would be lost); the first
++// Setup of the process starts the writer; the others only add their mode to it.
++func startGoroutineSnapshots(ctx context.Context, workingPath string, mode SetupMode) {
++	snapshots := &goroutineSnapshots
++	snapshots.Lock()
++	defer snapshots.Unlock()
++	if snapshots.targets == nil {
++		snapshots.targets = make(map[SetupMode]string)
++	}
++	if known, seen := snapshots.targets[mode]; !seen || known != workingPath {
++		keepPreviousGoroutineSnapshot(workingPath, mode)
++		snapshots.targets[mode] = workingPath
++	}
++	if snapshots.started {
++		return
++	}
++	snapshots.started = true
++	go writeGoroutineSnapshots(ctx)
++}
++
++// goroutineSnapshotFiles are the files the writer writes now: the snapshot file of each mode.
++func goroutineSnapshotFiles() []string {
++	snapshots := &goroutineSnapshots
++	snapshots.Lock()
++	defer snapshots.Unlock()
++	files := make([]string, 0, len(snapshots.targets))
++	for mode, workingPath := range snapshots.targets {
++		files = append(files, goroutineSnapshotPath(workingPath, mode))
++	}
++	return files
++}
++
++// writeGoroutineSnapshots writes the snapshot every GoroutineSnapshotInterval while the core is
++// running, until ctx ends (then the next Setup starts a writer again). startGoroutineSnapshots
++// starts it, once per process.
++func writeGoroutineSnapshots(ctx context.Context) {
++	defer func() {
++		goroutineSnapshots.Lock()
++		goroutineSnapshots.started = false
++		goroutineSnapshots.Unlock()
++	}()
++	ticker := time.NewTicker(GoroutineSnapshotInterval)
+ 	defer ticker.Stop()
+ 	for {
+ 		select {
+@@ -81,8 +142,11 @@ func writeGoroutineSnapshots(ctx context.Context, workingPath string, mode Setup
+ 		if !slices.Contains(running, static.CoreState) {
+ 			continue
+ 		}
+-		os.MkdirAll(filepath.Join(workingPath, "data"), 0o755)
+-		os.WriteFile(goroutineSnapshotPath(workingPath, mode), []byte(time.Now().UTC().Format(time.RFC3339)+"\n\n"+goroutineDump()), 0o644)
++		snapshot := []byte(time.Now().UTC().Format(time.RFC3339) + "\n\n" + goroutineDump())
++		for _, file := range goroutineSnapshotFiles() {
++			os.MkdirAll(filepath.Dir(file), 0o755)
++			os.WriteFile(file, snapshot, 0o644)
++		}
+ 	}
+ }
+ 
 diff --git a/v2/hcore/grpc_server.go b/v2/hcore/grpc_server.go
-index bf34996..876bc01 100644
+index bf34996..90a2376 100644
 --- a/v2/hcore/grpc_server.go
 +++ b/v2/hcore/grpc_server.go
 @@ -24,9 +24,11 @@ import (
@@ -1872,6 +2158,17 @@ index bf34996..876bc01 100644
  	if params.Debug {
  		go func() {
  			http.ListenAndServe("localhost:6060", nil)
+@@ -81,8 +90,8 @@ func Setup(params *SetupRequest, platformInterface libbox.PlatformInterface) err
+ 	sWorkingPath = params.WorkingDir
+ 	sSetupMode = params.Mode
+ 	cleanupLeftovers()
+-	keepPreviousGoroutineSnapshot(sWorkingPath, sSetupMode)
+-	go writeGoroutineSnapshots(static.BaseContext, sWorkingPath, sSetupMode)
++	// PIXELLNET T-027 (14.12, P0): one snapshot writer for the process, not one for each Setup
++	startGoroutineSnapshots(static.BaseContext, sWorkingPath, sSetupMode)
+ 	os.Chdir(sWorkingPath)
+ 	sTempPath = params.TempDir
+ 	sUserID = os.Getuid()
 @@ -115,7 +124,7 @@ func Setup(params *SetupRequest, platformInterface libbox.PlatformInterface) err
  		statusPropagationPort = int64(params.FlutterStatusPort)
  	// case SetupMode_GRPC_BACKGROUND_INSECURE:
