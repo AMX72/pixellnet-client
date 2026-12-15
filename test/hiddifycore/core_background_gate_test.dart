@@ -779,8 +779,10 @@ void main() {
     test('фоновый клиент: каждое обращение к `core.bgClient` стоит под проверкой «служба запущена» (число мест зафиксировано)', () {
       final service = code('lib/hiddifycore/hiddify_core_service.dart');
       // setup (2), _openBackgroundStreams (2), start (2 потока + 2 вызова start), changeOptions, stop, restart, watchGroup, watchActiveGroups,
-      // watchStats, selectOutbound, urlTest, watchStatus, watchLogs — новое место без проверки = красный тест
-      expect(count(service, 'core.bgClient'), 18);
+      // watchStats, selectOutbound, urlTest, watchStatus, watchLogs — новое место без проверки = красный тест.
+      // W-1 (15.12.2026): +1 — повтор запуска после остатка TUN-адаптера (`_retryStartAfterStaleTun`: `_mayUseBackground` проверен в цикле
+      // перед каждым вызовом `start`, на Windows пароля нет, служба Kotlin не участвует).
+      expect(count(service, 'core.bgClient'), 19);
       expect(count(service, '_mayUseBackground'), greaterThanOrEqualTo(12));
       expect(count(service, '_whileServing<'), 4, reason: 'определение и три потока: watchGroup, watchActiveGroups, watchStats');
     });

@@ -42,9 +42,13 @@ class HiddifyCoreService with InfraLogger {
     CoreInterface? coreInterface,
     Duration stoppedDelay = const Duration(seconds: 2),
     List<Duration> frontRetryDelays = defaultFrontRetryDelays,
+    TunCleanupService? tunCleanup,
+    bool? retryStaleTun,
   }) : core = coreInterface ?? getCoreInterface(),
        _stoppedDelay = stoppedDelay,
-       _frontRetryDelays = frontRetryDelays {
+       _frontRetryDelays = frontRetryDelays,
+       _tunCleanup = tunCleanup ?? TunCleanupService.instance,
+       _retryStaleTun = retryStaleTun ?? PlatformUtils.isWindows {
     // T-027, Б-1 (остаток Н-1): состояние службы связи от Kotlin. Фоновые потоки открываем и закрываем по нему (см. `_onServiceStatus`).
     // Без защиты паролем (Windows, iOS) `serviceStatus == null` — подписки нет, всё как раньше.
     _serviceSub = core.serviceStatus?.listen(_onServiceStatus);
@@ -58,6 +62,19 @@ class HiddifyCoreService with InfraLogger {
   final Duration _stoppedDelay;
   StreamSubscription<CoreStatus>? _serviceSub;
   bool _disposed = false;
+
+  /// W-1 (15.12.2026), Windows: остаток адаптера убитого сеанса (см. `TunCleanupService`). Перед первым запуском ядра скрытые устройства
+  /// `sing-tun Tunnel` снимаются; если ядро всё же ответило «configure tun interface … already exists», запуск повторяется один раз сразу
+  /// (после очистки), а ошибка человеку не показывается. Вне Windows ничего из этого не работает.
+  final TunCleanupService _tunCleanup;
+  final bool _retryStaleTun;
+
+  /// Запрос последнего `start()` (для повтора) и сколько повторов осталось в этом запуске.
+  StartRequest? _lastStart;
+  int _staleTunRetriesLeft = 0;
+
+  /// Номер запуска/остановки: повтор, который ждал очистку, не должен запустить ядро после «Отключить» или нового запуска.
+  int _startGeneration = 0;
 
   /// Отступы между повторами `setup()`, пока передний порт занят чужой программой (мелочи проверки #228): 2, 5 и 10 секунд — три попытки
   /// за каждый показ окна, не пачка. Новую серию начинает возврат окна (`init()`); сворачивание окна серию обрывает (`closeFront()`).
@@ -369,6 +386,9 @@ class HiddifyCoreService with InfraLogger {
       latest = [];
       statusController.add(currentState = const CoreStatus.starting());
       loggy.debug("starting");
+      _startGeneration++;
+      _lastStart = StartRequest(configPath: path, configName: name, disableMemoryLimit: disableMemoryLimit);
+      _staleTunRetriesLeft = _retryStaleTun ? 1 : 0;
       final background = await core.setupBackground(path, name);
       if (background != const CoreStatus.started()) {
         statusController.add(currentState = const CoreStatus.stopped());
@@ -394,6 +414,8 @@ class HiddifyCoreService with InfraLogger {
       // }
       // final content = await File(path).readAsString();
       // loggy.debug("starting with content: $content");
+      // W-1: скрытый адаптер убитого сеанса снимаем ДО первого запуска ядра (один раз за запуск приложения): иначе Wintun ждёт его 15 с.
+      if (_retryStaleTun) await _tunCleanup.cleanupBeforeFirstStart();
       CoreInfoResponse? res;
       GrpcError? lastError;
       const maxAttempts = 3;
@@ -470,6 +492,9 @@ class HiddifyCoreService with InfraLogger {
   TaskEither<String, Unit> stop() {
     return TaskEither(() async {
       loggy.debug("stopping");
+      // W-1: «Отключить» отменяет и повтор запуска после очистки адаптера (он мог ещё ждать pnputil)
+      _startGeneration++;
+      _staleTunRetriesLeft = 0;
       var errMsg = "";
       try {
         // T-027, Б-1: ядру говорим «остановись», только пока его держит наша служба. Служба не запущена (человек нажал «Отключить» на
@@ -498,6 +523,7 @@ class HiddifyCoreService with InfraLogger {
   TaskEither<String, Unit> restart(String path, String name, bool disableMemoryLimit) {
     return TaskEither(() async {
       loggy.debug("restarting");
+      _staleTunRetriesLeft = 0; // W-1: повтор после остатка адаптера — только для `start()`, не для перезапуска ядра с другим запросом
       // T-027, Б-1: службы нет — перезапускать нечего, порт свободен и туда ничего не шлём (как и раньше «ядро фона не запущено» не было сбоем)
       if (!_mayUseBackground) {
         loggy.debug("background core is not started, nothing to restart");
@@ -739,6 +765,63 @@ class HiddifyCoreService with InfraLogger {
     // .endWith(const CoreStatus.stopped());
   }
 
+  /// W-1: ядро сообщило, что TUN-адаптер не создать из-за остатка прошлого сеанса («configure tun interface … already exists | open existing
+  /// adapter …»), пока на экране «Подключение…» от нашего `start()`. Раньше человек видел ошибку (она приходила через 15 с: столько
+  /// Wintun ждёт устройство внутри ядра; это не таймаут автоподключения) и жал «Подключить» ещё раз. Теперь один раз: ошибка не
+  /// показывается, запуск повторяется сразу после очистки (`_retryStartAfterStaleTun`). Вторая такая же ошибка показывается как обычно.
+  /// Возвращает true — событие поглощено.
+  bool _interceptStaleTunFailure(CoreStatus next) {
+    if (!_retryStaleTun || _staleTunRetriesLeft <= 0 || next is! CoreStopped) return false;
+    if (!TunCleanupService.isStaleAdapterError(next.message)) return false;
+    final request = _lastStart;
+    // повтор только посреди нашего же запуска: «Отключить» (Stopped) и чужие остановки сюда не относятся
+    if (request == null || statusController.valueOrNull is! CoreStarting) return false;
+    _staleTunRetriesLeft--;
+    loggy.warning("TUN adapter of an earlier session is still registered (${next.message}); cleaning up and retrying the start at once");
+    unawaited(_retryStartAfterStaleTun(request, _startGeneration));
+    return true;
+  }
+
+  Future<void> _retryStartAfterStaleTun(StartRequest request, int generation) async {
+    try {
+      final removed = await _tunCleanup.cleanup();
+      loggy.info("stale TUN devices removed before the retry: $removed");
+      // ядро сразу после ошибки ещё закрывает прежний запуск и отвечает INSTANCE_NOT_STOPPED — ждём остановку (до 3 с), как в `start()`
+      for (var wait = 0; wait < 10; wait++) {
+        if (_disposed || generation != _startGeneration) {
+          loggy.info("retry of the start after a stale TUN adapter is cancelled (stopped or started again)");
+          return;
+        }
+        if (!_mayUseBackground) {
+          _publishRetryFailure("background core is not running");
+          return;
+        }
+        final res = await core.bgClient.start(request);
+        if (res.messageType == MessageType.INSTANCE_NOT_STOPPED) {
+          await Future.delayed(const Duration(milliseconds: 300));
+          continue;
+        }
+        if (res.messageType == MessageType.EMPTY || res.messageType == MessageType.ALREADY_STARTED) {
+          loggy.info("retry of the start after a stale TUN adapter accepted by the core");
+          return; // итог (подключено или ошибка) придёт по потоку состояния, как у первого запуска
+        }
+        _publishRetryFailure("${res.messageType} ${res.message}");
+        return;
+      }
+      _publishRetryFailure("the core is still stopping");
+    } catch (e) {
+      loggy.warning("retry of the start after a stale TUN adapter failed: $e");
+      _publishRetryFailure("$e");
+    }
+  }
+
+  /// Повтор не удался так, что итога по потоку состояния не будет: показываем отказ (иначе на экране осталось бы «Подключение…» навсегда).
+  void _publishRetryFailure(String message) {
+    if (_disposed || statusController.valueOrNull is! CoreStarting) return;
+    currentState = CoreStatus.stopped(alert: CoreAlert.startFailed, message: "failed to start core: $message");
+    statusController.add(currentState);
+  }
+
   /// [skipStoppedSnapshot] — поток открывает `start()` до вызова `Start`: ядро на подключении слушателя первым делом присылает своё
   /// текущее состояние (hcore/coreinfo.go: `stream.Send(currentCoreInfo())`), а оно ещё «остановлено». Раньше это превращалось в
   /// «Не подключено» на ≈ 11 мс между «Подключение…» и «Подключение…» (журнал Dart: `connection status: DISCONNECTED`; проверка #228).
@@ -777,6 +860,11 @@ class HiddifyCoreService with InfraLogger {
           .endWith(CoreInfoResponse(coreState: CoreStates.STOPPED))
           .map((event) {
             final next = CoreStatus.fromCoreInfo(event);
+            // W-1: остаток адаптера прошлого сеанса — один повтор сразу, без показа ошибки; на экране остаётся «Подключение…»
+            if (_interceptStaleTunFailure(next)) return currentState;
+            // повтор — только на исход ПЕРВОГО запуска: подключено или показанная ошибка гасят его (иначе позднее событие, например от
+            // перезапуска ядра, повторило бы запуск со старым запросом)
+            if (next is CoreStarted || (next is CoreStopped && next.alert != null)) _staleTunRetriesLeft = 0;
             // v0.1.93: «мигание» «Не подключено» при сворачивании/возврате приложения:
             // поток статуса переоткрывается и на мгновение отдаёт STOPPED, хотя VPN работает.
             // STOPPED прямо после «работает» (без «останавливается») показываем с задержкой 2 с —
