@@ -16,7 +16,7 @@ index 8d16bf6..6298ccc 100644
  ios-full: lib_install
  	gomobile bind -v  -target ios,iossimulator,tvos,tvossimulator,macos -libname=hiddify-core -tags=$(TAGS),$(IOS_ADD_TAGS) -trimpath -ldflags="$(LDFLAGS)" -o $(BINDIR)/$(PRODUCT_NAME).xcframework github.com/sagernet/sing-box/experimental/libbox ./platform/mobile 
 diff --git a/v2/config/builder.go b/v2/config/builder.go
-index 0c76f1e..3db394a 100644
+index 0c76f1e..a56efb4 100644
 --- a/v2/config/builder.go
 +++ b/v2/config/builder.go
 @@ -50,7 +50,7 @@ const (
@@ -151,7 +151,19 @@ index 0c76f1e..3db394a 100644
  		}
  	}
  }
-@@ -984,6 +984,14 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
+@@ -762,6 +762,11 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
+ 	// 	},
+ 	// },	}
+ 
++	// PIXELLNET T-035: «Отключить для приложений» on the desktop: the programs the user ticked go
++	// direct (or, in the other mode, only they use the proxy). One rule, ahead of every rule that
++	// sends traffic somewhere, behind the DNS hijack (see pixellnetPerAppProcessRules).
++	routeRules = append(routeRules, pixellnetPerAppProcessRules(hopt)...)
++
+ 	appRules := buildAppRouteRules(hopt)
+ 	useAppRules := hopt.RouteRule != nil && hopt.RouteRule.RouteRule != nil
+ 	if useAppRules {
+@@ -984,6 +989,14 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
  		})
  	}
  	if !useAppRules && hopt.Region != "other" {
@@ -166,7 +178,7 @@ index 0c76f1e..3db394a 100644
  		dnsRules = append(dnsRules, option.DefaultDNSRule{
  			RawDefaultDNSRule: option.RawDefaultDNSRule{
  				DomainSuffix: []string{"." + hopt.Region},
-@@ -993,7 +1001,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
+@@ -993,7 +1006,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
  				RouteOptions: option.DNSRouteActionOptions{
  					Server: DNSMultiDirectTag,
  					AbstractDNSRouteActionOptions: option.AbstractDNSRouteActionOptions{
@@ -175,7 +187,7 @@ index 0c76f1e..3db394a 100644
  						IPv6ByOutbound: ipv6ByOutbound(hopt, OutboundDirectTag),
  						RewriteTTL:     &DEFAULT_DNS_TTL,
  						BypassIfFailed: false,
-@@ -1028,7 +1036,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
+@@ -1028,7 +1041,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
  				RouteOptions: option.DNSRouteActionOptions{
  					Server: DNSMultiDirectTag,
  					AbstractDNSRouteActionOptions: option.AbstractDNSRouteActionOptions{
@@ -184,7 +196,7 @@ index 0c76f1e..3db394a 100644
  						IPv6ByOutbound: ipv6ByOutbound(hopt, OutboundDirectTag),
  						RewriteTTL:     &DEFAULT_DNS_TTL,
  						BypassIfFailed: false,
-@@ -1037,6 +1045,76 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
+@@ -1037,6 +1050,76 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
  			},
  		})
  
@@ -322,6 +334,21 @@ index a9d199c..a4c40e7 100644
  			},
  			Final: DNSMultiRemoteTag,
  
+diff --git a/v2/config/hiddify_option.go b/v2/config/hiddify_option.go
+index 6932ebe..f007e93 100644
+--- a/v2/config/hiddify_option.go
++++ b/v2/config/hiddify_option.go
+@@ -66,6 +66,10 @@ type HiddifyOptions struct {
+ 	// passed its check on this device; else it gets Chrome's uTLS. On unless false.
+ 	UseSystemTLSEngine *bool `json:"use-system-tls-engine,omitempty"`
+ 
++	// PIXELLNET T-035: the desktop's "disable for apps" list, by process name (pixellnet_per_app.go).
++	// Unlike route-rule it leaves the region rules alone.
++	PerAppProcess *PerAppProcessOptions `json:"per-app-process,omitempty"`
++
+ 	DNSOptions
+ 	InboundOptions
+ 	URLTestOptions
 diff --git a/v2/config/pixellnet.go b/v2/config/pixellnet.go
 new file mode 100644
 index 0000000..f833fc2
@@ -466,6 +493,121 @@ index 0000000..f833fc2
 +			IgnoreRanges: dnsGroupIgnoreRanges,
 +		},
 +	}
++}
+diff --git a/v2/config/pixellnet_per_app.go b/v2/config/pixellnet_per_app.go
+new file mode 100644
+index 0000000..96daa89
+--- /dev/null
++++ b/v2/config/pixellnet_per_app.go
+@@ -0,0 +1,109 @@
++package config
++
++import (
++	"strings"
++
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/option"
++)
++
++// PIXELLNET T-035 (15.12.2026): «Отключить для приложений» on Windows.
++//
++// On Android the list lives in the VPN service (it adds or leaves out packages when it opens the
++// TUN). A Windows TUN takes every process, so the programs are told apart here, by the name of the
++// process that owns the connection (sing-box finds it by the connection's local port). The names
++// come from the app ("chrome.exe", the file name of the process as Windows reports it).
++//
++// Why a field of its own and not the app's "route-rule" list: any "route-rule" (even an empty one)
++// makes buildAppRouteRules replace the block-ads, bypass-lan and region rules (.ru, geosite-ru,
++// the Yandex and VK rules of this patch), so the first program ticked would send every Russian
++// site through the exit (v0.1.98 had that very bug for an empty list). This list adds one route
++// rule and leaves everything else as it is.
++
++// The modes of PerAppProcessOptions, the same words as the app's PerAppProxyMode.
++const (
++	// PerAppModeExclude: the listed programs go direct, everything else as usual.
++	PerAppModeExclude = "exclude"
++	// PerAppModeInclude: only the listed programs use the proxy, every other process goes direct.
++	PerAppModeInclude = "include"
++)
++
++// PerAppProcessOptions is the desktop's "disable for apps" list, by process name. Nothing is done
++// without a mode, with another mode, or without a usable name: the traffic then goes as if the
++// list did not exist.
++type PerAppProcessOptions struct {
++	Mode  string   `json:"mode,omitempty"`
++	Names []string `json:"names,omitempty"`
++}
++
++// perAppProcessNames cleans the names for sing-box's process_name, which compares them exactly
++// (the file name of the process's path, case included): a name with a path or a blank one is
++// dropped, and the lower case form goes beside the given one, as Windows does not tell
++// Chrome.exe from chrome.exe.
++func perAppProcessNames(names []string) []string {
++	var out []string
++	seen := map[string]bool{}
++	add := func(name string) {
++		if !seen[name] {
++			seen[name] = true
++			out = append(out, name)
++		}
++	}
++	for _, name := range names {
++		name = strings.TrimSpace(name)
++		if name == "" || strings.ContainsAny(name, "\\/\x00") {
++			continue
++		}
++		add(name)
++		add(strings.ToLower(name))
++	}
++	return out
++}
++
++// pixellnetPerAppProcessRules is the one route rule of the list, or none.
++//
++// exclude: process_name → direct. include: the same names inverted → direct, that is every
++// process but the listed ones (and a connection no process could be found for) goes direct; the
++// listed programs fall through to the rules below, the region ones among them, as they would
++// with no list.
++//
++// It stands right after the rules that must see every connection first (the IPv6 refusal, sniff,
++// hijack-dns and the PIXELLNET range), and before everything that sends traffic anywhere (the
++// app's own rules, the region rules). The DNS hijack stays ahead of it on purpose: Windows asks
++// DNS through its DNS Client service, not through the program, and the NRPT rule of the app
++// sends those queries to the TUN, so they have to reach the core's DNS the same way for every
++// program. A direct connection to a fake IP is turned back into its name by the router, and the
++// name is resolved by the direct DNS (default_domain_resolver), so a program that goes direct
++// does not depend on the remote DNS.
++func pixellnetPerAppProcessRules(hopt *HiddifyOptions) []option.Rule {
++	if hopt == nil || hopt.PerAppProcess == nil {
++		return nil
++	}
++	invert := false
++	switch hopt.PerAppProcess.Mode {
++	case PerAppModeExclude:
++	case PerAppModeInclude:
++		invert = true
++	default:
++		return nil
++	}
++	names := perAppProcessNames(hopt.PerAppProcess.Names)
++	if len(names) == 0 {
++		return nil
++	}
++	return []option.Rule{{
++		Type: C.RuleTypeDefault,
++		DefaultOptions: option.DefaultRule{
++			RawDefaultRule: option.RawDefaultRule{
++				ProcessName: names,
++				Invert:      invert,
++			},
++			RuleAction: option.RuleAction{
++				Action: C.RuleActionTypeRoute,
++				RouteOptions: option.RouteActionOptions{
++					Outbound: OutboundDirectTag,
++				},
++			},
++		},
++	}}
 +}
 diff --git a/v2/config/pixellnettest/autoselect_test.go b/v2/config/pixellnettest/autoselect_test.go
 new file mode 100644
@@ -1044,6 +1186,313 @@ index 0000000..930f744
 +		require.NotNil(t, off[section], "%s is not in the config without the Clash API", section)
 +		require.Equal(t, on[section], off[section], "%s differs with the Clash API on and off", section)
 +	}
++}
+diff --git a/v2/config/pixellnettest/per_app_test.go b/v2/config/pixellnettest/per_app_test.go
+new file mode 100644
+index 0000000..bea8902
+--- /dev/null
++++ b/v2/config/pixellnettest/per_app_test.go
+@@ -0,0 +1,301 @@
++package pixellnettest
++
++// PIXELLNET T-035: «Отключить для приложений» on Windows. The list of programs (process names) the
++// app sends in "per-app-process" becomes ONE route rule; everything else in the config stays as it
++// is. The point of a field of its own (and not "route-rule") is the last test group here: with
++// "route-rule" set, the region rules (.ru, geosite-ru, Yandex/VK) are dropped from the config.
++//
++//	go test -count=1 -ldflags=-checklinkname=0 -tags "with_awg,..." -run PerApp ./v2/config/pixellnettest/
++
++import (
++	"context"
++	stdjson "encoding/json"
++	"strings"
++	"testing"
++
++	"github.com/hiddify/hiddify-core/v2/config"
++	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/experimental/libbox"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing-box/route/rule"
++	"github.com/sagernet/sing/common/json"
++	"github.com/stretchr/testify/require"
++)
++
++// builtRoute is the route part of the config the core starts sing-box with: built, encoded as
++// hcore/service.go does, and parsed back as sing-box does.
++func builtRoute(t *testing.T, opt *config.HiddifyOptions) (context.Context, *option.RouteOptions, *option.DNSOptions) {
++	t.Helper()
++	ctx := libbox.BaseContext(nil)
++	options, err := config.BuildConfig(ctx, opt, &config.ReadOptions{Options: profile(t, []string{"A", "B"})})
++	require.NoError(t, err)
++	content, err := json.MarshalContext(ctx, options)
++	require.NoError(t, err)
++	parsed, err := json.UnmarshalExtendedContext[option.Options](ctx, content)
++	require.NoError(t, err)
++	require.NotNil(t, parsed.Route)
++	require.NotNil(t, parsed.DNS)
++	return ctx, parsed.Route, parsed.DNS
++}
++
++func perApp(mode string, names ...string) *config.PerAppProcessOptions {
++	return &config.PerAppProcessOptions{Mode: mode, Names: names}
++}
++
++func optionsWith(region string, list *config.PerAppProcessOptions) *config.HiddifyOptions {
++	opt := config.DefaultHiddifyOptions()
++	opt.Region = region
++	opt.PerAppProcess = list
++	return opt
++}
++
++// jsonOf makes rules comparable: the JSON sing-box would read back.
++func jsonOf(t *testing.T, ctx context.Context, value any) string {
++	t.Helper()
++	content, err := json.MarshalContext(ctx, value)
++	require.NoError(t, err)
++	return string(content)
++}
++
++func ruleJSONs(t *testing.T, ctx context.Context, rules []option.Rule) []string {
++	t.Helper()
++	out := make([]string, 0, len(rules))
++	for _, item := range rules {
++		out = append(out, jsonOf(t, ctx, item))
++	}
++	return out
++}
++
++func dnsRuleJSONs(t *testing.T, ctx context.Context, rules []option.DNSRule) []string {
++	t.Helper()
++	out := make([]string, 0, len(rules))
++	for _, item := range rules {
++		out = append(out, jsonOf(t, ctx, item))
++	}
++	return out
++}
++
++// processRules are the rules that look at the process.
++func processRules(rules []option.Rule) []int {
++	var at []int
++	for i, item := range rules {
++		if len(item.DefaultOptions.ProcessName) > 0 {
++			at = append(at, i)
++		}
++	}
++	return at
++}
++
++func actionAt(rules []option.Rule, i int) string { return rules[i].DefaultOptions.RuleAction.Action }
++
++func TestPerAppExcludeIsOneDirectRuleAfterTheDNSHijack(t *testing.T) {
++	_, route, _ := builtRoute(t, optionsWith("ru", perApp(config.PerAppModeExclude, "Chrome.exe", "max.exe")))
++	at := processRules(route.Rules)
++	require.Len(t, at, 1, "exactly one rule looks at the process")
++	got := route.Rules[at[0]].DefaultOptions
++	require.Equal(t, []string{"Chrome.exe", "chrome.exe", "max.exe"}, []string(got.ProcessName))
++	require.False(t, got.Invert)
++	require.Equal(t, C.RuleActionTypeRoute, got.Action)
++	require.Equal(t, config.OutboundDirectTag, got.RouteOptions.Outbound)
++
++	// the DNS hijack is ahead of it: the queries of every program reach the core's DNS the same way
++	hijack := -1
++	for i := 0; i < at[0]; i++ {
++		if actionAt(route.Rules, i) == C.RuleActionTypeHijackDNS {
++			hijack = i
++		}
++	}
++	require.GreaterOrEqual(t, hijack, 0, "no hijack-dns rule before the per-app rule")
++	// and nothing that sends traffic anywhere is: only the rules the core puts first
++	for i := 0; i < at[0]; i++ {
++		switch actionAt(route.Rules, i) {
++		case C.RuleActionTypeSniff, C.RuleActionTypeHijackDNS, C.RuleActionTypeReject:
++		default:
++			// the one earlier route rule is the PIXELLNET range, to the main detour
++			require.Equal(t, config.OutboundMainDetour, route.Rules[i].DefaultOptions.RouteOptions.Outbound, "rule %d", i)
++			require.NotEmpty(t, route.Rules[i].DefaultOptions.IPCIDR, "rule %d", i)
++		}
++	}
++}
++
++func TestPerAppIncludeIsTheSameNamesInverted(t *testing.T) {
++	_, route, _ := builtRoute(t, optionsWith("ru", perApp(config.PerAppModeInclude, "telegram.exe")))
++	at := processRules(route.Rules)
++	require.Len(t, at, 1)
++	got := route.Rules[at[0]].DefaultOptions
++	require.Equal(t, []string{"telegram.exe"}, []string(got.ProcessName))
++	require.True(t, got.Invert, "include: every process but the listed ones goes direct")
++	require.Equal(t, C.RuleActionTypeRoute, got.Action)
++	require.Equal(t, config.OutboundDirectTag, got.RouteOptions.Outbound)
++	hijack := false
++	for i := 0; i < at[0]; i++ {
++		hijack = hijack || actionAt(route.Rules, i) == C.RuleActionTypeHijackDNS
++	}
++	require.True(t, hijack, "no hijack-dns rule before the per-app rule")
++}
++
++// The rule is the ONLY difference: the other route rules, the rule-sets and the DNS rules are
++// the ones of a config without the list, in the same order. That keeps the region rules (.ru,
++// geosite-ru/geoip-ru, the Yandex and VK ones), block-ads and bypass-lan.
++func TestPerAppChangesNothingButItsRule(t *testing.T) {
++	variants := map[string]func(*config.HiddifyOptions){
++		"region other": func(o *config.HiddifyOptions) { o.Region = "other" },
++		"region ru":    func(o *config.HiddifyOptions) { o.Region = "ru" },
++		"region ru, bypass lan, block ads, block quic": func(o *config.HiddifyOptions) {
++			o.Region, o.BypassLAN, o.BlockAds, o.BlockQuic = "ru", true, true, true
++		},
++		"region ru, fake dns": func(o *config.HiddifyOptions) { o.Region, o.EnableFakeDNS = "ru", true },
++	}
++	for name, setup := range variants {
++		for _, mode := range []string{config.PerAppModeExclude, config.PerAppModeInclude} {
++			t.Run(name+"/"+mode, func(t *testing.T) {
++				without := config.DefaultHiddifyOptions()
++				setup(without)
++				with := config.DefaultHiddifyOptions()
++				setup(with)
++				with.PerAppProcess = perApp(mode, "a.exe", "b.exe")
++
++				ctx, routeWithout, dnsWithout := builtRoute(t, without)
++				_, routeWith, dnsWith := builtRoute(t, with)
++
++				at := processRules(routeWith.Rules)
++				require.Len(t, at, 1)
++				require.Empty(t, processRules(routeWithout.Rules))
++				before := ruleJSONs(t, ctx, routeWithout.Rules)
++				after := ruleJSONs(t, ctx, routeWith.Rules)
++				require.Len(t, after, len(before)+1)
++				// remove the one rule: what is left is the config without the list, rule for rule
++				left := append(append([]string{}, after[:at[0]]...), after[at[0]+1:]...)
++				require.Equal(t, before, left)
++
++				require.Equal(t, jsonOf(t, ctx, routeWithout.RuleSet), jsonOf(t, ctx, routeWith.RuleSet), "rule-sets")
++				require.Equal(t, routeWithout.Final, routeWith.Final, "final")
++				require.Equal(t, dnsRuleJSONs(t, ctx, dnsWithout.Rules), dnsRuleJSONs(t, ctx, dnsWith.Rules), "DNS rules")
++			})
++		}
++	}
++}
++
++// With region ru the region rules are in the config, and the list leaves them there.
++func TestPerAppKeepsTheRegionRules(t *testing.T) {
++	for _, mode := range []string{config.PerAppModeExclude, config.PerAppModeInclude} {
++		t.Run(mode, func(t *testing.T) {
++			ctx, route, _ := builtRoute(t, optionsWith("ru", perApp(mode, "chrome.exe")))
++			joined := strings.Join(ruleJSONs(t, ctx, route.Rules), "\n")
++			require.Contains(t, joined, `"domain_suffix":".ru"`, "the .ru rule is gone")
++			require.Contains(t, joined, `"geosite-ru"`, "the geosite-ru rule is gone")
++			require.Contains(t, joined, ".yandex.net", "the Yandex rule of the patch is gone")
++			require.Contains(t, joined, "77.88.0.0/18", "the Yandex address rule of the patch is gone")
++		})
++	}
++}
++
++// No list, no mode, an unknown mode, no usable name: the config is the one without it.
++func TestPerAppDoesNothingWithoutAUsableList(t *testing.T) {
++	ctx, base, baseDNS := builtRoute(t, optionsWith("ru", nil))
++	require.Empty(t, processRules(base.Rules))
++	cases := map[string]*config.PerAppProcessOptions{
++		"empty struct":    {},
++		"no mode":         perApp("", "a.exe"),
++		"unknown mode":    perApp("all", "a.exe"),
++		"off":             perApp("off", "a.exe"),
++		"exclude, empty":  perApp(config.PerAppModeExclude),
++		"include, empty":  perApp(config.PerAppModeInclude),
++		"blank names":     perApp(config.PerAppModeExclude, "", "   "),
++		"names with path": perApp(config.PerAppModeExclude, `C:\Apps\a.exe`, "dir/a.exe"),
++	}
++	for name, list := range cases {
++		t.Run(name, func(t *testing.T) {
++			_, route, dns := builtRoute(t, optionsWith("ru", list))
++			require.Equal(t, ruleJSONs(t, ctx, base.Rules), ruleJSONs(t, ctx, route.Rules))
++			require.Equal(t, dnsRuleJSONs(t, ctx, baseDNS.Rules), dnsRuleJSONs(t, ctx, dns.Rules))
++		})
++	}
++}
++
++func TestPerAppNamesAreCleanedAndGetALowerCaseForm(t *testing.T) {
++	_, route, _ := builtRoute(t, optionsWith("ru", perApp(config.PerAppModeExclude,
++		" Foo.EXE ", "", `x\y.exe`, "foo.exe", "bar.exe", "Bar.exe")))
++	at := processRules(route.Rules)
++	require.Len(t, at, 1)
++	require.Equal(t, []string{"Foo.EXE", "foo.exe", "bar.exe", "Bar.exe"}, []string(route.Rules[at[0]].DefaultOptions.ProcessName))
++}
++
++// The JSON the app sends (settingsJson in lib/hiddifycore): the key, the shape, and the null the
++// app sends where it has no list (Android, no programs ticked).
++func TestPerAppReadsTheJSONOfTheApp(t *testing.T) {
++	read := func(t *testing.T, text string) *config.HiddifyOptions {
++		t.Helper()
++		opt := config.DefaultHiddifyOptions()
++		require.NoError(t, stdjson.Unmarshal([]byte(text), opt)) // as hcore/buildconfighelper.go does
++		return opt
++	}
++	t.Run("list", func(t *testing.T) {
++		opt := read(t, `{"region":"ru","per-app-process":{"mode":"exclude","names":["Max.exe","chrome.exe"]}}`)
++		_, route, _ := builtRoute(t, opt)
++		at := processRules(route.Rules)
++		require.Len(t, at, 1)
++		require.Equal(t, []string{"Max.exe", "max.exe", "chrome.exe"}, []string(route.Rules[at[0]].DefaultOptions.ProcessName))
++	})
++	t.Run("null", func(t *testing.T) {
++		opt := read(t, `{"region":"ru","per-app-process":null}`)
++		_, route, _ := builtRoute(t, opt)
++		require.Empty(t, processRules(route.Rules))
++	})
++	t.Run("absent", func(t *testing.T) {
++		opt := read(t, `{"region":"ru"}`)
++		_, route, _ := builtRoute(t, opt)
++		require.Empty(t, processRules(route.Rules))
++	})
++}
++
++// What sing-box's own matcher does with the rule: it takes the file name of the process path, so
++// the names must be the file names as Windows reports them (Chrome.exe or chrome.exe alike).
++func TestPerAppRuleMatchesTheWayWindowsNamesProcesses(t *testing.T) {
++	owner := func(path string) *adapter.InboundContext {
++		return &adapter.InboundContext{ProcessInfo: &adapter.ConnectionOwner{ProcessPaths: []string{path}}}
++	}
++	build := func(t *testing.T, mode string) adapter.Rule {
++		t.Helper()
++		ctx, route, _ := builtRoute(t, optionsWith("ru", perApp(mode, "Chrome.exe")))
++		at := processRules(route.Rules)
++		require.Len(t, at, 1)
++		compiled, err := rule.NewRule(ctx, log.NewNOPFactory().Logger(), route.Rules[at[0]], false)
++		require.NoError(t, err)
++		return compiled
++	}
++	const (
++		chrome  = "C:/Program Files/Google/Chrome/Application/Chrome.exe"
++		chrLow  = "C:/Program Files/Google/Chrome/Application/chrome.exe"
++		other   = "C:/Program Files/Other/Other.exe"
++		chrome2 = "C:/Program Files/Google/Chrome/Application/chrome.exe.bak"
++	)
++	t.Run("exclude", func(t *testing.T) {
++		compiled := build(t, config.PerAppModeExclude)
++		require.True(t, compiled.Match(owner(chrome)))
++		require.True(t, compiled.Match(owner(chrLow)))
++		require.False(t, compiled.Match(owner(other)))
++		require.False(t, compiled.Match(owner(chrome2)))
++		require.False(t, compiled.Match(&adapter.InboundContext{}), "a connection no process was found for stays in the tunnel")
++	})
++	t.Run("include", func(t *testing.T) {
++		compiled := build(t, config.PerAppModeInclude)
++		require.False(t, compiled.Match(owner(chrome)), "a listed program stays in the tunnel")
++		require.False(t, compiled.Match(owner(chrLow)))
++		require.True(t, compiled.Match(owner(other)), "any other program goes direct")
++		require.True(t, compiled.Match(&adapter.InboundContext{}), "so does a connection no process was found for")
++	})
++}
++
++// The reason for a field of its own, kept as a test so that nobody "simplifies" the list into
++// route-rule: any route-rule, even empty, takes the region rules out of the config.
++func TestRouteRuleWouldDropTheRegionRules(t *testing.T) {
++	opt := config.DefaultHiddifyOptions()
++	opt.Region = "ru"
++	require.NoError(t, stdjson.Unmarshal([]byte(`{"route-rule":{"rules":[{"list_order":0,"enabled":true,"name":"x","outbound":"direct","process_name":["a.exe"]}]}}`), opt))
++	ctx, route, _ := builtRoute(t, opt)
++	joined := strings.Join(ruleJSONs(t, ctx, route.Rules), "\n")
++	require.NotContains(t, joined, "geosite-ru", "route-rule no longer drops the region rules: the per-app field may be folded into it")
 +}
 diff --git a/v2/grpcguard/grpcguard.go b/v2/grpcguard/grpcguard.go
 new file mode 100644

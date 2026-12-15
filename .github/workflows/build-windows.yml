@@ -64,6 +64,15 @@ jobs:
         working-directory: hiddify-core
         run: go test -count=1 -v -ldflags=-checklinkname=0 -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_grpc,with_awg,tfogo_checklinkname0,with_conntrack" -run Monitoring ./v2/config/pixellnettest/
 
+      # T-035 (15.12): «Отключить для приложений» на Windows. Список программ приложения («per-app-process») — ОДНО правило маршрута
+      # (имя процесса → напрямую), после перехвата DNS и до остальных; всё остальное в конфиге (регион .ru, Яндекс и VK, блок рекламы,
+      # свои правила) остаётся как без списка — в отличие от «route-rule», которое эти правила выбрасывает. Правило проверяется
+      # и самим сопоставлением sing-box (регистр имени, режим «только эти»). Убрать вставку, поставить правило первым, снять
+      # «invert», перенести список в route-rule — тест красный.
+      - name: Core per-app process rule tests (one direct rule, region rules stay) - gate
+        working-directory: hiddify-core
+        run: go test -count=1 -v -ldflags=-checklinkname=0 -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_grpc,with_awg,tfogo_checklinkname0,with_conntrack" -run PerApp ./v2/config/pixellnettest/
+
       - name: Build hiddify-core.dll + HiddifyCli.exe
         working-directory: hiddify-core
         run: |
