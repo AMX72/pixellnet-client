@@ -8,8 +8,10 @@ closed the app only once, in InitializeSetup. These gates keep the fix from bein
   * the app is closed again in PrepareToInstall, at the start of ssInstall, before every copied
     file (BeforeInstall on the [Files] entry) and by a timer that runs from ssInstall to
     ssPostInstall (it fires inside Inno's wait for a busy file, i.e. it is the "retry");
-  * the old stale-adapter cleanup, [UninstallRun] (autostart task, DNS rule) and the
-    "run after install" entry are still there;
+  * the hidden (not present) "sing-tun Tunnel" adapters of the killed app are removed after the files are copied
+    (W-1, 15.12.2026): pnputil /enum-devices /disconnected + /problem, then /remove-device, never "happ", never a
+    working adapter; the old Get-NetAdapter | Remove-NetAdapter line (it never worked) must not come back;
+  * [UninstallRun] (autostart task, DNS rule) and the "run after install" entry are still there;
   * no restartreplace on app files, AppMutex not set (see the comment in [Setup]);
   * [Code] has balanced begin/end and ASCII-only string literals (the file has no BOM).
 
@@ -174,9 +176,9 @@ def run_gates(iss_path):
     init = body("InitializeSetup")
     gate("InitializeSetup exists and ends with Result := True", init is not None and re.search(r"Result\s*:=\s*True", init))
     gate("InitializeSetup closes the app", init is not None and re.search(r"\bCloseAppAndWait\b", init))
-    gate("InitializeSetup keeps the stale sing-tun adapter cleanup after closing the app",
-         init is not None and "sing-tun" in init and re.search(r"\bCloseAppAndWait\b", init)
-         and init.index("sing-tun") > re.search(r"\bCloseAppAndWait\b", init).start())
+    gate("[Code] has no Get-NetAdapter / Remove-NetAdapter (it never worked: not-present devices are invisible to it, "
+         "and Remove-NetAdapter does not exist on Windows 10)",
+         not re.search(r"Get-NetAdapter|Remove-NetAdapter", code_str))
     prep = body("PrepareToInstall")
     gate("PrepareToInstall closes the app again", prep is not None and re.search(r"\bCloseAppIfRunning\b", prep))
     gate("PrepareToInstall does not block the install (Result := '')",
@@ -188,6 +190,34 @@ def run_gates(iss_path):
          step is not None and re.search(r"ssPostInstall\s+then\s+begin\s+StopGuardTimer\b", step, re.S))
     deinit = body("DeinitializeSetup")
     gate("DeinitializeSetup stops the timer (aborted install)", deinit is not None and re.search(r"\bStopGuardTimer\b", deinit))
+
+    # hidden (not present) adapters of the killed app (W-1)
+    gate("CurStepChanged(ssPostInstall) removes the hidden sing-tun adapters AFTER stopping the timer (RemoveStaleTunDevices)",
+         step is not None and re.search(r"ssPostInstall\s+then\s+begin\s+StopGuardTimer\b[^;]*;.*?\bRemoveStaleTunDevices\b", step, re.S))
+    stale = body("RemoveStaleTunDevices")
+    gate("RemoveStaleTunDevices lists Net devices with pnputil: /enum-devices /disconnected and /problem, /class Net",
+         stale is not None and all(t in stale for t in ("/enum-devices ", "'/disconnected'", "'/problem'", "/class Net")))
+    gate("RemoveStaleTunDevices removes only what ParseStaleTunIds found (pnputil /remove-device, Ids[I]; the only /remove-device in [Code])",
+         stale is not None and "ParseStaleTunIds" in stale
+         and re.search(r"RunPnputil\(Pnputil,\s*'/remove-device \"'\s*\+\s*Ids\[I\]\s*\+\s*'\"'", stale)
+         and code_str.count("/remove-device") == 1)
+    gate("RemoveStaleTunDevices calls the 64-bit pnputil ({sys}, EnableFsRedirection off and restored in finally)",
+         stale is not None and "{sys}" in stale and "FileExists(Pnputil)" in stale and re.search(r"EnableFsRedirection\(False\)", stale)
+         and re.search(r"finally\s+if\s+IsWin64\s+then\s+EnableFsRedirection\(RedirectionWas\)", stale, re.S | re.I))
+    add_id = body("AddStaleTunId")
+    gate("AddStaleTunId takes only sing-tun devices and never a Happ one",
+         add_id is not None and re.search(r"not\s+IsTun", add_id) and re.search(r"\bIsHapp\b", add_id))
+    parse = body("ParseStaleTunIds")
+    tun_const = re.search(r"(?i)\bTunDescriptionUpper\s*=\s*'([^']+)'", code_str)
+    gate("ParseStaleTunIds matches the description 'sing-tun Tunnel' (upper case) and marks 'HAPP' blocks",
+         parse is not None and tun_const and tun_const.group(1) == "SING-TUN TUNNEL"
+         and "TunDescriptionUpper" in parse and "'HAPP'" in parse)
+    find_id = body("FindTunInstanceId")
+    gate("FindTunInstanceId reads only SWD\\WINTUN\\{GUID} (49 characters, any letter case)",
+         find_id is not None and "'SWD\\WINTUN\\{'" in find_id and "Uppercase(" in find_id and "49" in find_id and "P + 48" in find_id)
+    runner = body("RunPnputil")
+    gate("RunPnputil starts pnputil through cmd with the output redirected to a file (the output is localized, only the IDs are read)",
+         runner is not None and "{cmd}" in runner and "2>&1" in runner and "Exec(" in runner)
 
     # timer (retry inside Inno's wait for a busy file)
     timer_proc = body("GuardTimerProc")
@@ -226,7 +256,8 @@ def run_gates(iss_path):
     # Examples\CodeDll.iss of the SAME version.
     bad_types = sorted({m.group(0) for m in re.finditer(r"\b(?:NativeInt|NativeUInt|UINT_PTR|UINT|DWORD|HWND)\b", code_nostr)})
     gate("[Code] uses only types known to Inno Setup 6 (no NativeInt, UINT_PTR, UINT, DWORD, HWND)", not bad_types, ", ".join(bad_types))
-    for name in ("KillApp", "CloseAppAndWait", "CloseAppIfRunning", "AppIsRunning", "GuardAppBeforeFile", "GuardTimerProc", "StartGuardTimer", "StopGuardTimer"):
+    for name in ("KillApp", "CloseAppAndWait", "CloseAppIfRunning", "AppIsRunning", "GuardAppBeforeFile", "GuardTimerProc", "StartGuardTimer", "StopGuardTimer",
+                 "RunPnputil", "FindTunInstanceId", "AddStaleTunId", "ParseStaleTunIds", "RemoveStaleTunDevices"):
         gate(f"[Code] defines {name}", body(name) is not None)
 
     return results

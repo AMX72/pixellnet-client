@@ -287,15 +287,147 @@ begin
   end;
 end;
 
-function InitializeSetup(): Boolean;
+// ---- Hidden (not present) TUN adapters left by the killed app (W-1, 15.12.2026) ----------------------
+// taskkill /F does not let the app close its Wintun adapter. The adapter stays in Windows as a NOT PRESENT
+// device SWD\WINTUN\{GUID} (description "sing-tun Tunnel"; the GUID is computed from the adapter name, so the next
+// run of the app asks for the very same device). Wintun then waits 15 s for it (WaitForInterface) and fails with
+// "create adapter: Cannot create a file when that file already exists. | open existing adapter: Element not found."
+// The old cleanup here (Get-NetAdapter | Remove-NetAdapter) never worked: Get-NetAdapter does not list not-present
+// devices, and Remove-NetAdapter does not exist on Windows 10 (checked on 10.0.19044).
+// Now, after the files are copied (the app is closed, the device is long not present, the app cannot start yet) we ask
+// pnputil for the Net devices that are not connected (/disconnected) or have a problem (/problem) and remove those whose
+// description is "sing-tun Tunnel" - never the ones that contain "happ", never a present working adapter.
+// pnputil /remove-device needs Windows 10 2004 or newer; on older systems nothing is removed (the app itself retries).
+// Output of pnputil is localized, so only the locale-free parts are read: the instance ID and the description.
+// The system folder is taken as {sys} with file system redirection off (Setup is a 32-bit program): 64-bit pnputil.
+const
+  TunDescriptionUpper = 'SING-TUN TUNNEL';
+
+// Runs pnputil with Args through cmd, stdout and stderr go to OutFile. Result: exit code, or -1 if it did not start.
+function RunPnputil(const Pnputil, Args, OutFile: String): Integer;
 var
   ResultCode: Integer;
 begin
+  Result := -1;
+  DeleteFile(OutFile);
+  if Exec(ExpandConstant('{cmd}'), '/C ""' + Pnputil + '" ' + Args + ' > "' + OutFile + '" 2>&1"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Result := ResultCode;
+end;
+
+// 'SWD\WINTUN\{GUID}' (49 characters, any letter case: pnputil prints 'SWD\Wintun\') in a line, or ''.
+function FindTunInstanceId(const Line: String): String;
+var
+  P: Integer;
+begin
+  Result := '';
+  P := Pos('SWD\WINTUN\{', Uppercase(Line));
+  if P > 0 then begin
+    if (Length(Line) >= P + 48) and (Line[P + 48] = '}') then
+      Result := Copy(Line, P, 49);
+  end;
+end;
+
+// Adds Id to Ids if it is a sing-tun device (IsTun), not a Happ one (IsHapp) and not there yet.
+procedure AddStaleTunId(const Id: String; IsTun, IsHapp: Boolean; var Ids: TArrayOfString);
+var
+  I, N: Integer;
+begin
+  if (Id = '') or (not IsTun) or IsHapp then
+    Exit;
+  N := GetArrayLength(Ids);
+  for I := 0 to N - 1 do begin
+    if CompareText(Ids[I], Id) = 0 then
+      Exit;
+  end;
+  SetArrayLength(Ids, N + 1);
+  Ids[N] := Id;
+end;
+
+// Instance IDs of the "sing-tun Tunnel" devices in the output of pnputil /enum-devices. A device is a block of lines
+// separated from the next one by an empty line (or by the next line with an instance ID).
+procedure ParseStaleTunIds(const Lines: TArrayOfString; var Ids: TArrayOfString);
+var
+  I: Integer;
+  Line, Upper, NewId, CurId: String;
+  IsTun, IsHapp: Boolean;
+begin
+  CurId := '';
+  IsTun := False;
+  IsHapp := False;
+  for I := 0 to GetArrayLength(Lines) - 1 do begin
+    Line := Trim(Lines[I]);
+    Upper := Uppercase(Line);
+    if Line = '' then begin
+      AddStaleTunId(CurId, IsTun, IsHapp, Ids);
+      CurId := '';
+      IsTun := False;
+      IsHapp := False;
+    end else begin
+      NewId := FindTunInstanceId(Line);
+      if NewId <> '' then begin
+        if CurId <> '' then begin
+          AddStaleTunId(CurId, IsTun, IsHapp, Ids);
+          IsTun := False;
+          IsHapp := False;
+        end;
+        CurId := NewId;
+      end;
+      if Pos(TunDescriptionUpper, Upper) > 0 then
+        IsTun := True;
+      if Pos('HAPP', Upper) > 0 then
+        IsHapp := True;
+    end;
+  end;
+  AddStaleTunId(CurId, IsTun, IsHapp, Ids);
+end;
+
+procedure RemoveStaleTunDevices(const Stage: String);
+var
+  Pnputil, OutFile, Filter: String;
+  Lines, Ids: TArrayOfString;
+  Pass, I, Code: Integer;
+  RedirectionWas: Boolean;
+begin
+  SetArrayLength(Ids, 0);
+  RedirectionWas := True;
+  if IsWin64 then
+    RedirectionWas := EnableFsRedirection(False);
+  try
+    Pnputil := ExpandConstant('{sys}\pnputil.exe');
+    if not FileExists(Pnputil) then begin
+      Log('PIXELLNET installer: pnputil.exe not found, hidden sing-tun adapters not checked (' + Stage + ')');
+      Exit;
+    end;
+    for Pass := 1 to 2 do begin
+      if Pass = 1 then
+        Filter := '/disconnected'
+      else
+        Filter := '/problem';
+      OutFile := ExpandConstant('{tmp}') + '\pxl-pnp-enum' + IntToStr(Pass) + '.txt';
+      Code := RunPnputil(Pnputil, '/enum-devices ' + Filter + ' /class Net', OutFile);
+      if Code <> 0 then
+        Log('PIXELLNET installer: pnputil /enum-devices ' + Filter + ' exit ' + IntToStr(Code) + ' (' + Stage + ')')
+      else if LoadStringsFromFile(OutFile, Lines) then
+        ParseStaleTunIds(Lines, Ids);
+    end;
+    Log('PIXELLNET installer: hidden sing-tun adapters found: ' + IntToStr(GetArrayLength(Ids)) + ' (' + Stage + ')');
+    OutFile := ExpandConstant('{tmp}') + '\pxl-pnp-remove.txt';
+    for I := 0 to GetArrayLength(Ids) - 1 do begin
+      Code := RunPnputil(Pnputil, '/remove-device "' + Ids[I] + '"', OutFile);
+      Log('PIXELLNET installer: removed hidden sing-tun adapter ' + Ids[I] + ', pnputil exit ' + IntToStr(Code) + ' (' + Stage + ')');
+    end;
+  finally
+    if IsWin64 then
+      EnableFsRedirection(RedirectionWas);
+  end;
+end;
+
+function InitializeSetup(): Boolean;
+begin
   LogAutostartTask('before install');
-  // Убить запущенный pixellnet.exe перед установкой (иначе Windows Explorer lock файлы)
+  // Убить запущенный pixellnet.exe перед установкой (иначе Windows Explorer lock файлы).
+  // Скрытый адаптер убитого приложения снимается позже, после копирования файлов: RemoveStaleTunDevices в ssPostInstall.
   CloseAppAndWait('InitializeSetup');
-  // Удалить stale WinTUN adapter от предыдущего instance (v0.1.37 fix)
-  Exec('powershell.exe', '-NoProfile -NonInteractive -Command "Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object InterfaceDescription -like ''*sing-tun*'' | Where-Object Name -ne ''happ-tun'' | Remove-NetAdapter -Confirm:$false -ErrorAction SilentlyContinue"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Result := True;
 end;
 
@@ -315,6 +447,8 @@ begin
   end else if CurStep = ssPostInstall then begin
     // Файлы скопированы: таймер больше не нужен (иначе он закрыл бы запущенное после установки).
     StopGuardTimer;
+    // Скрытый адаптер убитого приложения (см. выше): снять до первого запуска нового.
+    RemoveStaleTunDevices('after install');
     LogAutostartTask('after install');
   end;
 end;
