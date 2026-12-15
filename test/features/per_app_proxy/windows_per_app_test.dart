@@ -11,9 +11,11 @@
 // ignore_for_file: depend_on_referenced_packages
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:ffi/ffi.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fpdart/fpdart.dart';
 import 'package:hiddify/core/db/db.dart';
@@ -50,6 +52,7 @@ import 'package:hiddify/hiddifycore/hiddify_core_service.dart';
 import 'package:hiddify/singbox/model/singbox_config_option.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:win32/win32.dart' as w32;
 
 const _max = 'Max.exe';
 const _chrome = 'chrome.exe';
@@ -742,6 +745,17 @@ void main() {
   });
 
   group('открытые окна этого ПК (только Windows)', () {
+    /// Есть ли окно Блокнота — другим путём (`FindWindow` по имени класса), не тем, которым перебирает список: иначе сломанный
+    /// перебор, который ничего не находит, выглядел бы как «нет рабочего стола».
+    bool notepadWindowExists() {
+      final className = 'Notepad'.toNativeUtf16();
+      try {
+        return w32.FindWindow(className, nullptr) != 0;
+      } finally {
+        malloc.free(className);
+      }
+    }
+
     test('запущенный Блокнот попадает в список с названием и именем файла', () async {
       if (!Platform.isWindows) {
         markTestSkipped('только Windows');
@@ -749,18 +763,20 @@ void main() {
       }
       final notepad = await Process.start('notepad.exe', const []);
       addTearDown(notepad.kill);
-      AppPackageInfo? found;
+      var windowShown = false;
       final end = DateTime.now().add(const Duration(seconds: 10));
-      while (found == null && DateTime.now().isBefore(end)) {
+      while (!windowShown && DateTime.now().isBefore(end)) {
         await Future<void>.delayed(const Duration(milliseconds: 300));
-        final all = await WindowsPrograms.scan();
-        found = all.where((e) => e.packageName.toLowerCase() == 'notepad.exe').firstOrNull;
+        windowShown = notepadWindowExists();
       }
-      if (found == null) {
+      if (!windowShown) {
         markTestSkipped('у этого сеанса нет рабочего стола: окно Блокнота не открылось');
         return;
       }
-      expect(isWindowsProcessName(found.packageName), isTrue);
+      final all = await WindowsPrograms.scan();
+      final found = all.where((e) => e.packageName.toLowerCase() == 'notepad.exe').firstOrNull;
+      expect(found, isNotNull, reason: 'окно Блокнота есть, а перебор окон его не нашёл');
+      expect(isWindowsProcessName(found!.packageName), isTrue);
       expect(found.name, isNotEmpty);
       expect(found.name.toLowerCase(), isNot(endsWith('.exe')), reason: 'название из свойств файла, а не имя файла');
     }, timeout: const Timeout(Duration(seconds: 40)));
