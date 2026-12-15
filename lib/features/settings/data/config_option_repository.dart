@@ -6,6 +6,7 @@ import 'package:hiddify/core/utils/exception_handler.dart';
 import 'package:hiddify/core/utils/json_converters.dart';
 import 'package:hiddify/core/utils/preferences_utils.dart';
 import 'package:hiddify/features/log/model/log_level.dart';
+import 'package:hiddify/features/per_app_proxy/model/per_app_by_process.dart';
 import 'package:hiddify/features/profile/data/profile_parser.dart';
 import 'package:hiddify/features/route_rules/notifier/rules_notifier.dart';
 import 'package:hiddify/features/settings/model/config_option_failure.dart';
@@ -557,6 +558,8 @@ abstract class ConfigOptions {
         profile: SingboxUnblockerProfileOption(id: ref.watch(unblockerProfileId)),
       ),
       routeRule: RouteRule(rules: ref.watch(rulesNotifierProvider)).toProto3Json()! as Map<String, dynamic>,
+      // T-035: только Windows; на остальных системах `null`
+      perAppProcess: ref.watch(perAppProcessOptionProvider),
     );
   });
 }

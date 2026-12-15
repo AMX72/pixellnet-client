@@ -13,6 +13,7 @@ import 'package:hiddify/core/router/dialog/dialog_notifier.dart';
 import 'package:hiddify/features/per_app_proxy/data/auto_selection_repository.dart';
 import 'package:hiddify/features/per_app_proxy/data/auto_selection_repository_provider.dart';
 import 'package:hiddify/features/per_app_proxy/data/selected_data_provider.dart';
+import 'package:hiddify/features/per_app_proxy/model/per_app_by_process.dart';
 import 'package:hiddify/features/per_app_proxy/model/per_app_proxy_backup.dart';
 import 'package:hiddify/features/per_app_proxy/model/per_app_proxy_mode.dart';
 import 'package:hiddify/features/per_app_proxy/model/pkg_flag.dart';
@@ -31,6 +32,14 @@ class PerAppProxy extends _$PerAppProxy with AppLogger {
   Stream<Map<String, int>> build(AppProxyMode? mode) {
     _mode = mode;
     if (_mode == null) return Stream.value({});
+    // T-035: на Windows список — программы (имена процессов), а «установленных пакетов» нет (плагин `installed_apps` — только
+    // Android, там `MissingPluginException`, и экран висел бы на кружке). Отметки берём все: программа, закрытая сейчас, остаётся
+    // отмеченной.
+    if (ref.watch(perAppByProcessProvider)) {
+      return ref.watch(appProxyDataSourceProvider).watchAll(mode: _mode).map((entryList) {
+        return {for (final entry in entryList) entry.pkgName: entry.flags};
+      });
+    }
     final appsInfo = InstalledApps.getInstalledApps(false);
     return Stream.fromFuture(appsInfo).asyncExpand((appsInfo) {
       final phonePkgs = appsInfo.map((e) => e.packageName).toSet();

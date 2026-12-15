@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:hiddify/features/per_app_proxy/model/per_app_proxy_mode.dart';
+import 'package:hiddify/features/per_app_proxy/model/windows_process_name.dart';
 
 /// То, что служба Android действительно читает при открытии туннеля («Отключить для приложений»):
 /// режим и список ТОЛЬКО этого режима (`VPNService.openTun`: `Settings.perAppProxyMode` и `Settings.perAppProxyList`).
@@ -18,18 +19,27 @@ class PerAppSetting {
   /// открытии сам переключает «Выключено» на «Исключить» (`per_app_proxy_page.dart`) — человек ещё ничего не менял,
   /// и связь из-за одного открытия экрана рвать не надо. «Только эти» с пустым списком от «Выключено» отличается
   /// (Kotlin не исключает само приложение), поэтому остаётся отдельным значением.
+  ///
+  /// [byProcess] — Windows (T-035): список — имена процессов (`chrome.exe`), а не пакеты. Берутся только настоящие имена
+  /// программ Windows, а «Только эти» с пустым списком тоже равно «Выключено»: правила для ядра нет, всё идёт через туннель
+  /// (у Android «Только эти» без пакетов от «Выключено» отличается — Kotlin не исключает само приложение).
   factory PerAppSetting.of({
     required PerAppProxyMode mode,
     required Iterable<String> include,
     required Iterable<String> exclude,
+    bool byProcess = false,
   }) {
     final source = switch (mode) {
       PerAppProxyMode.off => const <String>[],
       PerAppProxyMode.include => include,
       PerAppProxyMode.exclude => exclude,
     };
-    final apps = {for (final pkg in source) if (pkg.isNotEmpty) pkg};
-    if (mode == PerAppProxyMode.exclude && apps.isEmpty) return const PerAppSetting(PerAppProxyMode.off, {});
+    final apps = byProcess
+        ? windowsProcessNames(source).toSet()
+        : {for (final pkg in source) if (pkg.isNotEmpty) pkg};
+    if (apps.isEmpty && (mode == PerAppProxyMode.exclude || (byProcess && mode == PerAppProxyMode.include))) {
+      return const PerAppSetting(PerAppProxyMode.off, {});
+    }
     return PerAppSetting(mode, apps);
   }
 

@@ -22,6 +22,7 @@ import 'package:hiddify/features/connection/data/connection_repository.dart';
 import 'package:hiddify/features/connection/model/connection_failure.dart';
 import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
+import 'package:hiddify/features/per_app_proxy/model/per_app_by_process.dart';
 import 'package:hiddify/features/per_app_proxy/model/per_app_proxy_mode.dart';
 import 'package:hiddify/features/per_app_proxy/model/per_app_setting.dart';
 import 'package:hiddify/features/per_app_proxy/overview/per_app_reconnect.dart';
@@ -128,6 +129,8 @@ class _Rig {
         dialogNotifierProvider.overrideWith(_NoDialog.new),
         translationsProvider.overrideWith((ref) => AppLocale.ru.buildTranslations()),
         if (overrideEnabled) perAppReconnectEnabledProvider.overrideWithValue(enabled),
+        // пакеты Android (этот файл — про Android); Windows — `windows_per_app_test.dart`
+        perAppByProcessProvider.overrideWithValue(false),
         perAppReconnectDelayProvider.overrideWithValue(_delay),
       ],
     );
@@ -491,8 +494,8 @@ void main() {
     });
   });
 
-  group('только Android', () {
-    test('не Android (ПК, iOS): ничего не слушаем, связь не трогаем', () async {
+  group('только Android и Windows', () {
+    test('не Android и не Windows (Linux, macOS, iOS): ничего не слушаем, связь не трогаем', () async {
       final rig = _Rig(enabled: false);
       await rig.start();
       expect(rig.controller, isNull);
@@ -503,16 +506,17 @@ void main() {
       expect(rig.repo.connects, 0);
     });
 
-    test('по умолчанию включено только на Android', () async {
+    test('по умолчанию включено на Android и Windows (T-035)', () async {
       final rig = _Rig();
       await rig.start(overrideEnabled: false);
-      expect(rig.container.read(perAppReconnectEnabledProvider), PlatformUtils.isAndroid);
-      expect(rig.controller == null, !PlatformUtils.isAndroid);
-      if (!PlatformUtils.isAndroid) {
+      final expected = PlatformUtils.isAndroid || PlatformUtils.isWindows;
+      expect(rig.container.read(perAppReconnectEnabledProvider), expected);
+      expect(rig.controller == null, !expected);
+      if (!expected) {
         await rig.connect();
         await rig.setExclude([_max]);
         await rig.waitDelay();
-        expect(rig.repo.disconnects, 0, reason: 'на этой системе (не Android) раздельного подключения нет');
+        expect(rig.repo.disconnects, 0, reason: 'на этой системе (не Android и не Windows) раздельного подключения нет');
       }
     });
 
@@ -524,10 +528,11 @@ void main() {
   group('ворота по исходникам', () {
     String read(String path) => File(path).readAsStringSync().replaceAll('\r\n', '\n');
 
-    test('app.dart включает переподключение на Android рядом со службой списка', () {
+    test('app.dart включает переподключение на Android и Windows рядом со службами списка', () {
       final src = read('lib/features/app/widget/app.dart');
-      expect(src, contains('if (PlatformUtils.isAndroid) ref.listen(perAppReconnectProvider, (_, _) {});'));
+      expect(src, contains('if (PlatformUtils.isAndroid || PlatformUtils.isWindows) ref.listen(perAppReconnectProvider, (_, _) {});'));
       expect(src, contains('if (PlatformUtils.isAndroid) ref.listen(perAppProxyServiceProvider, (_, _) {});'));
+      expect(src, contains('if (PlatformUtils.isWindows) ref.listen(windowsPerAppServiceProvider, (_, _) {});'));
     });
 
     test('переподключение — штатное (ConnectionNotifier.reconnect), а не своя остановка и запуск', () {

@@ -5,6 +5,7 @@ import 'package:hiddify/core/preferences/general_preferences.dart';
 import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
 import 'package:hiddify/features/diagnostics/diagnostics_service.dart';
+import 'package:hiddify/features/per_app_proxy/model/per_app_by_process.dart';
 import 'package:hiddify/features/per_app_proxy/model/per_app_setting.dart';
 import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
 import 'package:hiddify/utils/custom_loggers.dart';
@@ -15,10 +16,10 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 /// Человек отмечает несколько приложений подряд (каждое касание — правка): отсчёт начинается заново, связь рвётся один раз.
 const Duration kPerAppReconnectDelay = Duration(seconds: 2);
 
-/// Работает ли переподключение. Только Android: список читает служба `VPNService` (Kotlin) при открытии туннеля. На Windows
-/// экран открывается, но список туда не доходит (службы `PerAppProxyService` нет, в настройки ядра он не входит) — переподключать
-/// нечего. Подменяется в тестах.
-final perAppReconnectEnabledProvider = Provider<bool>((ref) => PlatformUtils.isAndroid);
+/// Работает ли переподключение. Android: список читает служба `VPNService` (Kotlin) при открытии туннеля. Windows (T-035): список
+/// входит в настройки ядра (`per-app-process`), а ядро читает настройки при запуске — как и на Android, правка при включённой связи
+/// до переподключения ничего не меняет. На остальных системах списка, который читает связь, нет. Подменяется в тестах.
+final perAppReconnectEnabledProvider = Provider<bool>((ref) => PlatformUtils.isAndroid || PlatformUtils.isWindows);
 
 /// Подменяется в тестах.
 final perAppReconnectDelayProvider = Provider<Duration>((ref) => kPerAppReconnectDelay);
@@ -31,11 +32,12 @@ final perAppSettingProvider = Provider<PerAppSetting>((ref) {
     mode: ref.watch(Preferences.perAppProxyMode),
     include: ref.watch(Preferences.includeApps),
     exclude: ref.watch(Preferences.excludeApps),
+    byProcess: ref.watch(perAppByProcessProvider),
   );
 });
 
-/// Переподключение связи после правки «Отключить для приложений» (Android). Включается в `app.dart` рядом с
-/// `perAppProxyServiceProvider`.
+/// Переподключение связи после правки «Отключить для приложений» (Android, Windows). Включается в `app.dart` рядом с
+/// `perAppProxyServiceProvider` (Android) и `windowsPerAppServiceProvider` (Windows).
 ///
 /// Зачем: служба читает режим и список один раз, при включении связи (`VPNService.openTun`). Приложение, добавленное при
 /// включённой связи, до переподключения оставалось в туннеле (случай Max, 15.12). Теперь, когда связь включена и то, что

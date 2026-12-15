@@ -13,7 +13,9 @@ import 'package:hiddify/core/model/region.dart';
 import 'package:hiddify/core/preferences/general_preferences.dart';
 import 'package:hiddify/core/router/bottom_sheets/bottom_sheets_notifier.dart';
 import 'package:hiddify/core/router/dialog/dialog_notifier.dart';
+import 'package:hiddify/features/per_app_proxy/data/windows_programs.dart';
 import 'package:hiddify/features/per_app_proxy/model/app_package_info.dart';
+import 'package:hiddify/features/per_app_proxy/model/per_app_by_process.dart';
 import 'package:hiddify/features/per_app_proxy/model/per_app_proxy_mode.dart';
 import 'package:hiddify/features/per_app_proxy/model/pkg_flag.dart';
 import 'package:hiddify/features/per_app_proxy/overview/per_app_proxy_loading_notifier.dart';
@@ -66,15 +68,22 @@ class PerAppProxyPage extends HookConsumerWidget with PresLogger {
     }
   }
 
-  Future<Set<AppPackageInfo>> getApps(bool hideSystem) async {
+  /// [windows] — программы Windows с открытым окном (`WindowsPrograms.scan()`, один раз на открытие экрана; T-035): список
+  /// для ПК — не пакеты, а программы, и человек выбирает их по названию.
+  Future<Set<AppPackageInfo>> getApps(bool hideSystem, {Future<List<AppPackageInfo>>? windows}) async {
     if (PlatformUtils.isAndroid) {
       return (await InstalledApps.getInstalledApps(
         hideSystem,
         true,
       )).map((e) => AppPackageInfo(packageName: e.packageName, name: e.name, icon: e.icon)).toSet();
     }
-    if (Platform.isWindows) {
-      return _getWindowsProcesses(hideSystem);
+    if (windows != null) {
+      try {
+        return WindowsPrograms.visible(await windows, hideSystem: hideSystem).toSet();
+      } catch (e) {
+        loggy.warning('Windows programs scan failed', e);
+        return {};
+      }
     }
     if (Platform.isLinux || Platform.isMacOS) {
       return _getUnixProcesses(hideSystem);
@@ -143,48 +152,6 @@ class PerAppProxyPage extends HookConsumerWidget with PresLogger {
     }
   }
 
-  /// Scan running Windows processes via `tasklist /FO CSV /NH`.
-  /// ~100-200ms, run on-demand when the screen opens — not in background.
-  /// Returns unique .exe names (deduped). Icons not supported (would need PE
-  /// resource extraction via FFI — skipped for MVP).
-  Future<Set<AppPackageInfo>> _getWindowsProcesses(bool hideSystem) async {
-    const systemExes = <String>{
-      'system idle process', 'system', 'registry', 'memory compression',
-      'smss.exe', 'csrss.exe', 'wininit.exe', 'winlogon.exe', 'services.exe',
-      'lsass.exe', 'fontdrvhost.exe', 'dwm.exe', 'svchost.exe', 'conhost.exe',
-      'runtimebroker.exe', 'searchhost.exe', 'searchindexer.exe', 'searchprotocolhost.exe',
-      'sihost.exe', 'ctfmon.exe', 'applicationframehost.exe', 'startmenuexperiencehost.exe',
-      'shellexperiencehost.exe', 'taskhostw.exe', 'smartscreen.exe', 'audiodg.exe',
-      'spoolsv.exe', 'wmiprvse.exe', 'backgroundtaskhost.exe', 'backgroundtransferhost.exe',
-      'dllhost.exe', 'wudfhost.exe', 'nissrv.exe', 'msmpeng.exe', 'securityhealthservice.exe',
-      'crashpad_handler.exe', 'vctip.exe', 'vssvc.exe', 'perfhost.exe',
-      // PIXELLNET self:
-      'pixellnet.exe', 'pixellnetagent.exe', 'hiddifycli.exe',
-    };
-    try {
-      final result = await Process.run('tasklist', ['/FO', 'CSV', '/NH']);
-      if (result.exitCode != 0) return {};
-      final lines = (result.stdout as String).split(RegExp(r'\r?\n'));
-      final processes = <String, AppPackageInfo>{};
-      final matcher = RegExp(r'^"([^"]+)"');
-      for (final line in lines) {
-        if (line.trim().isEmpty) continue;
-        final m = matcher.firstMatch(line);
-        if (m == null) continue;
-        final exe = m.group(1)!.trim();
-        final key = exe.toLowerCase();
-        if (hideSystem && systemExes.contains(key)) continue;
-        if (processes.containsKey(key)) continue;
-        final friendly = exe.replaceAll(RegExp(r'\.exe$', caseSensitive: false), '');
-        processes[key] = AppPackageInfo(packageName: exe, name: friendly, icon: null);
-      }
-      return processes.values.toSet();
-    } catch (e) {
-      loggy.warning('Windows tasklist failed', e);
-      return {};
-    }
-  }
-
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
@@ -211,8 +178,11 @@ class PerAppProxyPage extends HookConsumerWidget with PresLogger {
     final searchQuery = useState("");
     final sortListener = useState(false);
 
-    final asyncApps = useFuture(useMemoized(() => getApps(false)));
-    final asyncAppsHideSys = useFuture(useMemoized(() => getApps(true)));
+    // T-035: на Windows — программы с открытым окном; перебор один раз на открытие экрана (оба списка — из него)
+    final byProcess = ref.watch(perAppByProcessProvider);
+    final windowsScan = useMemoized(() => byProcess ? ref.read(windowsProgramsScanProvider)() : null, [byProcess]);
+    final asyncApps = useFuture(useMemoized(() => getApps(false, windows: windowsScan), [windowsScan]));
+    final asyncAppsHideSys = useFuture(useMemoized(() => getApps(true, windows: windowsScan), [windowsScan]));
 
     final asyncFilteredApps = hideSystemApps.value ? asyncAppsHideSys : asyncApps;
 
@@ -227,12 +197,17 @@ class PerAppProxyPage extends HookConsumerWidget with PresLogger {
             asyncFilteredApps.hasData &&
             asyncFilteredApps.connectionState == ConnectionState.done))
           return const AsyncValue.loading();
-        final appsList = asyncFilteredApps.requireData.toList();
+        var appsList = asyncFilteredApps.requireData.toList();
+        // Windows: отмеченные программы, которые сейчас закрыты, остаются в списке — иначе галочку с них не снять
+        if (byProcess) appsList = WindowsPrograms.withSelected(appsList, selectedApps.requireValue);
         if (searchQuery.value.isBlank) {
           appsList.sort((a, b) {
             final priorityA = _getPriority(a, selectedApps.requireValue);
             final priorityB = _getPriority(b, selectedApps.requireValue);
-            return priorityA.compareTo(priorityB);
+            final byPriority = priorityA.compareTo(priorityB);
+            // Windows: внутри группы — по названию (сортировка списка Dart не гарантирует прежнего порядка равных)
+            if (byPriority != 0 || !byProcess) return byPriority;
+            return a.name.toLowerCase().compareTo(b.name.toLowerCase());
           });
           return AsyncValue.data(appsList);
         }

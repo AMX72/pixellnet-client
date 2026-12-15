@@ -57,6 +57,9 @@ class SingboxConfigOption with _$SingboxConfigOption {
     required ChainStatus chainStatus,
     required SingboxExtraSecurityOption extraSecurity,
     required SingboxUnblockerOption unblocker,
+    // T-035: «Отключить для приложений» на Windows — по имени процесса. На Android список читает служба VPN, поэтому там `null`
+    // (ключа в настройках ядра нет).
+    @JsonKey(includeIfNull: false) SingboxPerAppProcess? perAppProcess,
   }) = _SingboxConfigOption;
 
   String format() {
@@ -65,6 +68,16 @@ class SingboxConfigOption with _$SingboxConfigOption {
   }
 
   factory SingboxConfigOption.fromJson(Map<String, dynamic> json) => _$SingboxConfigOptionFromJson(json);
+}
+
+/// «Отключить для приложений» на ПК: режим (`exclude` — эти программы напрямую; `include` — только эти через туннель, остальные
+/// напрямую) и имена процессов (`chrome.exe`). Ядро добавляет из этого одно правило маршрута (`pixellnet_per_app.go`).
+@freezed
+class SingboxPerAppProcess with _$SingboxPerAppProcess {
+  @JsonSerializable(fieldRename: FieldRename.kebab)
+  const factory SingboxPerAppProcess({required String mode, required List<String> names}) = _SingboxPerAppProcess;
+
+  factory SingboxPerAppProcess.fromJson(Map<String, dynamic> json) => _$SingboxPerAppProcessFromJson(json);
 }
 
 @freezed
