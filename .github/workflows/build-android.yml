@@ -192,6 +192,13 @@ jobs:
       - name: Connection state tests (window, tray rule, cancel, notification line) - gate
         run: flutter test test/features/connection
 
+      # T-027, перенос в мост 0.1.106-2 (15.12): Dart-часть П-0 (метод service_events в тексте диагностики, test/features/diagnostics)
+      # и экран «Отключить для приложений» без падения в ветке ошибки (test/features/per_app_proxy). Им нужен сгенерированный код,
+      # поэтому здесь, а не в «Migration contract tests». Kotlin-часть П-0 и ворота «имя метода и канал совпадают с Dart» —
+      # «Kotlin contract tests» в job plan.
+      - name: Bridge UI and diagnostics tests (service events, per-app error screen) - gate
+        run: flutter test test/features/diagnostics test/features/per_app_proxy
+
       # T-027, Б-1, шаг 2: пароль внутреннего входа ядра на Android, сторона окна. Настоящий gRPC-сервер с проверкой заголовка:
       # клиенты из фабрики (обычный, потоковый, со своими CallOptions) проходят, клиент без пароля и с чужим — Unauthenticated;
       # все каналы к ядру на мобильных системах создаёт одна фабрика, Windows не тронут. Kotlin-часть — «Kotlin contract tests» в job plan.
