@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hiddify/features/diagnostics/diagnostics_service.dart';
@@ -55,6 +57,28 @@ void main() {
     test('turns every element into a string', () async {
       messenger.setMockMethodCallHandler(channel, (call) async => <Object?>['a', 1, null]);
       expect(await service.serviceEvents(isAndroid: true), ['a', '1', 'null']);
+    });
+  });
+
+  // `collect()` сам тянет плагины устройства и приложения (`device_info_plus`, `package_info_plus`), в тесте его не вызвать, поэтому
+  // то, что снимок несёт ключ `service_events`, держит ворота по исходнику (перенос в мост 0.1.106-2: мутация «записи службы
+  // не попадают в снимок» пережила обычные тесты).
+  group('collect (ворота: читаем исходник как текст)', () {
+    final code = File('lib/features/diagnostics/diagnostics_service.dart')
+        .readAsStringSync()
+        .replaceAll('\r\n', '\n')
+        .split('\n')
+        .where((l) => !l.trimLeft().startsWith('//'))
+        .join('\n');
+    final collect = code.substring(code.indexOf('Future<Map<String, dynamic>> collect('), code.indexOf('String formatAsMarkdown('));
+
+    test('снимок спрашивает записи службы и кладёт их под ключом service_events', () {
+      expect(collect, contains('final service = await serviceEvents();'));
+      expect(collect, contains("if (service.isNotEmpty) 'service_events': service,"));
+    });
+
+    test('ключ снимка и ключ, который читает markdown, один и тот же', () {
+      expect(code, contains("snapshot['service_events'] as List<dynamic>?"));
     });
   });
 
