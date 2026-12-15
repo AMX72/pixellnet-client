@@ -78,7 +78,7 @@ class ServiceNotification(private val status: MutableLiveData<Status>, private v
                 .setOngoing(true)
                 .setContentTitle("PIXELLNET")
                 .setOnlyAlertOnce(true)
-                .setSmallIcon(R.drawable.ic_stat_logo)
+                .setSmallIcon(R.drawable.ic_qs_tile)
                 .setCategory(NotificationCompat.CATEGORY_SERVICE)
                 .setContentIntent(
                         PendingIntent.getActivity(
