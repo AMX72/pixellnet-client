@@ -16,6 +16,7 @@ import 'package:hiddify/core/theme/theme_preferences.dart';
 import 'package:hiddify/features/app_update/notifier/app_update_notifier.dart';
 import 'package:hiddify/features/connection/widget/connection_wrapper.dart';
 import 'package:hiddify/features/per_app_proxy/overview/per_app_proxy_service_notifier.dart';
+import 'package:hiddify/features/per_app_proxy/overview/per_app_reconnect.dart';
 import 'package:hiddify/features/profile/notifier/profiles_update_notifier.dart';
 import 'package:hiddify/features/shortcut/shortcut_wrapper.dart';
 import 'package:hiddify/features/system_tray/notifier/system_tray_notifier.dart';
@@ -64,6 +65,9 @@ class App extends HookConsumerWidget with WidgetsBindingObserver, PresLogger {
 
     ref.listen(foregroundProfilesUpdateNotifierProvider, (_, _) {});
     if (PlatformUtils.isAndroid) ref.listen(perAppProxyServiceProvider, (_, _) {});
+    // «Отключить для приложений»: служба читает список при включении связи, поэтому правка при включённой связи
+    // применяется переподключением (один раз, через 2 с после последней правки).
+    if (PlatformUtils.isAndroid) ref.listen(perAppReconnectProvider, (_, _) {});
     if (PlatformUtils.isDesktop) ref.listen(systemTrayNotifierProvider, (_, _) {});
 
     // updating ActiveBreakpointNotifier value
