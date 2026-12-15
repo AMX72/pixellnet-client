@@ -20,6 +20,7 @@ import 'package:hiddify/features/migration/migration_ui_state.dart';
 import 'package:hiddify/features/profile/model/profile_entity.dart';
 import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
 import 'package:hiddify/features/prolong/prolong_page.dart';
+import 'package:hiddify/utils/own_key.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -490,7 +491,8 @@ class MigrationManualSteps extends ConsumerWidget {
     try {
       text = (await Clipboard.getData(Clipboard.kTextPlain))?.text?.trim();
     } catch (_) {}
-    await ref.read(bottomSheetsNotifierProvider.notifier).showAddProfile(url: (text == null || text.isEmpty) ? null : text);
+    // A-4: в окно уходит только наш ключ (`OwnKey`); посторонний текст и пустой буфер — пустое окно добавления без ошибки.
+    await ref.read(bottomSheetsNotifierProvider.notifier).showAddProfile(url: OwnKey.pick(text));
   }
 }
 
