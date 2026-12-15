@@ -18,6 +18,7 @@ import 'package:hiddify/core/localization/fallback_localizations.dart';
 import 'package:hiddify/core/localization/plural_rules.dart';
 import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/core/router/bottom_sheets/bottom_sheets_notifier.dart';
+import 'package:hiddify/core/router/go_router/go_router_notifier.dart' show rootNavKey;
 import 'package:hiddify/features/onboarding/startup_providers.dart';
 import 'package:hiddify/features/onboarding/welcome_page.dart';
 import 'package:hiddify/features/profile/data/profile_data_providers.dart';
@@ -25,6 +26,7 @@ import 'package:hiddify/features/profile/data/profile_repository.dart';
 import 'package:hiddify/features/profile/model/profile_entity.dart';
 import 'package:hiddify/features/profile/model/profile_failure.dart';
 import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
+import 'package:hiddify/features/shortcut/shortcut_wrapper.dart';
 import 'package:hiddify/features/trial/auto_trial_provider.dart';
 import 'package:hiddify/features/trial/trial_service.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
@@ -386,5 +388,118 @@ void main() {
       expect(startTrial, contains('_markWelcomeShown'), reason: 'пробный период отмечает приветствие пройденным');
       expect(startTrial, contains('ref.invalidate(autoTrialProvider)'));
     });
+  });
+
+  // A-4 (перенос из новой линии; решение владельца 15.12.2026: «Только наши ключи»). Находка теста β 15.12 (POCO): «У меня уже есть
+  // ключ» брал из буфера ЛЮБУЮ ссылку `http(s)://` и сразу грузил её → «Не удалось добавить профиль: тайм-аут». Правило — `OwnKey`
+  // (чистый тест — `test/features/migration/own_key_test.dart`); здесь — что видит и что получает человек. Окно добавления подставное:
+  // оно грузит всё, что ему передали в `url`, поэтому «ничего не передали» (`lastUrl == null`) и есть «ничего не грузится».
+  group('A-4: из буфера обмена берётся только наш ключ', () {
+    const hint = 'В буфере обмена найдена ссылка';
+    const emptyHint = 'Введите ключ или ссылку подписки';
+
+    Future<_Rig> openWelcome(WidgetTester tester, String clipboard) async {
+      final rig = await _rig(tester, clipboard: clipboard);
+      await tester.pumpWidget(_app(rig.container, const _StartupHost()));
+      await _settle(tester);
+      return rig;
+    }
+
+    const own = {
+      'наша подписка': 'https://pixellnet.com/sub/AbCdEf0123',
+      'наша подписка (www)': 'https://www.pixellnet.com/sub/AbCdEf0123',
+      'наша подписка (зеркало)': 'https://download.pixellnet.com/sub/AbCdEf0123',
+      'код PXN': 'PXN-ABCD-1234',
+      'ссылка vless': 'vless://11111111-2222-3333-4444-555555555555@example.org:443?type=tcp#Node',
+      'схема pixellnet': 'pixellnet://import?url=https%3A%2F%2Fpixellnet.com%2Fsub%2FAbCdEf0123',
+    };
+    for (final e in own.entries) {
+      _uiTest('наш ключ в буфере (${e.key}): подпись есть, ключ уходит в окно как есть', (tester) async {
+        final rig = await openWelcome(tester, e.value);
+        expect(find.text(hint), findsOneWidget);
+        expect(find.text(emptyHint), findsNothing);
+        await tester.tap(find.text(_haveKey));
+        await _settle(tester);
+        expect(rig.sheets.addProfileCalls, 1);
+        expect(rig.sheets.lastUrl, e.value);
+        expect(rig.trial.obtainCalls, 0);
+      });
+    }
+
+    const foreign = {
+      'посторонняя https-ссылка': 'https://example.com/some/page',
+      'посторонняя https-ссылка с путём /sub/': 'https://example.com/sub/AbCdEf0123',
+      'посторонняя http-ссылка': 'http://example.com/',
+      'похожий чужой адрес': 'https://pixellnet.com.evil.io/sub/AbCdEf0123',
+      'наш хост, но не подписка': 'https://pixellnet.com/dashboard/',
+      'наш хост по http': 'http://pixellnet.com/sub/AbCdEf0123',
+      'чужая «обёртка» clash://': 'clash://install-config?url=https%3A%2F%2Fexample.com%2Fsub',
+      'обычный текст': 'привет, как дела',
+      'пустой буфер': '',
+      'только пробелы и перевод строки': '  \n ',
+    };
+    for (final e in foreign.entries) {
+      _uiTest('не наш ключ в буфере (${e.key}): подписи нет, окно открывается пустым, ничего не грузится, ошибки нет', (tester) async {
+        final rig = await openWelcome(tester, e.value);
+        expect(find.text(hint), findsNothing, reason: 'подпись «найдена ссылка» только для нашего ключа');
+        expect(find.text(emptyHint), findsOneWidget);
+        await tester.tap(find.text(_haveKey));
+        await _settle(tester);
+        expect(rig.sheets.addProfileCalls, 1, reason: 'окно ввода открылось (человек вставит нужное сам)');
+        expect(rig.sheets.lastUrl, isNull, reason: 'чужой текст в окно не ушёл: оно грузит всё, что ему дали');
+        expect(rig.profiles.urls, isEmpty);
+        expect(rig.trial.obtainCalls, 0, reason: 'и пробный по этому пути не стартует');
+        expect(rig.prefs.getBool(_welcomeShownKey), isNull);
+        expect(find.text(_splash), findsNothing);
+      });
+    }
+
+    _uiTest('ключ в буфере с пробелами и переводом строки по краям: уходит без них', (tester) async {
+      final rig = await openWelcome(tester, '  https://pixellnet.com/sub/AbCdEf0123\r\n');
+      expect(find.text(hint), findsOneWidget);
+      await tester.tap(find.text(_haveKey));
+      await _settle(tester);
+      expect(rig.sheets.lastUrl, 'https://pixellnet.com/sub/AbCdEf0123');
+    });
+
+    _uiTest('«Попробовать 7 дней» от буфера не зависит: с посторонней ссылкой в буфере берётся пробный, как раньше', (tester) async {
+      final rig = await openWelcome(tester, 'https://example.com/some/page');
+      await tester.tap(find.text(_trialButton));
+      await _settle(tester);
+      expect(rig.trial.obtainCalls, 1);
+      expect(rig.profiles.urls, [_trialUrl], reason: 'добавлен пробный ключ, а не ссылка из буфера');
+      expect(rig.sheets.addProfileCalls, 0);
+    });
+
+    // Ctrl+V в приложении (ПК): `ShortcutWrapper` читает буфер и открывает окно добавления.
+    for (final c in [
+      (text: 'https://pixellnet.com/sub/AbCdEf0123', url: 'https://pixellnet.com/sub/AbCdEf0123', name: 'наш ключ'),
+      (text: 'vless://11111111-2222-3333-4444-555555555555@example.org:443#Node', url: 'vless://11111111-2222-3333-4444-555555555555@example.org:443#Node', name: 'ссылка vless'),
+      (text: 'https://example.com/some/page', url: null, name: 'посторонняя ссылка'),
+      (text: '', url: null, name: 'пустой буфер'),
+    ]) {
+      _uiTest('Ctrl+V, ${c.name}: в окно добавления уходит ${c.url == null ? 'ничего (окно пустое, ошибки нет)' : 'ключ'}', (tester) async {
+        final rig = await _rig(tester, clipboard: c.text);
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: rig.container,
+            child: MaterialApp(
+              navigatorKey: rootNavKey,
+              locale: AppLocale.ru.flutterLocale,
+              supportedLocales: AppLocaleUtils.supportedLocales,
+              localizationsDelegates: appLocalizationsDelegates,
+              home: const ShortcutWrapper(Focus(autofocus: true, child: SizedBox.expand())),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+        await _settle(tester);
+        expect(rig.sheets.addProfileCalls, 1, reason: 'Ctrl+V открывает окно добавления');
+        expect(rig.sheets.lastUrl, c.url);
+      });
+    }
   });
 }
