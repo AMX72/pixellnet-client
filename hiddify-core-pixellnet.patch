@@ -1189,10 +1189,10 @@ index 0000000..930f744
 +}
 diff --git a/v2/config/pixellnettest/per_app_test.go b/v2/config/pixellnettest/per_app_test.go
 new file mode 100644
-index 0000000..bea8902
+index 0000000..2af4989
 --- /dev/null
 +++ b/v2/config/pixellnettest/per_app_test.go
-@@ -0,0 +1,301 @@
+@@ -0,0 +1,340 @@
 +package pixellnettest
 +
 +// PIXELLNET T-035: «Отключить для приложений» on Windows. The list of programs (process names) the
@@ -1484,9 +1484,48 @@ index 0000000..bea8902
 +	})
 +}
 +
++// The list wins over what comes after it: the user's own rules ("route-rule") and the private
++// addresses of bypass-lan. In the default config nothing stands between the rule and the region
++// rules, so the order can only be seen with those two in the config.
++func TestPerAppIsAheadOfTheAppsOwnRulesAndBypassLAN(t *testing.T) {
++	t.Run("bypass lan", func(t *testing.T) {
++		opt := optionsWith("ru", perApp(config.PerAppModeExclude, "a.exe"))
++		opt.BypassLAN = true
++		_, route, _ := builtRoute(t, opt)
++		at := processRules(route.Rules)
++		require.Len(t, at, 1)
++		lan := -1
++		for i, item := range route.Rules {
++			// the IPv6 private rule at the very top has ip_version; this is the general one
++			if item.DefaultOptions.IPIsPrivate && item.DefaultOptions.IPVersion == 0 {
++				lan = i
++			}
++		}
++		require.GreaterOrEqual(t, lan, 0, "the bypass-lan rule is missing from the config")
++		require.Less(t, at[0], lan)
++	})
++	t.Run("the app's own rules", func(t *testing.T) {
++		opt := optionsWith("ru", perApp(config.PerAppModeExclude, "a.exe"))
++		require.NoError(t, stdjson.Unmarshal([]byte(`{"route-rule":{"rules":[{"list_order":0,"enabled":true,"name":"x","outbound":"proxy","domain_suffix":["example.org"]}]}}`), opt))
++		_, route, _ := builtRoute(t, opt)
++		at := processRules(route.Rules)
++		require.Len(t, at, 1)
++		own := -1
++		for i, item := range route.Rules {
++			for _, suffix := range item.DefaultOptions.DomainSuffix {
++				if suffix == "example.org" {
++					own = i
++				}
++			}
++		}
++		require.GreaterOrEqual(t, own, 0, "the app's own rule is missing from the config")
++		require.Less(t, at[0], own)
++	})
++}
++
 +// The reason for a field of its own, kept as a test so that nobody "simplifies" the list into
 +// route-rule: any route-rule, even empty, takes the region rules out of the config.
-+func TestRouteRuleWouldDropTheRegionRules(t *testing.T) {
++func TestPerAppRouteRuleWouldDropTheRegionRules(t *testing.T) {
 +	opt := config.DefaultHiddifyOptions()
 +	opt.Region = "ru"
 +	require.NoError(t, stdjson.Unmarshal([]byte(`{"route-rule":{"rules":[{"list_order":0,"enabled":true,"name":"x","outbound":"direct","process_name":["a.exe"]}]}}`), opt))
