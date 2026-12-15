@@ -79,8 +79,13 @@ final _profile = ProfileEntity.remote(
 );
 
 class _FakeActive extends ActiveProfile {
+  _FakeActive([this.gate]);
+
+  /// Задан — активный профиль «приходит» только когда тест завершит [gate] (окно между «пора» и «профиль прочитан»).
+  final Completer<ProfileEntity?>? gate;
+
   @override
-  Stream<ProfileEntity?> build() => Stream.value(_profile);
+  Stream<ProfileEntity?> build() => gate == null ? Stream.value(_profile) : Stream.fromFuture(gate!.future);
 }
 
 class _NoDialog extends DialogNotifier {
@@ -101,6 +106,7 @@ class _Rig {
   final bool enabled;
   final repo = _Repo();
   late final ProviderContainer container;
+  Completer<ProfileEntity?>? profileGate;
 
   Future<void> start({
     PerAppProxyMode mode = PerAppProxyMode.exclude,
@@ -118,7 +124,7 @@ class _Rig {
     container = ProviderContainer(
       overrides: [
         connectionRepositoryProvider.overrideWithValue(repo),
-        activeProfileProvider.overrideWith(_FakeActive.new),
+        activeProfileProvider.overrideWith(() => _FakeActive(profileGate)),
         dialogNotifierProvider.overrideWith(_NoDialog.new),
         translationsProvider.overrideWith((ref) => AppLocale.ru.buildTranslations()),
         if (overrideEnabled) perAppReconnectEnabledProvider.overrideWithValue(enabled),
@@ -259,11 +265,37 @@ void main() {
       await rig.connect();
       await rig.setExclude([_bank, _max]);
       await Future<void>.delayed(_tap);
+      expect(rig.controller!.pending, isTrue);
       await rig.setExclude([_bank]);
+      expect(rig.controller!.pending, isFalse, reason: 'вернули как было — отсчёт снят сразу, а не «сработал и ничего не сделал»');
       await rig.waitDelay();
       expect(rig.repo.disconnects, 0);
       expect(rig.repo.connects, 0);
+    });
+
+    test('связь только что включилась, список не трогали: отсчёта нет', () async {
+      final rig = _Rig();
+      await rig.start(exclude: [_max]);
+      await rig.connect();
       expect(rig.controller!.pending, isFalse);
+      await rig.waitDelay();
+      expect(rig.repo.disconnects, 0);
+      expect(rig.repo.connects, 0);
+    });
+
+    test('пора переподключать, но пока читается активный профиль человек отключил связь: связь не включаем', () async {
+      final rig = _Rig();
+      rig.profileGate = Completer<ProfileEntity?>();
+      await rig.start();
+      await rig.connect();
+      await rig.setExclude([_max]);
+      await Future<void>.delayed(_delay + const Duration(milliseconds: 100)); // отсчёт прошёл, ждём профиль
+      expect(rig.repo.disconnects, 0);
+      await rig.push(const Disconnected()); // человек сам отключил
+      rig.profileGate!.complete(_profile);
+      await rig.waitDelay();
+      expect(rig.repo.disconnects, 0, reason: 'после «Отключить» переподключение не должно вернуть связь');
+      expect(rig.repo.connects, 0);
     });
 
     test('убрали приложение из списка: переподключение (оно вернётся в туннель)', () async {
@@ -312,6 +344,7 @@ void main() {
       await rig.setExclude([_max, _bank]);
       await rig.setExclude([_bank, _max]);
       await rig.setExclude([_bank, _max, '']);
+      expect(rig.controller!.pending, isFalse, reason: 'набор тот же — отсчёт даже не начинаем');
       await rig.waitDelay();
       expect(rig.repo.disconnects, 0);
       expect(rig.repo.connects, 0);
