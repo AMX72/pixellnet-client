@@ -9,8 +9,9 @@ closed the app only once, in InitializeSetup. These gates keep the fix from bein
     file (BeforeInstall on the [Files] entry) and by a timer that runs from ssInstall to
     ssPostInstall (it fires inside Inno's wait for a busy file, i.e. it is the "retry");
   * the hidden (not present) "sing-tun Tunnel" adapters of the killed app are removed after the files are copied
-    (W-1, 15.12.2026): pnputil /enum-devices /disconnected + /problem, then /remove-device, never "happ", never a
-    working adapter; the old Get-NetAdapter | Remove-NetAdapter line (it never worked) must not come back;
+    (W-1, 15.12.2026): pnputil /enum-devices /disconnected + /problem, then /remove-device - only devices whose GUID is
+    computed (sing-tun formula) from OUR adapter names tun0 / pixellnet-tun, never "happ", never a working adapter, never
+    another client's "sing-tun Tunnel"; the old Get-NetAdapter | Remove-NetAdapter line (it never worked) must not come back;
   * [UninstallRun] (autostart task, DNS rule) and the "run after install" entry are still there;
   * no restartreplace on app files, AppMutex not set (see the comment in [Setup]);
   * [Code] has balanced begin/end and ASCII-only string literals (the file has no BOM).
@@ -212,6 +213,24 @@ def run_gates(iss_path):
     gate("ParseStaleTunIds matches the description 'sing-tun Tunnel' (upper case) and marks 'HAPP' blocks",
          parse is not None and tun_const and tun_const.group(1) == "SING-TUN TUNNEL"
          and "TunDescriptionUpper" in parse and "'HAPP'" in parse)
+    gate("AddStaleTunId takes only devices of OUR adapter names (not IsOwnTunDevice(Id) -> Exit)",
+         add_id is not None and re.search(r"if\s+not\s+IsOwnTunDevice\(Id\)\s+then\s+Exit\b", add_id))
+    own0 = re.search(r"(?i)\bOwnTunName0\s*=\s*'([^']*)'", code_str)
+    own1 = re.search(r"(?i)\bOwnTunName1\s*=\s*'([^']*)'", code_str)
+    gate("Our adapter names are exactly tun0 and pixellnet-tun (NOT sing-tun, NOT tun1...: other clients use them; a new name of the app "
+         "must be added here, in tun_cleanup_service.dart and in this gate)",
+         own0 and own1 and (own0.group(1), own1.group(1)) == ("tun0", "pixellnet-tun") and len(re.findall(r"(?i)\bOwnTunName\d+\s*=", code_str)) == 2,
+         f"{own0.group(1) if own0 else None} / {own1.group(1) if own1 else None}")
+    wguid = body("WintunGuid")
+    gate("WintunGuid = MD5('wintun' + Name) read as a GUID in memory: first three fields little-endian (sing-tun generateGUIDByDeviceName)",
+         wguid is not None and "GetMD5OfString('wintun' + Name)" in wguid
+         and "Copy(H, 7, 2) + Copy(H, 5, 2) + Copy(H, 3, 2) + Copy(H, 1, 2)" in wguid
+         and "Copy(H, 11, 2) + Copy(H, 9, 2)" in wguid and "Copy(H, 15, 2) + Copy(H, 13, 2)" in wguid
+         and "Copy(H, 17, 4)" in wguid and "Copy(H, 21, 12)" in wguid)
+    is_own = body("IsOwnTunDevice")
+    gate("IsOwnTunDevice compares the GUID part of the instance ID (Copy(Id, 12, 38)) with WintunGuid of both our names and nothing else",
+         is_own is not None and "Copy(Id, 12, 38)" in is_own and "WintunGuid(OwnTunName0)" in is_own
+         and "WintunGuid(OwnTunName1)" in is_own and is_own.count("WintunGuid(") == 2 and "CompareText" in is_own)
     find_id = body("FindTunInstanceId")
     gate("FindTunInstanceId reads only SWD\\WINTUN\\{GUID} (49 characters, any letter case)",
          find_id is not None and "'SWD\\WINTUN\\{'" in find_id and "Uppercase(" in find_id and "49" in find_id and "P + 48" in find_id)
@@ -257,7 +276,7 @@ def run_gates(iss_path):
     bad_types = sorted({m.group(0) for m in re.finditer(r"\b(?:NativeInt|NativeUInt|UINT_PTR|UINT|DWORD|HWND)\b", code_nostr)})
     gate("[Code] uses only types known to Inno Setup 6 (no NativeInt, UINT_PTR, UINT, DWORD, HWND)", not bad_types, ", ".join(bad_types))
     for name in ("KillApp", "CloseAppAndWait", "CloseAppIfRunning", "AppIsRunning", "GuardAppBeforeFile", "GuardTimerProc", "StartGuardTimer", "StopGuardTimer",
-                 "RunPnputil", "FindTunInstanceId", "AddStaleTunId", "ParseStaleTunIds", "RemoveStaleTunDevices"):
+                 "RunPnputil", "FindTunInstanceId", "AddStaleTunId", "ParseStaleTunIds", "RemoveStaleTunDevices", "WintunGuid", "IsOwnTunDevice"):
         gate(f"[Code] defines {name}", body(name) is not None)
 
     return results

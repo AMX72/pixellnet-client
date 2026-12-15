@@ -295,13 +295,46 @@ end;
 // The old cleanup here (Get-NetAdapter | Remove-NetAdapter) never worked: Get-NetAdapter does not list not-present
 // devices, and Remove-NetAdapter does not exist on Windows 10 (checked on 10.0.19044).
 // Now, after the files are copied (the app is closed, the device is long not present, the app cannot start yet) we ask
-// pnputil for the Net devices that are not connected (/disconnected) or have a problem (/problem) and remove those whose
-// description is "sing-tun Tunnel" - never the ones that contain "happ", never a present working adapter.
+// pnputil for the Net devices that are not connected (/disconnected) or have a problem (/problem) and remove only those that
+// (1) have the GUID computed from OUR adapter names and (2) are described "sing-tun Tunnel" - never one that contains
+// "happ", never a present working adapter. The description alone is not enough: "sing-tun Tunnel" is the tunnel type of
+// EVERY sing-box client, and pnputil does not print the adapter name. The GUID is what sing-tun computes from the name:
+//   func generateGUIDByDeviceName(name string) *windows.GUID {   // sing-tun tun_windows.go, v0.9.7-0.20261023115453-611d83b7a57b
+//       hash := md5.New(); hash.Write([]byte("wintun")); hash.Write([]byte(name)); sum := hash.Sum(nil)
+//       return (*windows.GUID)(unsafe.Pointer(&sum[0])) }
+// i.e. the 16 bytes of the MD5 are the memory of the GUID: the first three fields little-endian, the rest as is (WintunGuid).
+// Our names: tun0 (hiddify-core 5.x sets no interface_name, sing-tun takes "tun" + the first free number; seen on the PC as tun0)
+// and pixellnet-tun (config template of July 2026). NOT sing-tun (the default name of other clients) and NOT tun1... (the
+// name of a second sing-box client when tun0 is taken). A new adapter name of the app must be added here AND in
+// lib/hiddifycore/tun_cleanup_service.dart (ownAdapterNames), and in scripts/check_installer.py.
 // pnputil /remove-device needs Windows 10 2004 or newer; on older systems nothing is removed (the app itself retries).
 // Output of pnputil is localized, so only the locale-free parts are read: the instance ID and the description.
 // The system folder is taken as {sys} with file system redirection off (Setup is a 32-bit program): 64-bit pnputil.
 const
   TunDescriptionUpper = 'SING-TUN TUNNEL';
+  OwnTunName0 = 'tun0';
+  OwnTunName1 = 'pixellnet-tun';
+
+// '{GUID}' (38 characters, upper case) of the Wintun device that sing-tun makes for the adapter Name:
+// MD5('wintun' + Name), the 16 bytes read as a GUID in memory (Data1, Data2, Data3 little-endian).
+// GetMD5OfString gives 32 hex characters, two per byte. Check: 'tun0' -> {0DCCC63E-5622-3880-1E09-7CC9C46AD7B4}.
+function WintunGuid(const Name: String): String;
+var
+  H: String;
+begin
+  H := Uppercase(GetMD5OfString('wintun' + Name));
+  Result := '{' + Copy(H, 7, 2) + Copy(H, 5, 2) + Copy(H, 3, 2) + Copy(H, 1, 2) + '-' + Copy(H, 11, 2) + Copy(H, 9, 2) +
+    '-' + Copy(H, 15, 2) + Copy(H, 13, 2) + '-' + Copy(H, 17, 4) + '-' + Copy(H, 21, 12) + '}';
+end;
+
+// True if Id ('SWD\WINTUN\{GUID}', 49 characters) is the device of one of OUR adapter names.
+function IsOwnTunDevice(const Id: String): Boolean;
+var
+  Guid: String;
+begin
+  Guid := Copy(Id, 12, 38);
+  Result := (CompareText(Guid, WintunGuid(OwnTunName0)) = 0) or (CompareText(Guid, WintunGuid(OwnTunName1)) = 0);
+end;
 
 // Runs pnputil with Args through cmd, stdout and stderr go to OutFile. Result: exit code, or -1 if it did not start.
 function RunPnputil(const Pnputil, Args, OutFile: String): Integer;
@@ -327,12 +360,15 @@ begin
   end;
 end;
 
-// Adds Id to Ids if it is a sing-tun device (IsTun), not a Happ one (IsHapp) and not there yet.
+// Adds Id to Ids if it is the device of one of our adapter names (IsOwnTunDevice), described sing-tun (IsTun), not a Happ
+// one (IsHapp) and not there yet.
 procedure AddStaleTunId(const Id: String; IsTun, IsHapp: Boolean; var Ids: TArrayOfString);
 var
   I, N: Integer;
 begin
   if (Id = '') or (not IsTun) or IsHapp then
+    Exit;
+  if not IsOwnTunDevice(Id) then
     Exit;
   N := GetArrayLength(Ids);
   for I := 0 to N - 1 do begin
@@ -410,6 +446,7 @@ begin
       else if LoadStringsFromFile(OutFile, Lines) then
         ParseStaleTunIds(Lines, Ids);
     end;
+    Log('PIXELLNET installer: own adapter GUIDs ' + WintunGuid(OwnTunName0) + ' (' + OwnTunName0 + '), ' + WintunGuid(OwnTunName1) + ' (' + OwnTunName1 + ')');
     Log('PIXELLNET installer: hidden sing-tun adapters found: ' + IntToStr(GetArrayLength(Ids)) + ' (' + Stage + ')');
     OutFile := ExpandConstant('{tmp}') + '\pxl-pnp-remove.txt';
     for I := 0 to GetArrayLength(Ids) - 1 do begin

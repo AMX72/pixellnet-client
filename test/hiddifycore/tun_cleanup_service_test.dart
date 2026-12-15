@@ -20,10 +20,13 @@ String _device(String instance, String description, {String manufacturer = 'Wire
     ].join('\r\n');
 
 const _header = 'Служебная программа PnP (Майкрософт)';
-const _ours = r'SWD\Wintun\{0DCCC63E-5622-3880-1E09-7CC9C46AD7B4}'; // tun0
-const _ours1 = r'SWD\WINTUN\{28E250A9-5B51-79A3-C81A-DDBD57E6205D}'; // tun1, в верхнем регистре
-const _happ = r'SWD\Wintun\{96393862-E9FD-E153-2267-F16A3E0139B8}';
-const _happSingTun = r'SWD\Wintun\{66128046-79E1-40B7-1944-E23E7840BD92}';
+const _ours = r'SWD\Wintun\{0DCCC63E-5622-3880-1E09-7CC9C46AD7B4}'; // tun0: наше имя, GUID — с живого ПК 15.12.2026
+const _ours1 = r'SWD\WINTUN\{90E0BCC4-7C20-1AA9-391E-63A9B65C39D3}'; // pixellnet-tun (шаблон июля 2026), в верхнем регистре
+const _happ = r'SWD\Wintun\{96393862-E9FD-E153-2267-F16A3E0139B8}'; // реальный скрытый Happ Tunnel с ПК владельца
+const _happSingTun = r'SWD\Wintun\{66128046-79E1-40B7-1944-E23E7840BD92}'; // tun2 с описанием sing-tun, в блоке Happ
+const _otherTun1 = r'SWD\Wintun\{28E250A9-5B51-79A3-C81A-DDBD57E6205D}'; // tun1: имя другого клиента sing-box, у нас такого нет
+const _otherSingTun = r'SWD\Wintun\{5D10D2FA-BB2E-CDFF-8D93-8DC9E61B7C96}'; // имя `sing-tun`: по умолчанию у клиентов на sing-box
+const _otherHappTun = r'SWD\Wintun\{3B253A93-D5B0-AA01-E5EA-7BE7744FEEEF}'; // `happ-tun`: прежний Happ с описанием sing-tun
 
 String _join(List<String> blocks) => '${blocks.join('\r\n\r\n')}\r\n';
 
@@ -65,6 +68,9 @@ void main() {
         _device(_happ, 'Happ Tunnel'),
         _device(_ours1, 'sing-tun Tunnel'),
         _device(_happSingTun, 'sing-tun Tunnel', manufacturer: 'Happ Dev'),
+        _device(_otherTun1, 'sing-tun Tunnel'),
+        _device(_otherSingTun, 'sing-tun Tunnel'),
+        _device(_otherHappTun, 'sing-tun Tunnel'),
         _device(r'SWD\MSRRAS\MS_PPPOEMINIPORT', 'WAN Miniport (PPPOE)', manufacturer: 'Microsoft'),
         _device(r'PCI\VEN_10EC&DEV_8168\4&33CF99DD&0&000A', 'Realtek PCIe GbE Family Controller', manufacturer: 'Realtek'),
       ]);
@@ -99,6 +105,39 @@ void main() {
       // не наш вид идентификатора: корневой Wintun старых версий и обрезанный GUID
       expect(TunCleanupService.parseStaleInstanceIds(_device(r'ROOT\WINTUN\0000', 'sing-tun Tunnel')), isEmpty);
       expect(TunCleanupService.parseStaleInstanceIds(_device(r'SWD\Wintun\{0DCCC63E-5622-3880}', 'sing-tun Tunnel')), isEmpty);
+    });
+  });
+
+  group('GUID наших адаптеров (формула sing-tun generateGUIDByDeviceName)', () {
+    test('tun0 даёт GUID устройства с ПК владельца, значения для остальных имён — по формуле MD5("wintun"+имя)', () {
+      expect(TunCleanupService.wintunGuid('tun0'), '{0DCCC63E-5622-3880-1E09-7CC9C46AD7B4}', reason: r'SWD\WINTUN\{…} из журнала Kernel-PnP 15.12.2026');
+      expect(TunCleanupService.wintunGuid('pixellnet-tun'), '{90E0BCC4-7C20-1AA9-391E-63A9B65C39D3}');
+      expect(TunCleanupService.wintunGuid('tun1'), '{28E250A9-5B51-79A3-C81A-DDBD57E6205D}');
+      expect(TunCleanupService.wintunGuid('sing-tun'), '{5D10D2FA-BB2E-CDFF-8D93-8DC9E61B7C96}');
+    });
+
+    test('наши имена: tun0 и pixellnet-tun; чужих имён по умолчанию (sing-tun, tun1, happ-tun) среди них нет', () {
+      expect(TunCleanupService.ownAdapterNames, ['tun0', 'pixellnet-tun']);
+      expect(TunCleanupService.ownInstanceGuids, {
+        '{0DCCC63E-5622-3880-1E09-7CC9C46AD7B4}',
+        '{90E0BCC4-7C20-1AA9-391E-63A9B65C39D3}',
+      });
+    });
+
+    test('блок «sing-tun Tunnel» с чужим GUID не выбирается, с нашим — выбирается (тот же вид блока)', () {
+      final foreign = _join([_header, _device(_otherTun1, 'sing-tun Tunnel'), _device(_otherSingTun, 'sing-tun Tunnel')]);
+      expect(TunCleanupService.parseStaleInstanceIds(foreign), isEmpty);
+      expect(TunCleanupService.parseStaleInstanceIds(_join([_header, _device(_ours, 'sing-tun Tunnel')])), [_ours]);
+    });
+
+    test('описание — второе условие: наш GUID с другим описанием не выбирается', () {
+      expect(TunCleanupService.parseStaleInstanceIds(_join([_header, _device(_ours, 'Happ Tunnel')])), isEmpty);
+      expect(TunCleanupService.parseStaleInstanceIds(_join([_header, _device(_ours, 'WireGuard Tunnel')])), isEmpty);
+    });
+
+    test('набор своих GUID можно сузить (проверка параметра): без tun0 остаётся один', () {
+      final output = _join([_header, _device(_ours, 'sing-tun Tunnel'), _device(_ours1, 'sing-tun Tunnel')]);
+      expect(TunCleanupService.parseStaleInstanceIds(output, ownGuids: {'{90e0bcc4-7c20-1aa9-391e-63a9b65c39d3}'}), [_ours1]);
     });
   });
 
@@ -140,8 +179,13 @@ void main() {
       expect(calls.where((c) => c.first == '/remove-device'), isEmpty);
     });
 
-    test('Happ и работающий адаптер не трогаем: /remove-device только для того, что нашёл разбор', () async {
-      outputs['/disconnected'] = _join([_header, _device(_happ, 'Happ Tunnel'), _device(_happSingTun, 'sing-tun Tunnel', manufacturer: 'Happ Dev')]);
+    test('Happ, чужой sing-tun и работающий адаптер не трогаем: /remove-device только для того, что нашёл разбор', () async {
+      outputs['/disconnected'] = _join([
+        _header,
+        _device(_happ, 'Happ Tunnel'),
+        _device(_happSingTun, 'sing-tun Tunnel', manufacturer: 'Happ Dev'),
+        _device(_otherTun1, 'sing-tun Tunnel'), // чужой GUID при нашем описании
+      ]);
       expect(await TunCleanupService(runner: run, isWindows: true).cleanup(), 0);
       expect(calls.map((c) => c.first).toSet(), {'/enum-devices'});
     });
