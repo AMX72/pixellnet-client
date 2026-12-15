@@ -4,6 +4,7 @@ import 'package:hiddify/core/brand/pixellnet_brand.dart';
 import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/core/router/bottom_sheets/bottom_sheets_notifier.dart';
 import 'package:hiddify/features/trial/auto_trial_provider.dart';
+import 'package:hiddify/utils/own_key.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -44,16 +45,12 @@ class _WelcomePageState extends ConsumerState<WelcomePage> {
   Future<void> _checkClipboard() async {
     try {
       final data = await Clipboard.getData(Clipboard.kTextPlain);
-      final text = data?.text?.trim() ?? '';
       if (!mounted) return;
-      // Определяем: похоже ли на sub URL / activation key
-      final isUrl = text.startsWith('http://') || text.startsWith('https://') ||
-          text.startsWith('vless://') || text.startsWith('vmess://') ||
-          text.startsWith('trojan://') || text.startsWith('pixellnet://') ||
-          text.startsWith('hiddify://');
-      final isKey = RegExp(r'^PXN[-_][A-Z0-9]{4,6}[-_][A-Z0-9]{4,6}$', caseSensitive: false).hasMatch(text);
+      // A-4: подсказка и подстановка — только для НАШЕГО ключа (`OwnKey`); посторонняя ссылка, пустой буфер, прочий текст —
+      // подсказки нет, а «У меня уже есть ключ» открывает пустое окно ввода (без ошибки и без загрузки чужого адреса).
+      final key = OwnKey.pick(data?.text);
       setState(() {
-        _clipboardHint = (isUrl || isKey) ? text : null;
+        _clipboardHint = key;
         _clipboardChecked = true;
       });
     } catch (_) {
