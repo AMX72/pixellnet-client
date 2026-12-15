@@ -8,6 +8,7 @@ import 'package:hiddify/core/brand/pixellnet_brand.dart';
 import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/features/diagnostics/diagnostics_service.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:share_plus/share_plus.dart';
 
 /// Developer / Advanced screen — diagnostics, logs, config export, device info.
@@ -95,7 +96,11 @@ class _DeveloperPageState extends ConsumerState<DeveloperPage> {
         children: [
           _Section(t.ui.dev.about),
           _InfoRow(t.ui.dev.version, version),
-          _InfoRow(t.ui.dev.package, 'pixellnet.net'),
+          // Настоящее имя пакета (com.pxllnet.app / com.pixellnet.vpn), а не зашитая строка.
+          FutureBuilder<PackageInfo>(
+            future: PackageInfo.fromPlatform(),
+            builder: (context, snap) => _InfoRow(t.ui.dev.package, snap.data?.packageName ?? '—'),
+          ),
           _InfoRow(t.ui.dev.platform, _platformLabel()),
 
           const SizedBox(height: 16),
