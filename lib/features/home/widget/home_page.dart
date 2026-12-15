@@ -46,6 +46,7 @@ import 'package:hiddify/core/preferences/general_preferences.dart';
 import 'package:hiddify/hiddifycore/core_setup_problem.dart';
 import 'package:hiddify/hiddifycore/generated/v2/hcore/hcore.pb.dart';
 import 'package:hiddify/features/connection/notifier/vpn_permission_recovery.dart';
+import 'package:hiddify/features/onboarding/startup_providers.dart';
 import 'package:hiddify/features/onboarding/welcome_page.dart';
 import 'package:hiddify/features/prolong/prolong_controller.dart';
 import 'package:hiddify/features/prolong/prolong_home_button.dart';
@@ -83,7 +84,9 @@ class HomePage extends HookConsumerWidget {
     final t = ref.watch(translationsProvider).requireValue;
     final showWelcome = ref.watch(showWelcomeProvider).value ?? false;
     final hasProfile = ref.watch(hasAnyProfileProvider).value ?? false;
-    final autoTrial = showWelcome ? const AsyncValue<TrialInfo?>.data(null) : ref.watch(autoTrialProvider);
+    // Пробный период запускает только «Попробовать 7 дней» на приветствии; «У меня уже есть ключ» его не вызывает
+    // (startup_providers.dart).
+    final autoTrial = ref.watch(startupAutoTrialProvider);
     ref.watch(autoUpdateStateProvider);
     // ignore: unused_local_variable
     final profileRefreshState = ref.watch(autoProfileRefreshProvider);

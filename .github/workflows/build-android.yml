@@ -205,6 +205,11 @@ jobs:
       - name: Core gRPC secret tests (window side) - gate
         run: flutter test test/hiddifycore
 
+      # Мост 0.1.106-2 (15.12):«У меня уже есть ключ» на приветствии не берёт пробный период, и пробный не стартует,
+      # пока ещё читается отметка «приветствие пройдено» (test/features/onboarding). Нужен сгенерированный код, поэтому здесь.
+      - name: Welcome screen tests (have a key - no trial) - gate
+        run: flutter test test/features/onboarding
+
       # T-027, 7в: сборка для профиля ядра. Без определения PIXELLNET_PPROF отладка ядра по умолчанию выключена (prod) и метки нет;
       # с ним — включена, метка есть. Тест гоняем в обоих режимах: так видно, что определение вообще что-то меняет.
       - name: pprof build tests (off by default, on with the define) - gate

@@ -68,10 +68,12 @@ class _WelcomePageState extends ConsumerState<WelcomePage> {
     ref.invalidate(autoTrialProvider);
   }
 
+  /// «У меня уже есть ключ»: только окно добавления ключа. Приветствие НЕ считается пройденным, поэтому пробный период
+  /// не запускается (его запускает только «Попробовать 7 дней»: см. `startupAutoTrialProvider`). Раньше здесь ставилась
+  /// отметка «приветствие пройдено» — главный экран это видел и тут же брал пробный ключ, пока человек вводил свой.
+  /// Ключ добавлен — приветствие скрывается само (`showWelcome && !hasProfile`); окно закрыли без ключа — человек снова
+  /// на приветствии и может выбрать пробный период.
   Future<void> _enterKey({String? prefilledUrl}) async {
-    await _markWelcomeShown();
-    if (!mounted) return;
-    ref.invalidate(showWelcomeProvider);
     // AddProfileModal умеет принять url через параметр
     await ref.read(bottomSheetsNotifierProvider.notifier).showAddProfile(url: prefilledUrl);
   }

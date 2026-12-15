@@ -7,6 +7,7 @@ import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:hiddify/features/diagnostics/diagnostics_service.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -243,6 +244,9 @@ class TrialService {
     }
   }
 }
+
+/// Сервис пробного периода. Подменяется в тестах (порядок запуска проверяется без сети).
+final trialServiceProvider = Provider<TrialService>((ref) => TrialService.instance);
 
 class TrialInfo {
   const TrialInfo({

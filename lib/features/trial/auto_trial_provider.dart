@@ -22,13 +22,14 @@ final autoTrialProvider = FutureProvider<TrialInfo?>((ref) async {
 
   DiagnosticsService.instance.event('auto_trial.start');
 
-  final cached = await TrialService.instance.loadCached();
+  final trial = ref.read(trialServiceProvider);
+  final cached = await trial.loadCached();
   final TrialInfo info;
   if (cached != null && !cached.isExpired) {
     info = cached;
     DiagnosticsService.instance.event('auto_trial.cached', {'days_left': info.daysLeft});
   } else {
-    info = await TrialService.instance.obtainTrial();
+    info = await trial.obtainTrial();
   }
 
   final repo = await ref.read(profileRepositoryProvider.future);
