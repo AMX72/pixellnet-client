@@ -226,7 +226,11 @@ Future<void> lazyBootstrap(WidgetsBinding widgetsBinding, Environment env, {List
 /// Раньше цикл сдавался на статусе Connecting: после убийства подключённого приложения
 /// (установщик, сбой) ядро не может сразу создать TUN («Cannot create a file when that file
 /// already exists»), ошибка приходила ровно к следующей попытке — и VPN оставался выключенным
-/// (ноутбук пенсионеров 2026-11-18, бета на ПК 2026-11-24). Адаптер освобождается за 1–2 мин.
+/// (ноутбук пенсионеров 2026-11-18, бета на ПК 2026-11-24).
+/// W-1 (15.12.2026): это не таймаут цикла и не «адаптер освобождается за 1–2 мин». От убитого приложения в Windows остаётся скрытое
+/// устройство `SWD\WINTUN\{GUID}`; Wintun ждёт его 15 с внутри самого запуска ядра и отвечает «already exists»; следующий запуск
+/// проходит за доли секунды (подробно — `TunCleanupService`). Теперь остаток снимается до первого запуска ядра, а при такой ошибке
+/// ядро запускается ещё раз сразу (`HiddifyCoreService._interceptStaleTunFailure`); паузы цикла (1 с опроса) на это не влияют.
 Future<void> _autostartConnect(ProviderContainer container) async {
   await Future<void>.delayed(const Duration(seconds: 2));
   for (var attempt = 1; attempt <= 6; attempt++) {
