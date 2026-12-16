@@ -84,9 +84,13 @@ for apk in "${apks[@]}"; do
     echo "::warning::$name: aapt2 не показал AndroidManifest.xml — проверка <queries> и провайдера пропущена"
   else
     suffix="${EXPECT_PACKAGE#com.pixellnet.vpn}"; suffix="${suffix#com.pxllnet.app}"
-    printf '%s\n' "$tree" | grep -q 'android.permission.REQUEST_DELETE_PACKAGES' || { echo "::error::$name: нет разрешения REQUEST_DELETE_PACKAGES"; bad=1; }
-    printf '%s\n' "$tree" | grep -q "\"com.pixellnet.vpn$suffix\"" || { echo "::error::$name: в манифесте нет com.pixellnet.vpn$suffix (<queries>)"; bad=1; }
-    printf '%s\n' "$tree" | grep -q "\"com.pxllnet.app$suffix\"" || { echo "::error::$name: в манифесте нет com.pxllnet.app$suffix (<queries>)"; bad=1; }
+    # Вывод aapt2 больше буфера канала (64 КБ). Конвейер `printf | grep -q` при `pipefail` даёт ложный отказ: grep -q выходит на
+    # первом совпадении, printf ещё пишет, получает SIGPIPE (статус 141) — тогда «нет совпадения» говорится при том, что оно есть
+    # (так упал запуск №272 на четвёртом APK: «в манифесте нет com.pxllnet.app (<queries>)», хотя пакет в манифесте был). Здесь-строка
+    # (<<<) пишется целиком до запуска grep и SIGPIPE не бывает.
+    grep -q 'android.permission.REQUEST_DELETE_PACKAGES' <<<"$tree" || { echo "::error::$name: нет разрешения REQUEST_DELETE_PACKAGES"; bad=1; }
+    grep -q "\"com.pixellnet.vpn$suffix\"" <<<"$tree" || { echo "::error::$name: в манифесте нет com.pixellnet.vpn$suffix (<queries>)"; bad=1; }
+    grep -q "\"com.pxllnet.app$suffix\"" <<<"$tree" || { echo "::error::$name: в манифесте нет com.pxllnet.app$suffix (<queries>)"; bad=1; }
     block=$(printf '%s\n' "$tree" | grep -A10 'migration.platform.MigrationProvider' | head -14 || true)
     echo "  провайдер выдачи ключа: $(printf '%s' "$block" | grep -c 'MigrationProvider') описание(й); строки enabled/exported: $(printf '%s\n' "$block" | grep -E 'enabled|exported' | sed 's/^ *//' | tr '\n' ' ')"
     if [ "$CERT_KEY" = "bridge" ]; then

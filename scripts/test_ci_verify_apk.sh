@@ -159,6 +159,17 @@ run "aapt2 не показал манифест: предупреждение, �
 run "незнакомый пятый аргумент: отказ" fail com.pixellnet.vpn bridge PIXELLNET "$V2" old.txt oops \
   "пятый аргумент"
 
+# --- 6. манифест больше буфера канала (64 КБ): нужные строки в начале, после них много лишнего. Раньше `printf | grep -q` при pipefail
+#        давал ложное «в манифесте нет com.pxllnet.app (<queries>)» (CI 16.12.2026, запуск №272, четвёртый APK). Гонка, поэтому — несколько раз.
+{ cat "$TMP/bridge.txt"; yes '      A: android:name="padding.padding.padding.padding.padding.padding.padding"' | head -c 600000; } > "$TMP/big-bridge.txt"
+{ cat "$TMP/app.txt";    yes '      A: android:name="padding.padding.padding.padding.padding.padding.padding"' | head -c 600000; } > "$TMP/big-app.txt"
+for i in 1 2 3 4 5 6; do
+  run "большой манифест моста (600 КБ), прогон $i: нет ложного отказа" pass com.pixellnet.vpn bridge "PIXELLNET (старое)" "$V2" big-bridge.txt manifest \
+    "Проверка APK пройдена"
+  run "большой манифест нового приложения (600 КБ), прогон $i: нет ложного отказа" pass com.pxllnet.app app PXLLNET "$V3" big-app.txt manifest \
+    "Проверка APK пройдена"
+done
+
 echo "----"
 if [ $fails -eq 0 ]; then
   echo "Все $n сценариев ci_verify_apk.sh прошли"
