@@ -5,6 +5,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hiddify/utils/link_parsers.dart';
+import 'package:hiddify/utils/own_key.dart';
 
 String _src(String path) => File(path).readAsStringSync().replaceAll('\r\n', '\n');
 
@@ -81,9 +82,15 @@ void main() {
     });
 
     test('приветствие подхватывает ссылку pxllnet:// из буфера обмена, как и pixellnet://', () {
+      // A-4 (15.12.2026): «что считать ключом» — одно правило `OwnKey` (было: разбор по началу строки прямо в `welcome_page.dart`).
+      // Приветствие берёт буфер только через него; обе схемы — наши ключи, любая чужая — нет.
       final welcome = _src('lib/features/onboarding/welcome_page.dart');
-      expect(welcome, contains("text.startsWith('pixellnet://')"));
-      expect(welcome, contains("text.startsWith('pxllnet://')"));
+      expect(welcome, contains('OwnKey.pick(data?.text)'));
+      expect(welcome, isNot(contains('startsWith(')), reason: 'своего разбора «по началу строки» в приветствии больше нет');
+      const link = 'import?url=https%3A%2F%2Fpixellnet.com%2Fsub%2FTOKEN123';
+      expect(OwnKey.isOwn('pixellnet://$link'), isTrue);
+      expect(OwnKey.isOwn('pxllnet://$link'), isTrue);
+      expect(OwnKey.isOwn('pxllnetx://$link'), isFalse, reason: 'схема сравнивается целиком, а не по началу');
     });
   });
 }

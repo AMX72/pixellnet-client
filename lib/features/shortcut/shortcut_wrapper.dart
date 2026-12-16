@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:hiddify/core/router/bottom_sheets/bottom_sheets_notifier.dart';
 import 'package:hiddify/core/router/go_router/go_router_notifier.dart';
 import 'package:hiddify/features/window/notifier/window_notifier.dart';
+import 'package:hiddify/utils/own_key.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 class ShortcutWrapper extends HookConsumerWidget {
@@ -61,8 +62,9 @@ class ShortcutWrapper extends HookConsumerWidget {
           PasteIntent: CallbackAction(
             onInvoke: (_) async {
               if (rootNavKey.currentContext != null) {
-                final captureResult = await Clipboard.getData(Clipboard.kTextPlain).then((value) => value?.text ?? '');
-                ref.read(bottomSheetsNotifierProvider.notifier).showAddProfile(url: captureResult);
+                final captureResult = await Clipboard.getData(Clipboard.kTextPlain).then((value) => value?.text);
+                // A-4: в окно уходит только наш ключ (`OwnKey`); посторонний текст и пустой буфер — пустое окно добавления без ошибки.
+                ref.read(bottomSheetsNotifierProvider.notifier).showAddProfile(url: OwnKey.pick(captureResult));
               }
               return null;
             },
