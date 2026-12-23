@@ -111,6 +111,10 @@ object DefaultNetworkMonitor {
         if (network == null) {
             if (listener == null) return NetReport.Told
             network = systemDefaultNetwork() ?: return NetReport.Waiting
+            // T-038 (ревью): сеть должен знать и актор слушателя. Иначе позднейший onLost по ней им отбросится (он действует
+            // только на известную сеть), и ядру «сети нет» не уйдёт. Не принял — актор уже получил настоящий колбэк (он сам
+            // сообщит о сети и снимет наш таймер) либо монитор остановлен: ничего не берём.
+            if (!DefaultNetworkListener.adopt(network)) return NetReport.Waiting
             defaultNetwork = network
             Log.w(TAG, "the monitor had no default network, the system has one: adopted")
             ServiceEventLog.record(ServiceEventRules.NET_ADOPTED, ServiceSource.NETWORK)

@@ -11,6 +11,7 @@ import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
 import com.hiddify.hiddify.Application
+import com.hiddify.hiddify.bg.policy.NetworkTracker
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
@@ -38,64 +39,28 @@ object DefaultNetworkListener {
         class Update(val network: Network) : NetworkMessage()
 
         class Lost(val network: Network) : NetworkMessage()
+
+        /** T-038 (ревью): сторож взял сеть у системы — актор должен её знать (см. [adopt]). */
+        class Adopt(val network: Network) : NetworkMessage() {
+            val response = CompletableDeferred<Boolean>()
+        }
     }
 
+    // T-038 (ревью): переходы актора вынесены в bg/policy/NetworkTracker.kt (чистый Kotlin, их гоняют тесты); здесь только
+    // очередь сообщений и ответ ждущим. Поведение прежнее, плюс сообщение Adopt.
     @OptIn(DelicateCoroutinesApi::class, ObsoleteCoroutinesApi::class)
     private val networkActor =
         GlobalScope.actor<NetworkMessage>(Dispatchers.Unconfined) {
-            val listeners = mutableMapOf<Any, (Network?) -> Unit>()
-            var network: Network? = null
-            val pendingRequests = arrayListOf<NetworkMessage.Get>()
+            val tracker = NetworkTracker<Network>(register = { register() }, unregister = { unregister() })
             for (message in channel) {
                 when (message) {
-                    is NetworkMessage.Start -> {
-                        if (listeners.isEmpty()) register()
-                        listeners[message.key] = message.listener
-                        if (network != null) message.listener(network)
-                    }
-
-                    is NetworkMessage.Get -> {
-                        check(listeners.isNotEmpty()) { "Getting network without any listeners is not supported" }
-                        if (network == null) {
-                            pendingRequests += message
-                        } else {
-                            message.response.complete(
-                                network,
-                            )
-                        }
-                    }
-
-                    is NetworkMessage.Stop ->
-                        if (listeners.isNotEmpty() &&
-                            // was not empty
-                            listeners.remove(message.key) != null &&
-                            listeners.isEmpty()
-                        ) {
-                            network = null
-                            unregister()
-                        }
-
-                    is NetworkMessage.Put -> {
-                        network = message.network
-                        pendingRequests.forEach { it.response.complete(message.network) }
-                        pendingRequests.clear()
-                        listeners.values.forEach { it(network) }
-                    }
-
-                    is NetworkMessage.Update ->
-                        if (network == message.network) {
-                            listeners.values.forEach {
-                                it(
-                                    network,
-                                )
-                            }
-                        }
-
-                    is NetworkMessage.Lost ->
-                        if (network == message.network) {
-                            network = null
-                            listeners.values.forEach { it(null) }
-                        }
+                    is NetworkMessage.Start -> tracker.start(message.key, message.listener)
+                    is NetworkMessage.Get -> tracker.get { message.response.complete(it) }
+                    is NetworkMessage.Stop -> tracker.stop(message.key)
+                    is NetworkMessage.Put -> tracker.put(message.network)
+                    is NetworkMessage.Update -> tracker.update(message.network)
+                    is NetworkMessage.Lost -> tracker.lost(message.network)
+                    is NetworkMessage.Adopt -> message.response.complete(tracker.adopt(message.network))
                 }
             }
         }
@@ -119,6 +84,21 @@ object DefaultNetworkListener {
     }
 
     suspend fun stop(key: Any) = networkActor.send(NetworkMessage.Stop(key))
+
+    /**
+     * T-038 (ревью): сообщить актору сеть, которую сторож монитора взял у системы, пока колбэк `onAvailable` не пришёл.
+     * Без этого актор о ней не знает, и позднейший `onLost` по этой сети отбрасывается (`NetworkTracker.lost` действует только
+     * на известную сеть) — ядру «сети нет» не уходит. Слушателей это не будит: ядру о сети сообщает сам сторож.
+     *
+     * Зовётся не из корутины (поток колбэков сети), поэтому через `runBlocking`, как и сами колбэки.
+     *
+     * @return `true` — актор принял сеть; `false` — монитор остановлен или актор уже узнал сеть сам (настоящему колбэку верим).
+     */
+    fun adopt(network: Network): Boolean = runBlocking {
+        val message = NetworkMessage.Adopt(network)
+        networkActor.send(message)
+        message.response.await()
+    }
 
     /**
      * T-038, A1: отложенная задача на том же потоке, что и колбэки сети (повтор и сетевые события не обгоняют друг друга).
