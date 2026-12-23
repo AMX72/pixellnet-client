@@ -3828,11 +3828,189 @@ index 000000000..763665f5c
 +	require.EqualValues(t, 1, rig.hits.Load())
 +	require.EqualValues(t, 0, rig.index())
 +}
+diff --git a/hiddify-sing-box/common/monitoring/h_network_changed_test.go b/hiddify-sing-box/common/monitoring/h_network_changed_test.go
+new file mode 100644
+index 000000000..999886f1c
+--- /dev/null
++++ b/hiddify-sing-box/common/monitoring/h_network_changed_test.go
+@@ -0,0 +1,110 @@
++package monitoring
++
++import (
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/adapter/htest"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/json/badoption"
++
++	"github.com/stretchr/testify/require"
++)
++
++// T-038 (review): a Wi-Fi that blinks every few seconds must not start a round of tests of every
++// channel after each blink: each round is a new connection to every channel's server, and the
++// anti-DDoS of the entry server shuts a source off after bursts of them. Two rounds are at least
++// minNetworkRetestInterval apart; the changes inside the interval are taken in, and one round,
++// for the last of them, runs at its end.
++//
++// The times are scaled: the 30 s of the interval is half a second, the 2 s that settle a burst
++// 20 ms, and the "minute" of blinks twice the interval.
++
++// scaledRetest makes the retest times small for a test and puts them back after it.
++func scaledRetest(t *testing.T, delay, interval time.Duration) {
++	t.Helper()
++	previousDelay, previousInterval := networkRetestDelay, minNetworkRetestInterval
++	networkRetestDelay, minNetworkRetestInterval = delay, interval
++	t.Cleanup(func() { networkRetestDelay, minNetworkRetestInterval = previousDelay, previousInterval })
++}
++
++// startedMonitor is a monitor with one channel whose first cycle is over.
++func startedMonitor(t *testing.T) *OutboundMonitoring {
++	t.Helper()
++	m := newTestMonitor(t, nil, option.MonitoringOptions{
++		Interval:       badoption.Duration(time.Hour),
++		Workers:        1,
++		URLs:           []string{"http://127.0.0.1:1/generate_204"},
++		URLTestTimeout: badoption.Duration(time.Second),
++	}, &fakeOutbound{tag: "a"})
++	require.NoError(t, htest.Start(m, adapter.StartStateInitialize))
++	require.NoError(t, htest.Start(m, adapter.StartStatePostStart))
++	require.Eventually(t, func() bool { return m.cycleSeq.Load() >= 1 && !m.cycleRunning.Load() }, 5*time.Second, 5*time.Millisecond, "the first cycle ends")
++	return m
++}
++
++const (
++	scaledDelay    = 20 * time.Millisecond
++	scaledInterval = 500 * time.Millisecond
++)
++
++// Ten blinks in a "minute" (twice the interval): at most two rounds in it.
++func TestH_NetworkChangedBlinkingWifiMakesAtMostTwoRoundsAMinute(t *testing.T) {
++	scaledRetest(t, scaledDelay, scaledInterval)
++	m := startedMonitor(t)
++	rounds := m.cycleSeq.Load()
++
++	const blink = 90 * time.Millisecond // ten blinks over 900 ms of the "minute" (1000 ms)
++	started := time.Now()
++	for range 10 {
++		m.NetworkChanged()
++		time.Sleep(blink)
++	}
++	time.Sleep(2*scaledInterval - 10*blink - 40*time.Millisecond) // up to 40 ms before the end of the "minute"
++	require.Less(t, time.Since(started), 2*scaledInterval, "the test is too slow to say what a minute holds")
++	inTheMinute := m.cycleSeq.Load() - rounds
++	require.LessOrEqual(t, inTheMinute, uint64(2), "a round after each blink: %d rounds in the minute", inTheMinute)
++	require.GreaterOrEqual(t, inTheMinute, uint64(1), "no round at all")
++
++	// the last blink is not lost: one more round runs at the end of the interval
++	require.Eventually(t, func() bool { return m.cycleSeq.Load()-rounds >= 3 }, 2*time.Second, 10*time.Millisecond, "the last change was never tested")
++	time.Sleep(scaledInterval / 2)
++	require.EqualValues(t, 3, m.cycleSeq.Load()-rounds, "the blinks that ended are one round more, not more")
++}
++
++// The first change after a quiet time is tested after the usual 2 s, not held back.
++func TestH_NetworkChangedAfterQuietTestsAtOnce(t *testing.T) {
++	scaledRetest(t, scaledDelay, scaledInterval)
++	m := startedMonitor(t)
++	rounds := m.cycleSeq.Load()
++
++	m.NetworkChanged()
++	require.Eventually(t, func() bool { return m.cycleSeq.Load() > rounds }, scaledInterval/2, 5*time.Millisecond, "the first change waited for the interval")
++
++	// and after the interval has passed, so is the next one
++	time.Sleep(scaledInterval + scaledDelay)
++	rounds = m.cycleSeq.Load()
++	m.NetworkChanged()
++	require.Eventually(t, func() bool { return m.cycleSeq.Load() > rounds }, scaledInterval/2, 5*time.Millisecond, "a change after the interval waited for another one")
++}
++
++// A change inside the interval is put off to its end, and later changes inside it do not push
++// the round further: the round is at the end of the interval, not "delay after the last blink".
++func TestH_NetworkChangedInsideTheIntervalWaitsForItsEnd(t *testing.T) {
++	scaledRetest(t, scaledDelay, scaledInterval)
++	m := startedMonitor(t)
++	rounds := m.cycleSeq.Load()
++	m.NetworkChanged()
++	require.Eventually(t, func() bool { return m.cycleSeq.Load() > rounds }, scaledInterval/2, 5*time.Millisecond)
++	round1At := time.Now()
++	rounds = m.cycleSeq.Load()
++
++	for range 8 { // blinks inside the interval, the last of them just before its end
++		time.Sleep(55 * time.Millisecond)
++		m.NetworkChanged()
++	}
++	require.Equal(t, rounds, m.cycleSeq.Load(), "a round inside the interval")
++	require.Eventually(t, func() bool { return m.cycleSeq.Load() > rounds }, 2*time.Second, 5*time.Millisecond)
++	require.GreaterOrEqual(t, time.Since(round1At), scaledInterval-30*time.Millisecond, "the round came before the interval ended")
++}
 diff --git a/hiddify-sing-box/common/monitoring/outbound_monitoring.go b/hiddify-sing-box/common/monitoring/outbound_monitoring.go
-index 6d5035ea8..98e6ad533 100644
+index 6d5035ea8..0a6cdd57b 100644
 --- a/hiddify-sing-box/common/monitoring/outbound_monitoring.go
 +++ b/hiddify-sing-box/common/monitoring/outbound_monitoring.go
-@@ -810,21 +810,44 @@ func (m *OutboundMonitoring) runCycle() {
+@@ -45,8 +45,16 @@ const (
+ // H: a test broken by a network reset waits this long, for the reset to end, then runs again
+ const networkResetWait = time.Second
+ 
+-// H: how long after the last network change every outbound is tested again
+-const networkRetestDelay = 2 * time.Second
++// H: how long after the last network change every outbound is tested again (a variable for the tests)
++var networkRetestDelay = 2 * time.Second
++
++// T-038: the rounds of tests that network changes call for are at least this far apart (a variable
++// for the tests). A round tests every channel through a new connection to its server, and the
++// anti-DDoS of the entry server shuts a source off for minutes after bursts of new connections;
++// a Wi-Fi that blinks every 3-10 s used to start a round after each blink (the 2 s that settle a
++// burst never merge blinks that far apart). Inside the interval the changes are still taken in,
++// and one round, for the last of them, is left for its end.
++var minNetworkRetestInterval = 30 * time.Second
+ 
+ // H: a test whose outbound or detour is not ready is tried again after dependencyWait, at most
+ // dependencyWaits times; then it runs anyway, so a detour that never gets a result cannot hold it
+@@ -114,6 +122,7 @@ type OutboundMonitoring struct {
+ 	networkSeq   atomic.Uint64 //H: counts network resets, see executeTask
+ 
+ 	networkRetest *time.Timer  // H: the pending retest after a network change, guarded by access
++	lastRetest    time.Time    // T-038: when the last retest after a network change began, guarded by access
+ 	cycleAgain    atomic.Bool  // H: a cycle that ran during a network change runs once more
+ 	periodicCycle atomic.Bool  // H: the running cycle is a regular one of the schedule, see h_cycle.go
+ 	cycleStarted  atomic.Value // H: time.Time, see CycleStartedAt
+@@ -131,23 +140,31 @@ func (m *OutboundMonitoring) InterfaceUpdated(ctx context.Context) {
+ 
+ // NetworkChanged makes every outbound be tested again once the network has settled: what was
+ // measured on the previous network says nothing about the new one, or about having none. A burst
+-// of changes is one retest.
++// of changes is one retest, and two retests are at least minNetworkRetestInterval apart: a change
++// inside the interval puts the retest off to its end, where it tests the network as it is then.
+ func (m *OutboundMonitoring) NetworkChanged() {
+ 	m.access.Lock()
+ 	defer m.access.Unlock()
+ 	if !m.started {
+ 		return
+ 	}
++	wait := networkRetestDelay
++	if !m.lastRetest.IsZero() {
++		if untilAllowed := minNetworkRetestInterval - time.Since(m.lastRetest); untilAllowed > wait {
++			wait = untilAllowed
++		}
++	}
+ 	if m.networkRetest != nil {
+-		m.networkRetest.Reset(networkRetestDelay)
++		m.networkRetest.Reset(wait)
+ 		return
+ 	}
+-	m.networkRetest = time.AfterFunc(networkRetestDelay, m.retestAll)
++	m.networkRetest = time.AfterFunc(wait, m.retestAll)
+ }
+ 
+ func (m *OutboundMonitoring) retestAll() {
+ 	m.access.Lock()
+ 	m.networkRetest = nil
++	m.lastRetest = time.Now()
+ 	m.access.Unlock()
+ 	select {
+ 	case <-m.ctx.Done():
+@@ -810,21 +827,44 @@ func (m *OutboundMonitoring) runCycle() {
  		}
  	}()
  
@@ -3858,15 +4036,15 @@ index 6d5035ea8..98e6ad533 100644
  		}
 -		if success > 0 || idx == len(m.urls)-1 {
 +		if success > 0 {
-+			return
-+		}
+ 			return
+ 		}
+-		m.currentLinkIndex.Store((m.currentLinkIndex.Load() + 1) % uint32(len(m.urls)))
 +		if idx == len(m.urls)-1 || m.networkDown() {
 +			// with no network another address fails the same, and each stage is a round of
 +			// connections to every channel's server
 +			m.currentLinkIndex.Store(0)
- 			return
- 		}
--		m.currentLinkIndex.Store((m.currentLinkIndex.Load() + 1) % uint32(len(m.urls)))
++			return
++		}
 +		m.currentLinkIndex.Store(uint32(idx + 1))
  	}
  }
