@@ -5382,10 +5382,10 @@ index 000000000..8a9f0c58a
 +}
 diff --git a/hiddify-sing-box/route/h_interface_wait_test.go b/hiddify-sing-box/route/h_interface_wait_test.go
 new file mode 100644
-index 000000000..1f3d4bc6d
+index 000000000..b280853ee
 --- /dev/null
 +++ b/hiddify-sing-box/route/h_interface_wait_test.go
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,229 @@
 +package route
 +
 +import (
@@ -5572,19 +5572,25 @@ index 000000000..1f3d4bc6d
 +	require.False(t, logger.has("is not in the list of networks"))
 +}
 +
-+// A default interface the platform does not list at all: not silent (the old code returned
-+// without a word), the monitoring is told, and the reset stays pending for the update that finds it.
-+func TestH_UpdateInterfaceNotListedTellsTheMonitoring(t *testing.T) {
++// A default interface the platform does not list at all: after the looks the update goes on
++// without its type (the old code returned without a word, and the reset waited for a report that
++// might not come): the connections are reset, once, and the monitoring is told.
++func TestH_UpdateInterfaceNotListedStillResetsAndTellsTheMonitoring(t *testing.T) {
 +	manager, platform, logger, outbounds := listRig(t)
 +	manager.networkResetPending = true
 +	before := outbounds.resets.Load()
 +
 +	manager.updateInterface(context.Background(), &control.Interface{Index: 7, Name: "wlan0"})
 +
-+	require.True(t, logger.has("default interface wlan0 (index 7) is not in the list of networks"))
++	require.True(t, logger.has("default interface wlan0 (index 7) is not in the list of networks"), "not a word in the log")
 +	require.GreaterOrEqual(t, platform.asked.Load(), int32(2), "the list was asked for again")
-+	require.Equal(t, before, outbounds.resets.Load(), "no reset without the interface: it waits for the next update")
-+	require.True(t, manager.networkResetPending, "the reset is still due")
++	require.True(t, logger.has("updated default interface wlan0, index 7"), "the update did not go on: %v", logger.lines)
++	require.False(t, logger.has("type "), "a type for an interface that is not listed")
++	require.Greater(t, outbounds.resets.Load(), before, "the connections of the old network were not reset")
++	manager.interfaceUpdateAccess.Lock()
++	pending := manager.networkResetPending
++	manager.interfaceUpdateAccess.Unlock()
++	require.False(t, pending, "the reset is still due")
 +	// the monitoring tests every outbound again once the network has settled
 +	require.Eventually(t, func() bool { return logger.has("network changed, testing every outbound again") },
 +		6*time.Second, 50*time.Millisecond, "the monitoring was not told of the change")
@@ -5735,10 +5741,10 @@ index 000000000..a08cda2ef
 +	require.True(t, canBeAsked, "sing-tun's default interface monitor has no RecheckNow")
 +}
 diff --git a/hiddify-sing-box/route/network.go b/hiddify-sing-box/route/network.go
-index 3ed78c899..5c009fb61 100644
+index 3ed78c899..d8bc8b51e 100644
 --- a/hiddify-sing-box/route/network.go
 +++ b/hiddify-sing-box/route/network.go
-@@ -577,11 +577,26 @@ func (r *NetworkManager) updateInterface(ctx context.Context, defaultInterface *
+@@ -577,19 +577,36 @@ func (r *NetworkManager) updateInterface(ctx context.Context, defaultInterface *
  		}
  		options = append(options, "vpn "+vpnStatus)
  	} else if r.platformInterface != nil && r.platformInterface.UsePlatformNetworkInterfaces() {
@@ -5757,19 +5763,36 @@ index 3ed78c899..5c009fb61 100644
  		})
 -		if networkInterface.Name == "" {
 -			// race
+-			return
 +		if ctx.Err() != nil {
 +			return // a newer update of the interface takes over
-+		}
-+		if !listed {
-+			// race: the platform named the default interface and did not list it. PIXELLNET T-038:
-+			// not silently, the monitoring tests the outbounds again; the connections are reset by
-+			// the next update that finds the interface (networkResetPending stays set)
-+			r.logger.Warn("default interface ", defaultInterface.Name, " (index ", defaultInterface.Index, ") is not in the list of networks")
-+			r.networkChanged()
- 			return
  		}
- 		options = append(options, F.ToString("type ", networkInterface.Type))
-@@ -623,6 +638,7 @@ func (r *NetworkManager) notifyWindowsPowerEvent(event int) {
+-		options = append(options, F.ToString("type ", networkInterface.Type))
+-		if networkInterface.Expensive {
+-			options = append(options, "expensive")
+-		}
+-		if networkInterface.Constrained {
+-			options = append(options, "constrained")
++		if !listed {
++			// race: the platform named the default interface and did not list it, and the looks
++			// above did not find it. PIXELLNET T-038 (review): the update goes on, without the type
++			// of the network (a line of the log and nothing else depends on it): the default
++			// network is another one, the connections of the old one are dead, and they are reset
++			// and the outbounds tested again as for any interface. It used to return here, and the
++			// reset waited for a report that might not come.
++			r.logger.Warn("default interface ", defaultInterface.Name, " (index ", defaultInterface.Index, ") is not in the list of networks: going on without its type")
++		} else {
++			options = append(options, F.ToString("type ", networkInterface.Type))
++			if networkInterface.Expensive {
++				options = append(options, "expensive")
++			}
++			if networkInterface.Constrained {
++				options = append(options, "constrained")
++			}
+ 		}
+ 	}
+ 	r.logger.Info("updated default interface ", defaultInterface.Name, ", ", strings.Join(options, ", "))
+@@ -623,6 +640,7 @@ func (r *NetworkManager) notifyWindowsPowerEvent(event int) {
  		fallthrough
  	case winpowrprof.EVENT_RESUME_AUTOMATIC:
  		r.pauseManager.DeviceWake()
@@ -5777,7 +5800,7 @@ index 3ed78c899..5c009fb61 100644
  		updateContext, updateCancel := context.WithCancel(r.startedCtx)
  		r.powerUpdateAccess.Lock()
  		previousCancel := r.powerUpdateCancel
-@@ -643,6 +659,17 @@ func (r *NetworkManager) notifyWindowsPowerEvent(event int) {
+@@ -643,6 +661,17 @@ func (r *NetworkManager) notifyWindowsPowerEvent(event int) {
  	}
  }
  
