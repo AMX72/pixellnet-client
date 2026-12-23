@@ -3659,6 +3659,687 @@ index 6d5035ea8..98e6ad533 100644
  func (m *OutboundMonitoring) runStage(cycleID uint64, tags []string) []testOutcome {
  	resultCh := make(chan testOutcome, len(tags))
  
+diff --git a/hiddify-sing-box/experimental/libbox/h_monitor_retry_test.go b/hiddify-sing-box/experimental/libbox/h_monitor_retry_test.go
+new file mode 100644
+index 000000000..54db6868f
+--- /dev/null
++++ b/hiddify-sing-box/experimental/libbox/h_monitor_retry_test.go
+@@ -0,0 +1,237 @@
++package libbox
++
++import (
++	"fmt"
++	"net"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	tun "github.com/sagernet/sing-tun"
++	"github.com/sagernet/sing/common/control"
++	"github.com/sagernet/sing/common/logger"
++
++	"github.com/stretchr/testify/require"
++)
++
++// PIXELLNET T-038 (G1): the platform names the default interface a moment before it lists it.
++// The update looks again instead of keeping the previous interface until the next report.
++
++// listedNetworks is the platform's list of networks, which a test changes.
++type listedNetworks struct {
++	adapter.NetworkManager
++	finder  control.InterfaceFinder
++	access  sync.Mutex
++	listed  []control.Interface
++	updates atomic.Int32
++}
++
++func newListedNetworks() *listedNetworks {
++	return &listedNetworks{finder: control.NewDefaultInterfaceFinder()}
++}
++
++func (n *listedNetworks) InterfaceFinder() control.InterfaceFinder      { return n.finder }
++func (n *listedNetworks) NetworkInterfaces() []adapter.NetworkInterface { return nil }
++
++func (n *listedNetworks) UpdateInterfaces() error {
++	n.updates.Add(1)
++	n.access.Lock()
++	defer n.access.Unlock()
++	n.finder.(*control.DefaultInterfaceFinder).UpdateInterfaces(append([]control.Interface(nil), n.listed...))
++	return nil
++}
++
++func (n *listedNetworks) list(interfaces ...control.Interface) {
++	n.access.Lock()
++	defer n.access.Unlock()
++	n.listed = interfaces
++}
++
++func netIf(index int, name string) control.Interface {
++	return control.Interface{Index: index, Name: name, Flags: net.FlagUp}
++}
++
++// recordedLog keeps what the monitor logs.
++type recordedLog struct {
++	logger.ContextLogger
++	access sync.Mutex
++	lines  []string
++}
++
++func (l *recordedLog) add(level string, args []any) {
++	l.access.Lock()
++	defer l.access.Unlock()
++	l.lines = append(l.lines, level+": "+fmt.Sprint(args...))
++}
++
++func (l *recordedLog) Error(args ...any) { l.add("error", args) }
++func (l *recordedLog) Info(args ...any)  { l.add("info", args) }
++func (l *recordedLog) Debug(args ...any) { l.add("debug", args) }
++
++func (l *recordedLog) count(part string) int {
++	l.access.Lock()
++	defer l.access.Unlock()
++	found := 0
++	for _, line := range l.lines {
++		if strings.Contains(line, part) {
++			found++
++		}
++	}
++	return found
++}
++
++type monitorRig struct {
++	monitor *platformDefaultInterfaceMonitor
++	network *listedNetworks
++	log     *recordedLog
++	// told are the interfaces the monitor's callbacks were called with, "none" for nil
++	toldAccess sync.Mutex
++	told       []string
++}
++
++func (r *monitorRig) toldList() []string {
++	r.toldAccess.Lock()
++	defer r.toldAccess.Unlock()
++	return append([]string(nil), r.told...)
++}
++
++func newMonitorRig(t *testing.T, delays ...time.Duration) *monitorRig {
++	t.Helper()
++	previous := interfaceRetryDelays
++	interfaceRetryDelays = delays
++	t.Cleanup(func() { interfaceRetryDelays = previous })
++	rig := &monitorRig{network: newListedNetworks(), log: &recordedLog{ContextLogger: logger.NOP()}}
++	rig.monitor = &platformDefaultInterfaceMonitor{
++		platformInterfaceWrapper: &platformInterfaceWrapper{networkManager: rig.network},
++		logger:                   rig.log,
++	}
++	rig.monitor.RegisterCallback(func(defaultInterface *control.Interface, flags int) {
++		rig.toldAccess.Lock()
++		defer rig.toldAccess.Unlock()
++		if defaultInterface == nil {
++			rig.told = append(rig.told, "none")
++		} else {
++			rig.told = append(rig.told, defaultInterface.Name)
++		}
++	})
++	t.Cleanup(func() { rig.monitor.supersedeInterfaceRetry() })
++	return rig
++}
++
++func (r *monitorRig) defaultName() string {
++	current := r.monitor.DefaultInterface()
++	if current == nil {
++		return "none"
++	}
++	return current.Name
++}
++
++// The reported interface is listed at once: as before, no looks again.
++func TestH_MonitorListedAtOnceNeedsNoRetry(t *testing.T) {
++	rig := newMonitorRig(t, 10*time.Millisecond)
++	rig.network.list(netIf(7, "wlan0"))
++
++	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++
++	require.Equal(t, []string{"wlan0"}, rig.toldList())
++	time.Sleep(60 * time.Millisecond)
++	require.EqualValues(t, 1, rig.network.updates.Load(), "no look again")
++	require.Equal(t, 0, rig.log.count("find updated interface"))
++}
++
++// The reported interface is listed a moment later: the monitor finds it by itself, and tells once.
++func TestH_MonitorFindsTheInterfaceListedALittleLater(t *testing.T) {
++	rig := newMonitorRig(t, 10*time.Millisecond, 20*time.Millisecond, 40*time.Millisecond, 80*time.Millisecond)
++	rig.network.list(netIf(3, "rmnet0"))
++	rig.monitor.UpdateDefaultInterface("rmnet0", 3, false, false)
++	require.Equal(t, []string{"rmnet0"}, rig.toldList())
++
++	// the platform names wlan0 as the default network before it lists it
++	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++	require.Equal(t, "rmnet0", rig.defaultName(), "not listed yet: the previous interface stays for now")
++	require.Equal(t, 1, rig.log.count("error: find updated interface: wlan0"), "the first miss is still in the log")
++	rig.network.list(netIf(3, "rmnet0"), netIf(7, "wlan0"))
++
++	require.Eventually(t, func() bool { return rig.defaultName() == "wlan0" }, 3*time.Second, 5*time.Millisecond,
++		"the interface was not looked for again")
++	require.Equal(t, []string{"rmnet0", "wlan0"}, rig.toldList(), "told once")
++	time.Sleep(150 * time.Millisecond)
++	require.Equal(t, []string{"rmnet0", "wlan0"}, rig.toldList(), "the looks stop when it is found")
++	require.Equal(t, 1, rig.log.count("listed after"))
++}
++
++// An interface that is never listed: the looks end, with a line in the log, and the previous
++// interface stays.
++func TestH_MonitorGivesUpOnAnInterfaceThatIsNeverListed(t *testing.T) {
++	rig := newMonitorRig(t, 5*time.Millisecond, 10*time.Millisecond, 15*time.Millisecond)
++	rig.network.list(netIf(3, "rmnet0"))
++	rig.monitor.UpdateDefaultInterface("rmnet0", 3, false, false)
++
++	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++
++	require.Eventually(t, func() bool { return rig.log.count("not listed after 3 more looks") == 1 }, 3*time.Second, 5*time.Millisecond)
++	require.Equal(t, "rmnet0", rig.defaultName())
++	require.Equal(t, []string{"rmnet0"}, rig.toldList())
++	require.EqualValues(t, 1+1+3, rig.network.updates.Load(), "the list is read again for each look")
++}
++
++// A newer report cancels the looks for the older: what the older named is not applied if it is
++// listed later.
++func TestH_MonitorNewerReportSupersedesTheLooksForTheOlder(t *testing.T) {
++	rig := newMonitorRig(t, 30*time.Millisecond, 30*time.Millisecond, 30*time.Millisecond)
++	rig.network.list(netIf(3, "rmnet0"))
++	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false) // not listed: looks start
++
++	rig.monitor.UpdateDefaultInterface("rmnet0", 3, false, false) // the platform changed its mind
++	rig.network.list(netIf(3, "rmnet0"), netIf(7, "wlan0"))
++	time.Sleep(200 * time.Millisecond)
++
++	require.Equal(t, "rmnet0", rig.defaultName(), "the older report was applied after the newer one")
++	require.Equal(t, []string{"rmnet0"}, rig.toldList())
++}
++
++// A look that was already running when a newer report came must not apply the older report over
++// the newer one (the timer fired a moment before it was stopped): the update checks the number of
++// the report where it commits.
++func TestH_MonitorStaleReportIsNotApplied(t *testing.T) {
++	rig := newMonitorRig(t, time.Hour)
++	rig.network.list(netIf(3, "rmnet0"), netIf(7, "wlan0"))
++	rig.monitor.UpdateDefaultInterface("rmnet0", 3, false, false)
++	newest := rig.monitor.interfaceGeneration.Load()
++
++	err := rig.monitor.updateDefaultInterface("wlan0", 7, false, false, newest-1, true) // an older report's look
++
++	require.NoError(t, err)
++	require.Equal(t, "rmnet0", rig.defaultName(), "the older report was applied over the newer one")
++	require.Equal(t, []string{"rmnet0"}, rig.toldList())
++}
++
++// A report of no network is applied at once and needs no looks.
++func TestH_MonitorNoNetworkIsToldAtOnce(t *testing.T) {
++	rig := newMonitorRig(t, 10*time.Millisecond)
++	rig.network.list(netIf(3, "rmnet0"))
++	rig.monitor.UpdateDefaultInterface("rmnet0", 3, false, false)
++
++	rig.monitor.UpdateDefaultInterface("", -1, false, false)
++
++	require.Equal(t, []string{"rmnet0", "none"}, rig.toldList())
++	require.Equal(t, "none", rig.defaultName())
++	time.Sleep(50 * time.Millisecond)
++	require.EqualValues(t, 2, rig.network.updates.Load())
++}
++
++// Close ends the looks.
++func TestH_MonitorCloseEndsTheLooks(t *testing.T) {
++	rig := newMonitorRig(t, 20*time.Millisecond, 20*time.Millisecond)
++	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++	rig.monitor.supersedeInterfaceRetry() // what Close does first
++	asked := rig.network.updates.Load()
++
++	time.Sleep(120 * time.Millisecond)
++	require.Equal(t, asked, rig.network.updates.Load(), "looks went on after Close")
++}
++
++var _ tun.DefaultInterfaceMonitor = (*platformDefaultInterfaceMonitor)(nil)
+diff --git a/hiddify-sing-box/experimental/libbox/monitor.go b/hiddify-sing-box/experimental/libbox/monitor.go
+index e42ea17d0..e5c8485de 100644
+--- a/hiddify-sing-box/experimental/libbox/monitor.go
++++ b/hiddify-sing-box/experimental/libbox/monitor.go
+@@ -3,6 +3,9 @@ package libbox
+ import (
+ 	"net/netip"
+ 	"slices"
++	"sync"
++	"sync/atomic"
++	"time"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+ 	C "github.com/sagernet/sing-box/constant"
+@@ -30,8 +33,21 @@ type platformDefaultInterfaceMonitor struct {
+ 	defaultDNSServers           []string
+ 	dnsWatcher                  *dnsinfo.Watcher
+ 	lastNetworkPath             string
++
++	// PIXELLNET T-038 (G1), see retryInterfaceUpdate
++	interfaceGeneration atomic.Uint64 // the number of the platform's latest report
++	retryAccess         sync.Mutex
++	retryTimer          *time.Timer // the next look for an interface the platform named and did not list
+ }
+ 
++// PIXELLNET T-038 (G1): the platform names the default network (name, index) and, in another
++// call, lists the networks; a network named a moment before it is listed was not found, and the
++// update stopped there with one line in the log: the core kept the previous default interface (a
++// network that may be gone) until the platform's next report, which for a Wi-Fi network that
++// stays the same may be never. Now the update looks again after these pauses (a newer report
++// of the platform cancels the looks of the older one).
++var interfaceRetryDelays = []time.Duration{200 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second, 5 * time.Second}
++
+ func (m *platformDefaultInterfaceMonitor) Start() error {
+ 	if C.IsDarwin {
+ 		dnsWatcher, err := dnsinfo.NewWatcher(m.updateDNSServers, m.logger)
+@@ -51,6 +67,7 @@ func (m *platformDefaultInterfaceMonitor) Start() error {
+ }
+ 
+ func (m *platformDefaultInterfaceMonitor) Close() error {
++	m.supersedeInterfaceRetry()
+ 	err := m.iif.CloseDefaultInterfaceMonitor(m)
+ 	if C.IsDarwin {
+ 		err = E.Errors(err, m.dnsWatcher.Close())
+@@ -100,21 +117,70 @@ func (m *platformDefaultInterfaceMonitor) UpdateNetworkPath(networkPath string)
+ }
+ 
+ func (m *platformDefaultInterfaceMonitor) UpdateDefaultInterface(interfaceName string, interfaceIndex32 int32, isExpensive bool, isConstrained bool) {
++	generation := m.supersedeInterfaceRetry()
++	var err error
+ 	if sFixAndroidStack {
+ 		done := make(chan struct{})
+ 		go func() {
+-			m.updateDefaultInterface(interfaceName, interfaceIndex32, isExpensive, isConstrained)
++			err = m.updateDefaultInterface(interfaceName, interfaceIndex32, isExpensive, isConstrained, generation, false)
+ 			close(done)
+ 		}()
+ 		<-done
+ 	} else {
+-		m.updateDefaultInterface(interfaceName, interfaceIndex32, isExpensive, isConstrained)
++		err = m.updateDefaultInterface(interfaceName, interfaceIndex32, isExpensive, isConstrained, generation, false)
++	}
++	if err != nil {
++		m.logger.Error(err)
++		m.retryInterfaceUpdate(generation, 0, interfaceName, interfaceIndex32, isExpensive, isConstrained)
++	}
++}
++
++// supersedeInterfaceRetry is called by every report of the platform: it cancels the looks still
++// waiting for an older one, and returns the number of the new report.
++func (m *platformDefaultInterfaceMonitor) supersedeInterfaceRetry() uint64 {
++	generation := m.interfaceGeneration.Add(1)
++	m.retryAccess.Lock()
++	defer m.retryAccess.Unlock()
++	if m.retryTimer != nil {
++		m.retryTimer.Stop()
++		m.retryTimer = nil
++	}
++	return generation
++}
++
++// retryInterfaceUpdate looks again, after the pause of attempt, for the interface the platform
++// named in the report of generation, unless a newer report came.
++func (m *platformDefaultInterfaceMonitor) retryInterfaceUpdate(generation uint64, attempt int, interfaceName string, interfaceIndex32 int32, isExpensive bool, isConstrained bool) {
++	if attempt >= len(interfaceRetryDelays) {
++		m.logger.Error("find updated interface: ", interfaceName, ": not listed after ", len(interfaceRetryDelays), " more looks, the previous default interface stays")
++		return
+ 	}
++	m.retryAccess.Lock()
++	defer m.retryAccess.Unlock()
++	if m.interfaceGeneration.Load() != generation {
++		return
++	}
++	m.retryTimer = time.AfterFunc(interfaceRetryDelays[attempt], func() {
++		if m.interfaceGeneration.Load() != generation {
++			return
++		}
++		err := m.updateDefaultInterface(interfaceName, interfaceIndex32, isExpensive, isConstrained, generation, true)
++		if err != nil {
++			m.logger.Debug(err)
++			m.retryInterfaceUpdate(generation, attempt+1, interfaceName, interfaceIndex32, isExpensive, isConstrained)
++			return
++		}
++		m.logger.Info("find updated interface: ", interfaceName, ": listed after ", attempt+1, " more looks")
++	})
+ }
+ 
+-func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName string, interfaceIndex32 int32, isExpensive bool, isConstrained bool) {
++// updateDefaultInterface applies the platform's report. It returns the error of not finding the
++// reported interface in the list, which the caller looks again for; an update of a report that a
++// newer one has replaced is dropped (the newer applies itself). retry says it is a look again,
++// not the report itself.
++func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName string, interfaceIndex32 int32, isExpensive bool, isConstrained bool, generation uint64, retry bool) error {
+ 	var recorder *powerreport.Recorder
+-	if m.powerManager != nil {
++	if m.powerManager != nil && !retry { // a look again is not a new report
+ 		recorder = m.powerManager.Recorder()
+ 	}
+ 	if recorder != nil {
+@@ -138,6 +204,10 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
+ 		m.logger.Error(E.Cause(err, "update interfaces"))
+ 	}
+ 	m.defaultInterfaceAccess.Lock()
++	if m.interfaceGeneration.Load() != generation { // a newer report of the platform replaced this one
++		m.defaultInterfaceAccess.Unlock()
++		return nil
++	}
+ 	if interfaceIndex32 == -1 {
+ 		m.defaultInterface = nil
+ 		m.defaultDNSServers = nil
+@@ -147,21 +217,20 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
+ 		for _, callback := range callbacks {
+ 			callback(nil, 0)
+ 		}
+-		return
++		return nil
+ 	}
+ 	oldInterface := m.defaultInterface
+ 	newInterface, err := m.networkManager.InterfaceFinder().ByIndex(int(interfaceIndex32))
+ 	if err != nil {
+ 		m.defaultInterfaceAccess.Unlock()
+-		m.logger.Error(E.Cause(err, "find updated interface: ", interfaceName))
+-		return
++		return E.Cause(err, "find updated interface: ", interfaceName)
+ 	}
+ 	oldDNSServers := m.defaultDNSServers
+ 	m.defaultInterface = newInterface
+ 	m.defaultDNSServers = m.readDNSServers(newInterface.Index)
+ 	if m.defaultInterfaceInitialized && oldInterface != nil && oldInterface.Name == m.defaultInterface.Name && oldInterface.Index == m.defaultInterface.Index && slices.Equal(oldDNSServers, m.defaultDNSServers) {
+ 		m.defaultInterfaceAccess.Unlock()
+-		return
++		return nil
+ 	}
+ 	m.defaultInterfaceInitialized = true
+ 	callbacks := m.callbacks.Array()
+@@ -169,6 +238,7 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
+ 	for _, callback := range callbacks {
+ 		callback(newInterface, 0)
+ 	}
++	return nil
+ }
+ 
+ func (m *platformDefaultInterfaceMonitor) updateDNSServers() {
+diff --git a/hiddify-sing-box/route/h_interface_wait.go b/hiddify-sing-box/route/h_interface_wait.go
+new file mode 100644
+index 000000000..8a9f0c58a
+--- /dev/null
++++ b/hiddify-sing-box/route/h_interface_wait.go
+@@ -0,0 +1,40 @@
++package route
++
++import (
++	"context"
++	"time"
++)
++
++// PIXELLNET T-038 (G1): the platform (Android) says which network is the default one and, apart,
++// lists the networks. The two are two calls, and the default one can be named a moment before it
++// is listed. updateInterface used to return then, without telling the monitoring and without
++// the reset the change calls for: the core went on with the connections of the network that was
++// gone, until some later call of the platform. Now it looks again, with the list refreshed
++// between the looks, for as long as these pauses add up to, and a default network that is still
++// not listed is told to the monitoring all the same.
++
++// interfaceListWaits are the pauses before each new look at the platform's list of networks:
++// 100 ms, 300 ms, 1 s, 3 s. A newer update of the interface ends the wait at once.
++var interfaceListWaits = []time.Duration{100 * time.Millisecond, 300 * time.Millisecond, time.Second, 3 * time.Second}
++
++// waitForListedInterface looks with find, and after each pause of waits refreshes the list and
++// looks again. It reports whether find succeeded, and stops (false) when ctx is done.
++func waitForListedInterface(ctx context.Context, waits []time.Duration, find func() bool, refresh func()) bool {
++	if find() {
++		return true
++	}
++	for _, wait := range waits {
++		timer := time.NewTimer(wait)
++		select {
++		case <-ctx.Done():
++			timer.Stop()
++			return false
++		case <-timer.C:
++		}
++		refresh()
++		if find() {
++			return true
++		}
++	}
++	return false
++}
+diff --git a/hiddify-sing-box/route/h_interface_wait_test.go b/hiddify-sing-box/route/h_interface_wait_test.go
+new file mode 100644
+index 000000000..1f3d4bc6d
+--- /dev/null
++++ b/hiddify-sing-box/route/h_interface_wait_test.go
+@@ -0,0 +1,223 @@
++package route
++
++import (
++	"context"
++	"fmt"
++	"net"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/adapter/htest"
++	"github.com/sagernet/sing-box/common/monitoring"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/control"
++	"github.com/sagernet/sing/service"
++	"github.com/sagernet/sing/service/pause"
++
++	"github.com/stretchr/testify/require"
++)
++
++// PIXELLNET T-038 (G1): the platform names the default interface before it lists it. The update
++// looks again, and a default interface that is still not listed is told to the monitoring.
++
++func TestH_WaitForListedInterfaceFindsItAfterARefresh(t *testing.T) {
++	var refreshes, looks atomic.Int32
++	found := waitForListedInterface(context.Background(), []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond},
++		func() bool { looks.Add(1); return refreshes.Load() >= 2 },
++		func() { refreshes.Add(1) })
++	require.True(t, found)
++	require.EqualValues(t, 2, refreshes.Load(), "the list is refreshed before each new look, and not after the interface is found")
++	require.EqualValues(t, 3, looks.Load(), "a look at once, and one after each refresh")
++}
++
++func TestH_WaitForListedInterfaceFoundAtOnceWaitsNothing(t *testing.T) {
++	var refreshes atomic.Int32
++	started := time.Now()
++	require.True(t, waitForListedInterface(context.Background(), []time.Duration{time.Hour},
++		func() bool { return true }, func() { refreshes.Add(1) }))
++	require.Less(t, time.Since(started), time.Second)
++	require.EqualValues(t, 0, refreshes.Load())
++}
++
++func TestH_WaitForListedInterfaceGivesUpAfterTheLastPause(t *testing.T) {
++	var refreshes atomic.Int32
++	found := waitForListedInterface(context.Background(), []time.Duration{time.Millisecond, time.Millisecond},
++		func() bool { return false }, func() { refreshes.Add(1) })
++	require.False(t, found)
++	require.EqualValues(t, 2, refreshes.Load(), "one refresh for each pause")
++}
++
++// A newer update of the interface cancels the context: the wait ends at once, not after its
++// pauses.
++func TestH_WaitForListedInterfaceEndsWithItsContext(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	done := make(chan bool, 1)
++	go func() {
++		done <- waitForListedInterface(ctx, []time.Duration{time.Hour}, func() bool { return false }, func() {})
++	}()
++	time.Sleep(50 * time.Millisecond)
++	cancel()
++	select {
++	case found := <-done:
++		require.False(t, found)
++	case <-time.After(3 * time.Second):
++		t.Fatal("the wait did not end with its context")
++	}
++}
++
++func TestH_InterfaceListPausesAreTheSpecified(t *testing.T) {
++	require.Equal(t, []time.Duration{100 * time.Millisecond, 300 * time.Millisecond, time.Second, 3 * time.Second}, interfaceListWaits)
++}
++
++// platformNetworks is a platform whose list of networks changes: what the core gets when it asks.
++type platformNetworks struct {
++	adapter.PlatformInterface
++	access   sync.Mutex
++	networks []adapter.NetworkInterface
++	asked    atomic.Int32
++}
++
++func (p *platformNetworks) UsePlatformNetworkInterfaces() bool { return true }
++func (p *platformNetworks) UsePlatformWIFIMonitor() bool       { return false }
++
++func (p *platformNetworks) NetworkInterfaces() ([]adapter.NetworkInterface, error) {
++	p.asked.Add(1)
++	p.access.Lock()
++	defer p.access.Unlock()
++	return append([]adapter.NetworkInterface(nil), p.networks...), nil
++}
++
++func (p *platformNetworks) set(networks ...adapter.NetworkInterface) {
++	p.access.Lock()
++	defer p.access.Unlock()
++	p.networks = networks
++}
++
++// capturingLogger keeps the lines the monitoring and the manager log.
++type capturingLogger struct {
++	log.ContextLogger
++	access sync.Mutex
++	lines  []string
++}
++
++func (l *capturingLogger) add(args []any) {
++	l.access.Lock()
++	defer l.access.Unlock()
++	l.lines = append(l.lines, fmt.Sprint(args...))
++}
++
++func (l *capturingLogger) Info(args ...any) { l.add(args) }
++func (l *capturingLogger) Warn(args ...any) { l.add(args) }
++
++func (l *capturingLogger) has(part string) bool {
++	l.access.Lock()
++	defer l.access.Unlock()
++	for _, line := range l.lines {
++		if strings.Contains(line, part) {
++			return true
++		}
++	}
++	return false
++}
++
++// listRig is a manager on a platform that lists networks, and a started monitoring in its context.
++func listRig(t *testing.T) (*NetworkManager, *platformNetworks, *capturingLogger, *countingOutbounds) {
++	t.Helper()
++	previous := interfaceListWaits
++	interfaceListWaits = []time.Duration{10 * time.Millisecond, 20 * time.Millisecond}
++	t.Cleanup(func() { interfaceListWaits = previous })
++
++	ctx, cancel := context.WithCancel(context.Background())
++	t.Cleanup(cancel)
++	ctx = service.ContextWithDefaultRegistry(ctx)
++	ctx = pause.WithDefaultManager(ctx)
++	outbounds := &countingOutbounds{}
++	ctx = service.ContextWith[adapter.OutboundManager](ctx, outbounds)
++	ctx = service.ContextWith[adapter.EndpointManager](ctx, noEndpoints{})
++
++	logger := &capturingLogger{ContextLogger: log.NewNOPFactory().NewLogger("route")}
++	monitor, err := monitoring.NewOutboundMonitoring(ctx, logger, option.MonitoringOptions{})
++	require.NoError(t, err)
++	t.Cleanup(func() { monitor.Close() })
++	require.NoError(t, htest.Start(monitor, adapter.StartStateInitialize))
++	require.NoError(t, htest.Start(monitor, adapter.StartStatePostStart))
++	service.MustRegisterPtr[monitoring.OutboundMonitoring](ctx, monitor)
++
++	platform := &platformNetworks{}
++	return &NetworkManager{
++		ctx:               ctx,
++		startedCtx:        ctx,
++		logger:            logger,
++		pauseManager:      service.FromContext[pause.Manager](ctx),
++		platformInterface: platform,
++		interfaceFinder:   control.NewDefaultInterfaceFinder(),
++		endpoint:          noEndpoints{},
++		inbound:           noInbounds{},
++		outbound:          outbounds,
++	}, platform, logger, outbounds
++}
++
++func wifi() adapter.NetworkInterface {
++	return adapter.NetworkInterface{Interface: control.Interface{Index: 7, Name: "wlan0", Flags: net.FlagUp}}
++}
++
++// The default interface is in the platform's list a moment after it is named: the list is read
++// again, the update goes through (a reset of the connections, the monitoring told).
++func TestH_UpdateInterfaceWaitsForTheListAndGoesThrough(t *testing.T) {
++	manager, platform, logger, outbounds := listRig(t)
++	manager.networkResetPending = true
++	before := outbounds.resets.Load() // the monitoring listed the outbounds when it started
++
++	go func() {
++		time.Sleep(15 * time.Millisecond)
++		platform.set(wifi())
++	}()
++	manager.updateInterface(context.Background(), &control.Interface{Index: 7, Name: "wlan0"})
++
++	require.True(t, logger.has("updated default interface wlan0"), "the update did not go through")
++	require.Greater(t, outbounds.resets.Load(), before, "the connections were not reset")
++	require.False(t, logger.has("is not in the list of networks"))
++}
++
++// A default interface the platform does not list at all: not silent (the old code returned
++// without a word), the monitoring is told, and the reset stays pending for the update that finds it.
++func TestH_UpdateInterfaceNotListedTellsTheMonitoring(t *testing.T) {
++	manager, platform, logger, outbounds := listRig(t)
++	manager.networkResetPending = true
++	before := outbounds.resets.Load()
++
++	manager.updateInterface(context.Background(), &control.Interface{Index: 7, Name: "wlan0"})
++
++	require.True(t, logger.has("default interface wlan0 (index 7) is not in the list of networks"))
++	require.GreaterOrEqual(t, platform.asked.Load(), int32(2), "the list was asked for again")
++	require.Equal(t, before, outbounds.resets.Load(), "no reset without the interface: it waits for the next update")
++	require.True(t, manager.networkResetPending, "the reset is still due")
++	// the monitoring tests every outbound again once the network has settled
++	require.Eventually(t, func() bool { return logger.has("network changed, testing every outbound again") },
++		6*time.Second, 50*time.Millisecond, "the monitoring was not told of the change")
++}
++
++// A newer update that takes over (the context is cancelled during the wait) leaves the old one
++// silent: it is not the one that reports.
++func TestH_UpdateInterfaceSupersededIsSilent(t *testing.T) {
++	manager, _, logger, outbounds := listRig(t)
++	before := outbounds.resets.Load()
++	interfaceListWaits = []time.Duration{10 * time.Second}
++	ctx, cancel := context.WithCancel(context.Background())
++	go func() {
++		time.Sleep(50 * time.Millisecond)
++		cancel()
++	}()
++
++	started := time.Now()
++	manager.updateInterface(ctx, &control.Interface{Index: 7, Name: "wlan0"})
++
++	require.Less(t, time.Since(started), 5*time.Second, "the wait went on after its context ended")
++	require.False(t, logger.has("is not in the list of networks"))
++	require.Equal(t, before, outbounds.resets.Load())
++}
 diff --git a/hiddify-sing-box/route/h_power_resume_test.go b/hiddify-sing-box/route/h_power_resume_test.go
 new file mode 100644
 index 000000000..a08cda2ef
@@ -3785,10 +4466,41 @@ index 000000000..a08cda2ef
 +	require.True(t, canBeAsked, "sing-tun's default interface monitor has no RecheckNow")
 +}
 diff --git a/hiddify-sing-box/route/network.go b/hiddify-sing-box/route/network.go
-index 3ed78c899..dd77dadbe 100644
+index 3ed78c899..5c009fb61 100644
 --- a/hiddify-sing-box/route/network.go
 +++ b/hiddify-sing-box/route/network.go
-@@ -623,6 +623,7 @@ func (r *NetworkManager) notifyWindowsPowerEvent(event int) {
+@@ -577,11 +577,26 @@ func (r *NetworkManager) updateInterface(ctx context.Context, defaultInterface *
+ 		}
+ 		options = append(options, "vpn "+vpnStatus)
+ 	} else if r.platformInterface != nil && r.platformInterface.UsePlatformNetworkInterfaces() {
+-		networkInterface := common.Find(r.networkInterfaces.Load(), func(it adapter.NetworkInterface) bool {
+-			return it.Interface.Index == defaultInterface.Index
++		var networkInterface adapter.NetworkInterface
++		listed := waitForListedInterface(ctx, interfaceListWaits, func() bool {
++			networkInterface = common.Find(r.networkInterfaces.Load(), func(it adapter.NetworkInterface) bool {
++				return it.Interface.Index == defaultInterface.Index
++			})
++			return networkInterface.Name != ""
++		}, func() {
++			if err := r.UpdateInterfaces(); err != nil {
++				r.logger.Warn("update interfaces: ", err)
++			}
+ 		})
+-		if networkInterface.Name == "" {
+-			// race
++		if ctx.Err() != nil {
++			return // a newer update of the interface takes over
++		}
++		if !listed {
++			// race: the platform named the default interface and did not list it. PIXELLNET T-038:
++			// not silently, the monitoring tests the outbounds again; the connections are reset by
++			// the next update that finds the interface (networkResetPending stays set)
++			r.logger.Warn("default interface ", defaultInterface.Name, " (index ", defaultInterface.Index, ") is not in the list of networks")
++			r.networkChanged()
+ 			return
+ 		}
+ 		options = append(options, F.ToString("type ", networkInterface.Type))
+@@ -623,6 +638,7 @@ func (r *NetworkManager) notifyWindowsPowerEvent(event int) {
  		fallthrough
  	case winpowrprof.EVENT_RESUME_AUTOMATIC:
  		r.pauseManager.DeviceWake()
@@ -3796,7 +4508,7 @@ index 3ed78c899..dd77dadbe 100644
  		updateContext, updateCancel := context.WithCancel(r.startedCtx)
  		r.powerUpdateAccess.Lock()
  		previousCancel := r.powerUpdateCancel
-@@ -643,6 +644,17 @@ func (r *NetworkManager) notifyWindowsPowerEvent(event int) {
+@@ -643,6 +659,17 @@ func (r *NetworkManager) notifyWindowsPowerEvent(event int) {
  	}
  }
  
