@@ -56,7 +56,15 @@ object DefaultNetworkMonitor {
         },
     )
 
+    /**
+     * T-038 (ревью): монитор запущен между [start] и [stop]. Таймер сторожа, пересчёт по экрану и Doze, которые успели встать в
+     * очередь потока сети до остановки, после неё ничего не делают: иначе они брали бы сеть и звали ядро уже без монитора.
+     */
+    @Volatile
+    private var running = false
+
     suspend fun start() {
+        running = true
         DefaultNetworkListener.start(this) {
             // T-027, 7б: счётчик сетевых событий для прибора cpu-trace.log (bg/CpuTraceRunner.kt)
             TraceCounters.netEvents.incrementAndGet()
@@ -71,8 +79,12 @@ object DefaultNetworkMonitor {
     }
 
     suspend fun stop() {
-        recheck.reset()
+        // T-038 (ревью): порядок важен. Сначала «не работаем» (уже стоящие в очереди задачи станут пустыми), потом отписка от
+        // сети (колбэков больше нет и никто не поставит таймер заново), и только потом снимаем таймер и серию неудач. Раньше
+        // таймер снимался до отписки: колбэк, пришедший между ними, ставил его снова.
+        running = false
         DefaultNetworkListener.stop(this)
+        recheck.reset()
     }
 
     suspend fun require(): Network {
@@ -94,8 +106,9 @@ object DefaultNetworkMonitor {
      * потоке колбэков сети: приёмник вещания живёт на главном, а круг спит и зовёт ядро.
      */
     fun recheckNow() {
+        if (!running) return
         DefaultNetworkListener.post {
-            if (listener == null) return@post
+            if (!running || listener == null) return@post
             recheck.afterEvent(reportCurrent())
         }
     }
@@ -107,6 +120,7 @@ object DefaultNetworkMonitor {
      * каналов (пачка соединений к входу).
      */
     private fun reportCurrent(): NetReport {
+        if (!running) return NetReport.Told // монитор остановлен: ни сеть брать, ни ядро звать
         var network = defaultNetwork
         if (network == null) {
             if (listener == null) return NetReport.Told

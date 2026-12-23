@@ -51,6 +51,31 @@ class NetworkMonitorWiringTest {
         assertTrue(monitor.contains("@Volatile\n    var defaultNetwork: Network? = null"), "defaultNetwork пишут поток колбэков и служба, читает ещё и LocalResolver")
     }
 
+    // ------------------------------------------------------------ ревью, п. 2: остановка монитора
+
+    @Test
+    fun `review 2 - stop goes not-running first, then leaves the network, and only then drops the timer`() {
+        val stop = monitor.substringAfter("suspend fun stop() {").substringBefore("suspend fun require()")
+        val off = stop.indexOf("running = false")
+        val leave = stop.indexOf("DefaultNetworkListener.stop(this)")
+        val reset = stop.indexOf("recheck.reset()")
+        assertTrue(off in 0 until leave && leave < reset, "running=false, потом отписка от сети, потом reset (раньше reset стоял первым)\n$stop")
+    }
+
+    @Test
+    fun `review 2 - the flag is volatile, is raised first in start, and every task that can run after stop looks at it`() {
+        assertTrue(monitor.contains("@Volatile\n    private var running = false"), "флаг читают поток сети и служба")
+        val start = monitor.substringAfter("suspend fun start() {").substringBefore("suspend fun stop()")
+        assertTrue(start.trimStart().startsWith("running = true"), "флаг поднят до отписки-подписки на сеть\n$start")
+        // пересчёт по экрану и Doze: и при постановке, и уже в очереди потока сети
+        val now = monitor.substringAfter("fun recheckNow() {").substringBefore("private fun reportCurrent()")
+        assertTrue(now.trimStart().startsWith("if (!running) return"), now)
+        assertTrue(now.contains("if (!running || listener == null) return@post"), now)
+        // круг по таймеру и по экрану: первая строка
+        val current = monitor.substringAfter("private fun reportCurrent(): NetReport {").substringBefore("private fun systemDefaultNetwork()")
+        assertTrue(current.trimStart().startsWith("if (!running) return"), current)
+    }
+
     // ------------------------------------------------------------ A3: сторож
 
     private val box = Src.code("bg/BoxService.kt")
@@ -77,7 +102,7 @@ class NetworkMonitorWiringTest {
     fun `A3 - the recount runs on the network thread and does nothing while the core is not subscribed`() {
         val now = monitor.substringAfter("fun recheckNow() {").substringBefore("private fun reportCurrent()")
         assertTrue(now.contains("DefaultNetworkListener.post {"), "приёмник вещания — на главном потоке, круг спит и зовёт ядро: нужен поток сети\n$now")
-        assertTrue(now.contains("if (listener == null) return@post"), now)
+        assertTrue(now.contains("listener == null) return@post"), now)
         assertTrue(now.contains("recheck.afterEvent(reportCurrent())"), now)
         assertTrue(listener.contains("fun post(task: () -> Unit) {"), listener)
         assertTrue(listener.substringAfter("fun post(task: () -> Unit) {").substringBefore("private").contains("callbackHandler.post {"))

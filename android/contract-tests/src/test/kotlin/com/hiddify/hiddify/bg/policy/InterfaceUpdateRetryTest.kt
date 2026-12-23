@@ -159,9 +159,6 @@ class InterfaceUpdateRetryTest {
             ),
             lines,
         )
-        // служба остановлена — отложенный повтор снят до отписки от сети
-        val stop = monitor.substringAfter("suspend fun stop() {").substringBefore("suspend fun require()")
-        assertTrue(stop.indexOf("recheck.reset()") in 0 until stop.indexOf("DefaultNetworkListener.stop(this)"), stop)
         // таймер — один, на токене монитора, и ставится только через слушатель сети (его поток)
         assertEquals(2, Regex("""recheckToken""").findAll(monitor.substringAfter("private val recheck = NetworkRecheck(").substringBefore("suspend fun start()")).count())
         assertTrue(monitor.contains("DefaultNetworkListener.postDelayed(recheckToken, delayMs, task)"))

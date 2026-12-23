@@ -136,6 +136,15 @@ class NetworkRecheckTest {
     }
 
     @Test
+    fun `review 2 - why reset must come AFTER leaving the network - an event that arrives after reset arms the timer again`() {
+        val r = Rig()
+        r.recheck.afterEvent(NetReport.NotTold)
+        r.recheck.reset() // старый порядок: таймер снят, а колбэк сети ещё подписан
+        r.recheck.afterEvent(NetReport.NotTold) // колбэк, пришедший между reset и отпиской
+        assertTrue(r.pending != null, "таймер жив у остановленного монитора: вот почему reset ставят последним, после отписки")
+    }
+
+    @Test
     fun `a retry that was already taken from the queue when the service stopped does nothing`() {
         val r = Rig()
         r.recheck.afterEvent(NetReport.NotTold)
