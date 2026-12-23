@@ -8,6 +8,8 @@ import android.net.NetworkRequest
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
 import com.hiddify.hiddify.Application
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.DelicateCoroutinesApi
@@ -20,6 +22,8 @@ import java.net.UnknownHostException
 
 
 object DefaultNetworkListener {
+    private const val TAG = "A/NetListener"
+
     private sealed class NetworkMessage {
         class Start(val key: Any, val listener: (Network?) -> Unit) : NetworkMessage()
 
@@ -115,6 +119,27 @@ object DefaultNetworkListener {
     }
 
     suspend fun stop(key: Any) = networkActor.send(NetworkMessage.Stop(key))
+
+    /**
+     * T-038, A1: отложенная задача на том же потоке, что и колбэки сети (повтор и сетевые события не обгоняют друг друга).
+     * Задача одна на [token]: прежнюю с тем же токеном этот вызов снимает. Исключение из [task] не должно убить процесс.
+     */
+    fun postDelayed(token: Any, delayMs: Long, task: () -> Unit) {
+        mainHandler.removeCallbacksAndMessages(token)
+        mainHandler.postAtTime(
+            {
+                try {
+                    task()
+                } catch (e: Exception) {
+                    Log.w(TAG, "delayed network task failed: ${e.javaClass.simpleName}")
+                }
+            },
+            token,
+            SystemClock.uptimeMillis() + delayMs,
+        )
+    }
+
+    fun cancelDelayed(token: Any) = mainHandler.removeCallbacksAndMessages(token)
 
     // NB: this runs in ConnectivityThread, and this behavior cannot be changed until API 26
     private object Callback : ConnectivityManager.NetworkCallback() {

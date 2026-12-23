@@ -2,9 +2,14 @@ package com.hiddify.hiddify.bg
 
 import android.net.Network
 import android.os.Build
+import android.util.Log
 import com.hiddify.hiddify.Application
 import com.hiddify.core.libbox.InterfaceUpdateListener
+import com.hiddify.hiddify.bg.policy.InterfaceRef
 import com.hiddify.hiddify.bg.policy.InterfaceUpdateRetry
+import com.hiddify.hiddify.bg.policy.NetworkRecheck
+import com.hiddify.hiddify.bg.policy.ServiceEventRules
+import com.hiddify.hiddify.bg.policy.ServiceSource
 import com.hiddify.hiddify.bg.policy.TraceCounters
 import com.hiddify.hiddify.constant.Bugs
 
@@ -15,16 +20,43 @@ import kotlinx.coroutines.launch
 import java.net.NetworkInterface
 
 object DefaultNetworkMonitor {
+    private const val TAG = "A/NetMonitor"
 
     var defaultNetwork: Network? = null
     private var listener: InterfaceUpdateListener? = null
+
+    /** T-038, A1: токен единственной отложенной задачи повтора (см. [recheck]). */
+    private val recheckToken = Any()
+
+    /** T-038, A1: что не сложилось в последней попытке последнего круга (код для журнала). */
+    @Volatile
+    private var lastWhy = ServiceEventRules.WHY_NO_INTERFACE
+
+    /**
+     * T-038, A1: круг не смог сообщить ядру интерфейс — не молчим: запись в журнал и повтор через 1, 2, 4, 8 с.
+     * Логика и числа — `bg/policy/NetworkRecheck.kt` (её гоняют тесты); здесь только склейка с системой.
+     */
+    private val recheck = NetworkRecheck(
+        schedule = { delayMs, task -> DefaultNetworkListener.postDelayed(recheckToken, delayMs, task) },
+        cancelScheduled = { DefaultNetworkListener.cancelDelayed(recheckToken) },
+        attempt = { checkDefaultInterfaceUpdate(defaultNetwork) },
+        onFirstFailure = {
+            Log.w(TAG, "the core was not told about the default network interface (${lastWhy}): will retry")
+            ServiceEventLog.record(ServiceEventRules.netUnseen(lastWhy), ServiceSource.NETWORK)
+        },
+        onRecovered = { byTimer ->
+            Log.i(TAG, "the core was told about the default network interface after a failure (by_timer=$byTimer)")
+            ServiceEventLog.record(ServiceEventRules.netRecovered(byTimer), ServiceSource.NETWORK)
+        },
+        onGiveUp = { Log.w(TAG, "the core was not told about the default network interface: no more retries until the next network event") },
+    )
 
     suspend fun start() {
         DefaultNetworkListener.start(this) {
             // T-027, 7б: счётчик сетевых событий для прибора cpu-trace.log (bg/CpuTraceRunner.kt)
             TraceCounters.netEvents.incrementAndGet()
             defaultNetwork = it
-            checkDefaultInterfaceUpdate(it)
+            recheck.afterEvent(checkDefaultInterfaceUpdate(it))
         }
         defaultNetwork = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             Application.connectivity.activeNetwork
@@ -34,6 +66,7 @@ object DefaultNetworkMonitor {
     }
 
     suspend fun stop() {
+        recheck.reset()
         DefaultNetworkListener.stop(this)
     }
 
@@ -47,27 +80,41 @@ object DefaultNetworkMonitor {
 
     fun setListener(listener: InterfaceUpdateListener?) {
         this.listener = listener
-        checkDefaultInterfaceUpdate(defaultNetwork)
+        recheck.afterEvent(checkDefaultInterfaceUpdate(defaultNetwork))
     }
 
-    private fun checkDefaultInterfaceUpdate(newNetwork: Network?) {
-        val listener = listener ?: return
-        if (newNetwork != null) {
-            val interfaceName =
-                (Application.connectivity.getLinkProperties(newNetwork) ?: return).interfaceName
-            // T-027, 7б: ядру сообщаем ОДИН раз. В линии 0.1.x здесь потерялся `break`: цикл после успеха звал
-            // updateDefaultInterface все 10 раз (каждый вызов — полный обход сетей в getInterfaces()). Логика цикла — в
-            // bg/policy/InterfaceUpdateRetry.kt (его гоняют тесты): успех — одно сообщение и выход.
-            InterfaceUpdateRetry.run(
-                lookupIndex = { NetworkInterface.getByName(interfaceName).index },
-                notify = { interfaceIndex ->
-                    TraceCounters.ifaceUpdates.incrementAndGet()
-                    listener.updateDefaultInterface(interfaceName, interfaceIndex, false, false)
-                },
-                sleep = { Thread.sleep(it) },
-            )
-        } else {
+    /**
+     * Сообщить ядру об интерфейсе сети.
+     *
+     * @return `true` — ядро в курсе (или сообщать некому: ядро ещё не подписалось); `false` — сеть есть, а интерфейс за все
+     *   попытки получить не удалось: ядро НЕ узнало (T-038, A1: раньше это был тихий выход).
+     */
+    private fun checkDefaultInterfaceUpdate(newNetwork: Network?): Boolean {
+        val listener = listener ?: return true
+        if (newNetwork == null) {
             listener.updateDefaultInterface("", -1, false, false)
+            return true
         }
+        // T-027, 7б: ядру сообщаем ОДИН раз. В линии 0.1.x здесь потерялся `break`: цикл после успеха звал
+        // updateDefaultInterface все 10 раз (каждый вызов — полный обход сетей в getInterfaces()). Логика цикла — в
+        // bg/policy/InterfaceUpdateRetry.kt (его гоняют тесты): успех — одно сообщение и выход.
+        // T-038, A1: свойства сети берём ВНУТРИ попытки (как upstream SFA), результат читаем (см. [recheck]).
+        return InterfaceUpdateRetry.run(
+            lookup = {
+                val props = Application.connectivity.getLinkProperties(newNetwork)
+                if (props == null) {
+                    lastWhy = ServiceEventRules.WHY_NO_LINK_PROPS
+                    throw IllegalStateException("link properties are not available yet")
+                }
+                lastWhy = ServiceEventRules.WHY_NO_INTERFACE
+                val name = props.interfaceName ?: throw IllegalStateException("no interface name")
+                InterfaceRef(name, NetworkInterface.getByName(name).index)
+            },
+            notify = { ref ->
+                TraceCounters.ifaceUpdates.incrementAndGet()
+                listener.updateDefaultInterface(ref.name, ref.index, false, false)
+            },
+            sleep = { Thread.sleep(it) },
+        )
     }
 }

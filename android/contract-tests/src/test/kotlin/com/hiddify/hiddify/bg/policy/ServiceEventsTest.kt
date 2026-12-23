@@ -111,7 +111,7 @@ class ServiceEventsTest {
     fun `every kind has its own lowercase code and gives a valid line`() {
         val codes = ServiceEventKind.values().map { it.code }
         assertEquals(codes.size, codes.toSet().size)
-        assertEquals(setOf("start", "start_skip", "start_refused", "stop", "stop_skip"), codes.toSet())
+        assertEquals(setOf("start", "start_skip", "start_refused", "stop", "stop_skip", "net_unseen", "net_recovered"), codes.toSet())
         for (k in ServiceEventKind.values()) {
             assertTrue(Regex("[a-z_]+").matches(k.code), k.code)
             assertTrue(ServiceEventFormat.isValid(line(0, kind = k)), k.code)
@@ -170,6 +170,27 @@ class ServiceEventsTest {
         assertNull(ServiceEventRules.STOP.why)
         assertEquals(ServiceEventKind.StartRefused, ServiceEventRules.TOMBSTONE_REFUSED.kind)
         assertEquals("tombstone", ServiceEventRules.TOMBSTONE_REFUSED.why)
+    }
+
+    @Test
+    fun `T-038 A1 - the network monitor records are short codes and give valid lines`() {
+        val unseen = listOf(ServiceEventRules.WHY_NO_LINK_PROPS, ServiceEventRules.WHY_NO_INTERFACE).map { ServiceEventRules.netUnseen(it) }
+        for (d in unseen) {
+            assertEquals(ServiceEventKind.NetUnseen, d.kind)
+            val l = ServiceEventFormat.format(ms(12, 0, 0), tz, d.kind, ServiceSource.NETWORK, 7, d.why)
+            assertTrue(ServiceEventFormat.isValid(l), l)
+            assertTrue(l.contains(" net_unseen network pid=7 why="), l)
+        }
+        assertEquals("no_link_props", unseen[0].why)
+        assertEquals("no_interface", unseen[1].why)
+        assertEquals("timer", ServiceEventRules.netRecovered(byTimer = true).why)
+        assertEquals("event", ServiceEventRules.netRecovered(byTimer = false).why)
+        for (byTimer in listOf(true, false)) {
+            val d = ServiceEventRules.netRecovered(byTimer)
+            assertEquals(ServiceEventKind.NetRecovered, d.kind)
+            val l = ServiceEventFormat.format(ms(12, 0, 0), tz, d.kind, ServiceSource.NETWORK, 7, d.why)
+            assertTrue(ServiceEventFormat.isValid(l), l)
+        }
     }
 
     // ------------------------------------------------------------ кто запустил

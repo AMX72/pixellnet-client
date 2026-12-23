@@ -27,6 +27,15 @@ enum class ServiceEventKind(val code: String) {
 
     /** Просьба остановить, а служба и так стоит. */
     StopSkip("stop_skip"),
+
+    /**
+     * T-038, A1: сеть по умолчанию есть, а интерфейс ядру передать не удалось (10 попыток по 100 мс). Пишется ОДИН раз за
+     * серию неудач (кольцо всего на 20 записей: серия не должна вытеснить записи о запусках и остановках).
+     */
+    NetUnseen("net_unseen"),
+
+    /** T-038, A1: после [NetUnseen] ядро наконец получило интерфейс (отложенный повтор или новое сетевое событие). */
+    NetRecovered("net_recovered"),
 }
 
 /** Источник запуска или остановки — короткий код. Новые коды добавлять сюда и в [ALL] (тест проверяет оба). */
@@ -66,10 +75,13 @@ object ServiceSource {
     const val FOREGROUND_DENIED = "foreground_denied"
     const val UNKNOWN = "unknown"
 
+    /** T-038: записи монитора сети (`net_unseen`, `net_recovered`) — не запуск и не остановка, источник у них один. */
+    const val NETWORK = "network"
+
     val ALL: List<String> = listOf(
         DART_START, DART_STOP, DART_RECOVERY, TILE, SHORTCUT, NOTIFICATION,
         STICKY_RESTART, ALWAYS_ON, REVOKE, DESTROYED,
-        BOOT, MIGRATION, TOMBSTONE, FOREGROUND_DENIED, UNKNOWN,
+        BOOT, MIGRATION, TOMBSTONE, FOREGROUND_DENIED, NETWORK, UNKNOWN,
     )
 
     private val CODE = Regex("""^[a-z][a-z0-9_]{0,39}$""")
@@ -118,6 +130,24 @@ object ServiceEventRules {
         ServiceEventDraft(if (alreadyStopped) ServiceEventKind.StopSkip else ServiceEventKind.Stop)
 
     val STOP = ServiceEventDraft(ServiceEventKind.Stop)
+
+    // T-038, A1: монитор сети. Причина «интерфейс не получен» — что не сложилось в последней попытке последнего круга.
+    /** `getLinkProperties` вернул `null`: система ещё не отдала свойства сети. */
+    const val WHY_NO_LINK_PROPS = "no_link_props"
+
+    /** Свойства есть, а интерфейса по имени нет или он не открылся. */
+    const val WHY_NO_INTERFACE = "no_interface"
+
+    /** Повтор по таймеру (1, 2, 4, 8 с) дал результат. */
+    const val WHY_TIMER = "timer"
+
+    /** Новое сетевое событие дало результат раньше таймера. */
+    const val WHY_EVENT = "event"
+
+    fun netUnseen(why: String): ServiceEventDraft = ServiceEventDraft(ServiceEventKind.NetUnseen, why)
+
+    fun netRecovered(byTimer: Boolean): ServiceEventDraft =
+        ServiceEventDraft(ServiceEventKind.NetRecovered, if (byTimer) WHY_TIMER else WHY_EVENT)
 }
 
 /**
