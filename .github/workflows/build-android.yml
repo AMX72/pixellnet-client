@@ -293,8 +293,8 @@ jobs:
           set -e
           TAGS="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_grpc,with_awg,tfogo_checklinkname0,with_conntrack"
           go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestNoRoute|TestRecheckNow|TestOtherErrorsStartNoRouteLooks' github.com/sagernet/sing-tun
-          go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestH_LinkIndex' github.com/sagernet/sing-box/common/monitoring
-          go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestH_Resume|TestH_TheSystem|TestH_Wait|TestH_Update|TestH_InterfaceList|TestH_Repeated' github.com/sagernet/sing-box/route
+          go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestH_LinkIndex|TestH_NetworkChanged' github.com/sagernet/sing-box/common/monitoring
+          go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestH_Resume|TestH_TheSystem|TestH_Wait|TestH_Update|TestH_InterfaceList|TestH_Repeated|TestH_NoDefault' github.com/sagernet/sing-box/route
           go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestH_Monitor' github.com/sagernet/sing-box/experimental/libbox
           go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestH_Pool' github.com/sagernet/sing-box/protocol/group/balancer
           go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestURLs|TestAutoGroup|TestHostsDNS' ./v2/config/pixellnettest/

@@ -375,10 +375,10 @@ index 6932ebe..f007e93 100644
  	URLTestOptions
 diff --git a/v2/config/pixellnet.go b/v2/config/pixellnet.go
 new file mode 100644
-index 0000000..3fd11f6
+index 0000000..64a291f
 --- /dev/null
 +++ b/v2/config/pixellnet.go
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,228 @@
 +package config
 +
 +// PIXELLNET (v0.1.103): fewer new connections from one user to the entry server.
@@ -442,13 +442,19 @@ index 0000000..3fd11f6
 +	return ordered
 +}
 +
-+// pixellnetOneFlowTags are the members of the auto group that hold one flow to the entry (QUIC:
-+// Hysteria2, TUIC; and AnyTLS, which reuses its TLS sessions), in the order of
++// pixellnetOneFlowTags are the members of the auto group that hold one flow to the entry: QUIC
++// (Hysteria2, TUIC), whose streams all go over one connection. In the order of
 +// pixellnetOneFlowFirst. PIXELLNET T-038: they are the pool's preferred members, which take a
 +// slot back from a channel that opens a TCP connection to the entry for each app connection
 +// (WS, XHTTP, Reality) as soon as they work again and are not slower by more than 50 ms. The
 +// tolerance alone kept the slot on WS (250 ms) after Hysteria2 (100 ms) came back at a network
 +// blink: it asks a gain of max(80 ms, half the delay).
++//
++// AnyTLS is not one of them (T-038 review, by the code of sing-anytls client.go): its client
++// takes an idle session for a stream and puts it back when the stream ends, so streams that are
++// open together are one TLS connection to the entry each, as with WS; only streams that follow
++// one another reuse a connection. It keeps its place second in the order (pixellnetOneFlowFirst),
++// as it saves the handshakes of the sequential ones.
 +func pixellnetOneFlowTags(tags []string, outbounds []option.Outbound, endpoints []option.Endpoint) []string {
 +	kind := make(map[string]string, len(outbounds)+len(endpoints))
 +	for _, out := range outbounds {
@@ -460,7 +466,7 @@ index 0000000..3fd11f6
 +	var oneFlow []string
 +	for _, tag := range pixellnetOneFlowFirst(tags, outbounds, endpoints) {
 +		switch kind[tag] {
-+		case C.TypeHysteria2, C.TypeHysteria, C.TypeTUIC, C.TypeAnyTLS:
++		case C.TypeHysteria2, C.TypeHysteria, C.TypeTUIC:
 +			oneFlow = append(oneFlow, tag)
 +		}
 +	}
@@ -524,30 +530,39 @@ index 0000000..3fd11f6
 +// about twice as much. The list used to end in https addresses, and the monitor moves to the next
 +// address after a round in which every test failed (a network that blinked, or a round of dead
 +// channels), and had no way back: after one blink the button read twice the time of the real
-+// traffic (264-310 ms against 117-146 ms on the phone, 21.12.2026) and stayed there. Now every
-+// address after the first is http, so a move to the next address changes the host, not the
-+// price of the test. The first is the app's own setting (http by default), kept as chosen. TLS
-+// through the channel is not tested by this: the channel carries TLS of the apps all day.
++// traffic (264-310 ms against 117-146 ms on the phone, 21.12.2026) and stayed there. Now the
++// addresses the monitor starts with are all http, so a move to the next one changes the host, not
++// the price of the test. TLS through the channel is not tested by this: the channel carries TLS
++// of the apps all day.
 +var pixellnetFallbackTestURLs = []string{
 +	"http://captive.apple.com/generate_204",
 +	"http://cp.cloudflare.com/",
 +	"http://connectivitycheck.gstatic.com/generate_204",
 +}
 +
-+// pixellnetTestURLs is the monitor's list of test addresses: first (the app's setting), then the
-+// http fallbacks, none twice.
-+func pixellnetTestURLs(first string) []string {
++// pixellnetTestURLs is the monitor's list of test addresses, none twice: the http ones first, the
++// app's setting (http by default) the first of them, then the http fallbacks; an https setting
++// (the settings page offers some, and a subscription may send one) goes after them, so it is
++// tested by only when no http address answers anywhere, not on every round and not by the
++// button. T-038 review: it used to stay first as chosen, and the button read the price of a TLS
++// handshake again.
++func pixellnetTestURLs(setting string) []string {
 +	key := func(address string) string { return strings.ToLower(strings.TrimRight(address, "/")) }
-+	urls := make([]string, 0, 1+len(pixellnetFallbackTestURLs))
++	isHTTPS := func(address string) bool { return strings.HasPrefix(strings.ToLower(address), "https://") }
++	var plain, secure []string
 +	seen := make(map[string]bool, 1+len(pixellnetFallbackTestURLs))
-+	for _, address := range append([]string{first}, pixellnetFallbackTestURLs...) {
++	for _, address := range append([]string{setting}, pixellnetFallbackTestURLs...) {
 +		if address == "" || seen[key(address)] {
 +			continue
 +		}
 +		seen[key(address)] = true
-+		urls = append(urls, address)
++		if isHTTPS(address) {
++			secure = append(secure, address)
++		} else {
++			plain = append(plain, address)
++		}
 +	}
-+	return urls
++	return append(plain, secure...)
 +}
 +
 +// pixellnetTestHostsStrategy is the strategy of the DNS rule for the hosts of the channel tests.
@@ -709,14 +724,15 @@ index 0000000..96daa89
 +}
 diff --git a/v2/config/pixellnettest/auto_preferred_test.go b/v2/config/pixellnettest/auto_preferred_test.go
 new file mode 100644
-index 0000000..f140dd8
+index 0000000..9d6f172
 --- /dev/null
 +++ b/v2/config/pixellnettest/auto_preferred_test.go
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,108 @@
 +package pixellnettest
 +
-+// PIXELLNET T-038: the auto group names the channels that hold one flow to the entry (QUIC,
-+// AnyTLS) as the pool's preferred members, so it goes back to one when it works again.
++// PIXELLNET T-038: the auto group names the channels that hold one flow to the entry (QUIC) as
++// the pool's preferred members, so it goes back to one when it works again. AnyTLS is not one of
++// them: its client gives each open stream a TLS connection of its own (review of 23.12).
 +
 +import (
 +	"testing"
@@ -772,9 +788,9 @@ index 0000000..f140dd8
 +	pool := autoPoolOptions(t, mixedProfile)
 +	require.Equal(t, "pool", pool.Strategy)
 +	require.Equal(t, 1, pool.Pool)
-+	// the order of the group: QUIC, then AnyTLS, then the rest; preferred are the first two kinds
++	// the order of the group: QUIC, then AnyTLS, then the rest; preferred are the QUIC ones only
 +	require.Equal(t, []string{"hy2", "tuic", "anytls", "ws", "reality"}, []string(pool.Outbounds)[:5])
-+	require.Equal(t, []string{"hy2", "tuic", "anytls"}, []string(pool.Preferred), "QUIC and AnyTLS, in the group's order")
++	require.Equal(t, []string{"hy2", "tuic"}, []string(pool.Preferred), "QUIC only, in the group's order: AnyTLS opens a connection for each open stream")
 +	require.EqualValues(t, 80, pool.Tolerance)
 +	require.EqualValues(t, 0.5, pool.ToleranceRatio)
 +}
@@ -799,11 +815,26 @@ index 0000000..f140dd8
 +	parsed := roundTrip(t, built)
 +	for _, out := range parsed.Outbounds {
 +		if out.Tag == config.OutboundURLTestTag {
-+			require.Equal(t, []string{"hy2", "tuic", "anytls"}, []string(out.Options.(*option.BalancerOutboundOptions).Preferred))
++			require.Equal(t, []string{"hy2", "tuic"}, []string(out.Options.(*option.BalancerOutboundOptions).Preferred))
 +			return
 +		}
 +	}
 +	t.Fatal("the config has no auto group")
++}
++
++// AnyTLS keeps its second place in the group's order, but is not preferred: sing-anytls gives an
++// open stream a TLS connection of its own (client.go: DialContext takes an idle session out of the
++// idle list, a stream's end puts it back), so AnyTLS does not save the entry server connections
++// the way QUIC does.
++func TestAutoGroupAnyTLSIsOrderedButNotPreferred(t *testing.T) {
++	pool := autoPoolOptions(t, `{"outbounds": [
++ {"type": "vless", "tag": "ws", "server": "a.example.com", "server_port": 443, "uuid": "11111111-1111-1111-1111-111111111111",
++  "tls": {"enabled": true, "server_name": "a.example.com"}, "transport": {"type": "ws", "path": "/ws"}},
++ {"type": "anytls", "tag": "anytls", "server": "c.example.com", "server_port": 443, "password": "p",
++  "tls": {"enabled": true, "server_name": "c.example.com"}}
++]}`)
++	require.Equal(t, []string{"anytls", "ws"}, []string(pool.Outbounds)[:2], "AnyTLS before the TCP channels")
++	require.Empty(t, pool.Preferred, "AnyTLS is not preferred")
 +}
 diff --git a/v2/config/pixellnettest/autoselect_test.go b/v2/config/pixellnettest/autoselect_test.go
 new file mode 100644
@@ -1803,10 +1834,10 @@ index 0000000..47619a4
 +}
 diff --git a/v2/config/pixellnettest/test_urls_test.go b/v2/config/pixellnettest/test_urls_test.go
 new file mode 100644
-index 0000000..8f21f3a
+index 0000000..6603d62
 --- /dev/null
 +++ b/v2/config/pixellnettest/test_urls_test.go
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,143 @@
 +package pixellnettest
 +
 +// PIXELLNET T-038 (M1): the channel monitor tests by http addresses only.
@@ -1854,15 +1885,39 @@ index 0000000..8f21f3a
 +	}
 +}
 +
-+// What the user chose in the settings stays first as chosen (https included); the fallbacks that
-+// move the monitor after a failed round are http all the same.
-+func TestURLsKeepTheUsersChoiceFirst(t *testing.T) {
-+	urls := monitorURLs(t, "https://203.0.113.9/generate_204")
-+	require.Equal(t, "https://203.0.113.9/generate_204", urls[0])
++// An https setting (the settings page offers some; a subscription may send one) goes after the
++// http addresses: the monitor starts with http, so the button never reads the price of a TLS
++// handshake because of it. The setting stays in the list, as the last one tried.
++func TestURLsAnHTTPSSettingGoesAfterTheHTTPOnes(t *testing.T) {
++	const https = "https://203.0.113.9/generate_204"
++	urls := monitorURLs(t, https)
++	require.Equal(t, []string{
++		"http://captive.apple.com/generate_204",
++		"http://cp.cloudflare.com/",
++		"http://connectivitycheck.gstatic.com/generate_204",
++		https,
++	}, urls)
++	require.True(t, strings.HasPrefix(urls[0], "http://"), "the first address is the one the button measures by")
++}
++
++// An http setting is still the first of them, as the app sends it.
++func TestURLsAnHTTPSettingStaysFirst(t *testing.T) {
++	urls := monitorURLs(t, "http://203.0.113.9/hotspot-detect.html")
++	require.Equal(t, "http://203.0.113.9/hotspot-detect.html", urls[0])
 +	require.Len(t, urls, 4)
-+	for _, address := range urls[1:] {
-+		require.True(t, strings.HasPrefix(address, "http://"), "%s: a fallback must be http", address)
++}
++
++// The https setting that is also a fallback's host over http does not duplicate it, and is not lost.
++func TestURLsAnHTTPSSettingIsNotDuplicated(t *testing.T) {
++	urls := monitorURLs(t, "https://cp.cloudflare.com")
++	seen := map[string]int{}
++	for _, address := range urls {
++		seen[strings.ToLower(strings.TrimRight(address, "/"))]++
 +	}
++	for address, count := range seen {
++		require.Equal(t, 1, count, "%s is in the list twice: %v", address, urls)
++	}
++	require.Equal(t, "https://cp.cloudflare.com", urls[len(urls)-1], "the https setting is the last")
 +}
 +
 +// The setting is one of the fallbacks: it is not tested twice (a stage per address, and a stage
@@ -3828,11 +3883,189 @@ index 000000000..763665f5c
 +	require.EqualValues(t, 1, rig.hits.Load())
 +	require.EqualValues(t, 0, rig.index())
 +}
+diff --git a/hiddify-sing-box/common/monitoring/h_network_changed_test.go b/hiddify-sing-box/common/monitoring/h_network_changed_test.go
+new file mode 100644
+index 000000000..999886f1c
+--- /dev/null
++++ b/hiddify-sing-box/common/monitoring/h_network_changed_test.go
+@@ -0,0 +1,110 @@
++package monitoring
++
++import (
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/adapter/htest"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/json/badoption"
++
++	"github.com/stretchr/testify/require"
++)
++
++// T-038 (review): a Wi-Fi that blinks every few seconds must not start a round of tests of every
++// channel after each blink: each round is a new connection to every channel's server, and the
++// anti-DDoS of the entry server shuts a source off after bursts of them. Two rounds are at least
++// minNetworkRetestInterval apart; the changes inside the interval are taken in, and one round,
++// for the last of them, runs at its end.
++//
++// The times are scaled: the 30 s of the interval is half a second, the 2 s that settle a burst
++// 20 ms, and the "minute" of blinks twice the interval.
++
++// scaledRetest makes the retest times small for a test and puts them back after it.
++func scaledRetest(t *testing.T, delay, interval time.Duration) {
++	t.Helper()
++	previousDelay, previousInterval := networkRetestDelay, minNetworkRetestInterval
++	networkRetestDelay, minNetworkRetestInterval = delay, interval
++	t.Cleanup(func() { networkRetestDelay, minNetworkRetestInterval = previousDelay, previousInterval })
++}
++
++// startedMonitor is a monitor with one channel whose first cycle is over.
++func startedMonitor(t *testing.T) *OutboundMonitoring {
++	t.Helper()
++	m := newTestMonitor(t, nil, option.MonitoringOptions{
++		Interval:       badoption.Duration(time.Hour),
++		Workers:        1,
++		URLs:           []string{"http://127.0.0.1:1/generate_204"},
++		URLTestTimeout: badoption.Duration(time.Second),
++	}, &fakeOutbound{tag: "a"})
++	require.NoError(t, htest.Start(m, adapter.StartStateInitialize))
++	require.NoError(t, htest.Start(m, adapter.StartStatePostStart))
++	require.Eventually(t, func() bool { return m.cycleSeq.Load() >= 1 && !m.cycleRunning.Load() }, 5*time.Second, 5*time.Millisecond, "the first cycle ends")
++	return m
++}
++
++const (
++	scaledDelay    = 20 * time.Millisecond
++	scaledInterval = 500 * time.Millisecond
++)
++
++// Ten blinks in a "minute" (twice the interval): at most two rounds in it.
++func TestH_NetworkChangedBlinkingWifiMakesAtMostTwoRoundsAMinute(t *testing.T) {
++	scaledRetest(t, scaledDelay, scaledInterval)
++	m := startedMonitor(t)
++	rounds := m.cycleSeq.Load()
++
++	const blink = 90 * time.Millisecond // ten blinks over 900 ms of the "minute" (1000 ms)
++	started := time.Now()
++	for range 10 {
++		m.NetworkChanged()
++		time.Sleep(blink)
++	}
++	time.Sleep(2*scaledInterval - 10*blink - 40*time.Millisecond) // up to 40 ms before the end of the "minute"
++	require.Less(t, time.Since(started), 2*scaledInterval, "the test is too slow to say what a minute holds")
++	inTheMinute := m.cycleSeq.Load() - rounds
++	require.LessOrEqual(t, inTheMinute, uint64(2), "a round after each blink: %d rounds in the minute", inTheMinute)
++	require.GreaterOrEqual(t, inTheMinute, uint64(1), "no round at all")
++
++	// the last blink is not lost: one more round runs at the end of the interval
++	require.Eventually(t, func() bool { return m.cycleSeq.Load()-rounds >= 3 }, 2*time.Second, 10*time.Millisecond, "the last change was never tested")
++	time.Sleep(scaledInterval / 2)
++	require.EqualValues(t, 3, m.cycleSeq.Load()-rounds, "the blinks that ended are one round more, not more")
++}
++
++// The first change after a quiet time is tested after the usual 2 s, not held back.
++func TestH_NetworkChangedAfterQuietTestsAtOnce(t *testing.T) {
++	scaledRetest(t, scaledDelay, scaledInterval)
++	m := startedMonitor(t)
++	rounds := m.cycleSeq.Load()
++
++	m.NetworkChanged()
++	require.Eventually(t, func() bool { return m.cycleSeq.Load() > rounds }, scaledInterval/2, 5*time.Millisecond, "the first change waited for the interval")
++
++	// and after the interval has passed, so is the next one
++	time.Sleep(scaledInterval + scaledDelay)
++	rounds = m.cycleSeq.Load()
++	m.NetworkChanged()
++	require.Eventually(t, func() bool { return m.cycleSeq.Load() > rounds }, scaledInterval/2, 5*time.Millisecond, "a change after the interval waited for another one")
++}
++
++// A change inside the interval is put off to its end, and later changes inside it do not push
++// the round further: the round is at the end of the interval, not "delay after the last blink".
++func TestH_NetworkChangedInsideTheIntervalWaitsForItsEnd(t *testing.T) {
++	scaledRetest(t, scaledDelay, scaledInterval)
++	m := startedMonitor(t)
++	rounds := m.cycleSeq.Load()
++	m.NetworkChanged()
++	require.Eventually(t, func() bool { return m.cycleSeq.Load() > rounds }, scaledInterval/2, 5*time.Millisecond)
++	round1At := time.Now()
++	rounds = m.cycleSeq.Load()
++
++	for range 8 { // blinks inside the interval, the last of them just before its end
++		time.Sleep(55 * time.Millisecond)
++		m.NetworkChanged()
++	}
++	require.Equal(t, rounds, m.cycleSeq.Load(), "a round inside the interval")
++	require.Eventually(t, func() bool { return m.cycleSeq.Load() > rounds }, 2*time.Second, 5*time.Millisecond)
++	require.GreaterOrEqual(t, time.Since(round1At), scaledInterval-30*time.Millisecond, "the round came before the interval ended")
++}
 diff --git a/hiddify-sing-box/common/monitoring/outbound_monitoring.go b/hiddify-sing-box/common/monitoring/outbound_monitoring.go
-index 6d5035ea8..98e6ad533 100644
+index 6d5035ea8..0a6cdd57b 100644
 --- a/hiddify-sing-box/common/monitoring/outbound_monitoring.go
 +++ b/hiddify-sing-box/common/monitoring/outbound_monitoring.go
-@@ -810,21 +810,44 @@ func (m *OutboundMonitoring) runCycle() {
+@@ -45,8 +45,16 @@ const (
+ // H: a test broken by a network reset waits this long, for the reset to end, then runs again
+ const networkResetWait = time.Second
+ 
+-// H: how long after the last network change every outbound is tested again
+-const networkRetestDelay = 2 * time.Second
++// H: how long after the last network change every outbound is tested again (a variable for the tests)
++var networkRetestDelay = 2 * time.Second
++
++// T-038: the rounds of tests that network changes call for are at least this far apart (a variable
++// for the tests). A round tests every channel through a new connection to its server, and the
++// anti-DDoS of the entry server shuts a source off for minutes after bursts of new connections;
++// a Wi-Fi that blinks every 3-10 s used to start a round after each blink (the 2 s that settle a
++// burst never merge blinks that far apart). Inside the interval the changes are still taken in,
++// and one round, for the last of them, is left for its end.
++var minNetworkRetestInterval = 30 * time.Second
+ 
+ // H: a test whose outbound or detour is not ready is tried again after dependencyWait, at most
+ // dependencyWaits times; then it runs anyway, so a detour that never gets a result cannot hold it
+@@ -114,6 +122,7 @@ type OutboundMonitoring struct {
+ 	networkSeq   atomic.Uint64 //H: counts network resets, see executeTask
+ 
+ 	networkRetest *time.Timer  // H: the pending retest after a network change, guarded by access
++	lastRetest    time.Time    // T-038: when the last retest after a network change began, guarded by access
+ 	cycleAgain    atomic.Bool  // H: a cycle that ran during a network change runs once more
+ 	periodicCycle atomic.Bool  // H: the running cycle is a regular one of the schedule, see h_cycle.go
+ 	cycleStarted  atomic.Value // H: time.Time, see CycleStartedAt
+@@ -131,23 +140,31 @@ func (m *OutboundMonitoring) InterfaceUpdated(ctx context.Context) {
+ 
+ // NetworkChanged makes every outbound be tested again once the network has settled: what was
+ // measured on the previous network says nothing about the new one, or about having none. A burst
+-// of changes is one retest.
++// of changes is one retest, and two retests are at least minNetworkRetestInterval apart: a change
++// inside the interval puts the retest off to its end, where it tests the network as it is then.
+ func (m *OutboundMonitoring) NetworkChanged() {
+ 	m.access.Lock()
+ 	defer m.access.Unlock()
+ 	if !m.started {
+ 		return
+ 	}
++	wait := networkRetestDelay
++	if !m.lastRetest.IsZero() {
++		if untilAllowed := minNetworkRetestInterval - time.Since(m.lastRetest); untilAllowed > wait {
++			wait = untilAllowed
++		}
++	}
+ 	if m.networkRetest != nil {
+-		m.networkRetest.Reset(networkRetestDelay)
++		m.networkRetest.Reset(wait)
+ 		return
+ 	}
+-	m.networkRetest = time.AfterFunc(networkRetestDelay, m.retestAll)
++	m.networkRetest = time.AfterFunc(wait, m.retestAll)
+ }
+ 
+ func (m *OutboundMonitoring) retestAll() {
+ 	m.access.Lock()
+ 	m.networkRetest = nil
++	m.lastRetest = time.Now()
+ 	m.access.Unlock()
+ 	select {
+ 	case <-m.ctx.Done():
+@@ -810,21 +827,44 @@ func (m *OutboundMonitoring) runCycle() {
  		}
  	}()
  
@@ -3858,15 +4091,15 @@ index 6d5035ea8..98e6ad533 100644
  		}
 -		if success > 0 || idx == len(m.urls)-1 {
 +		if success > 0 {
-+			return
-+		}
+ 			return
+ 		}
+-		m.currentLinkIndex.Store((m.currentLinkIndex.Load() + 1) % uint32(len(m.urls)))
 +		if idx == len(m.urls)-1 || m.networkDown() {
 +			// with no network another address fails the same, and each stage is a round of
 +			// connections to every channel's server
 +			m.currentLinkIndex.Store(0)
- 			return
- 		}
--		m.currentLinkIndex.Store((m.currentLinkIndex.Load() + 1) % uint32(len(m.urls)))
++			return
++		}
 +		m.currentLinkIndex.Store(uint32(idx + 1))
  	}
  }
@@ -3880,6 +4113,81 @@ index 6d5035ea8..98e6ad533 100644
  func (m *OutboundMonitoring) runStage(cycleID uint64, tags []string) []testOutcome {
  	resultCh := make(chan testOutcome, len(tags))
  
+diff --git a/hiddify-sing-box/experimental/libbox/h_monitor_close_test.go b/hiddify-sing-box/experimental/libbox/h_monitor_close_test.go
+new file mode 100644
+index 000000000..57b7d4808
+--- /dev/null
++++ b/hiddify-sing-box/experimental/libbox/h_monitor_close_test.go
+@@ -0,0 +1,69 @@
++package libbox
++
++import (
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++)
++
++// T-038 (review): after Close a late report of the platform must not start the looks again, nor
++// tell the callbacks of a core that is closing.
++
++// A report after Close does nothing: no callback, no look at the list, no look scheduled.
++func TestH_MonitorLateReportAfterCloseDoesNothing(t *testing.T) {
++	rig := newMonitorRig(t, 10*time.Millisecond, 10*time.Millisecond)
++	rig.network.list(netIf(3, "rmnet0"))
++	rig.monitor.UpdateDefaultInterface("rmnet0", 3, false, false)
++	require.NoError(t, rig.monitor.Close())
++	asked := rig.network.updates.Load()
++
++	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false) // not listed: it would start the looks
++	rig.monitor.UpdateDefaultInterface("", -1, false, false)
++
++	time.Sleep(120 * time.Millisecond)
++	require.Equal(t, asked, rig.network.updates.Load(), "the list was read after Close")
++	require.Equal(t, []string{"rmnet0"}, rig.toldList(), "a callback was told after Close")
++	require.Equal(t, 0, rig.log.count("find updated interface: wlan0"), "the report was looked at after Close")
++}
++
++// Close while a look is waiting: no look is made. (Close also moves the report number on; this
++// takes that away, so that the flag alone is what stops the look.)
++func TestH_MonitorTimerFiringAfterCloseMakesNoLook(t *testing.T) {
++	rig := newMonitorRig(t, 40*time.Millisecond, 40*time.Millisecond)
++	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false) // not listed: a look in 40 ms
++	asked := rig.network.updates.Load()
++
++	rig.monitor.closed.Store(true) // not Close: the generation stays the report's own
++
++	time.Sleep(150 * time.Millisecond)
++	require.Equal(t, asked, rig.network.updates.Load(), "a look was made after Close")
++}
++
++// A look that has just failed does not schedule the next one after Close.
++func TestH_MonitorRetryAfterCloseSchedulesNothing(t *testing.T) {
++	rig := newMonitorRig(t, 10*time.Millisecond)
++	generation := rig.monitor.interfaceGeneration.Load()
++	rig.monitor.closed.Store(true)
++
++	rig.monitor.retryInterfaceUpdate(generation, 0, "wlan0", 7, false, false)
++
++	rig.monitor.retryAccess.Lock()
++	timer := rig.monitor.retryTimer
++	rig.monitor.retryAccess.Unlock()
++	require.Nil(t, timer, "a look was scheduled after Close")
++}
++
++// Start after Close (a monitor that is started again) takes reports again.
++func TestH_MonitorStartAfterCloseTakesReportsAgain(t *testing.T) {
++	rig := newMonitorRig(t, 10*time.Millisecond)
++	rig.network.list(netIf(7, "wlan0"))
++	require.NoError(t, rig.monitor.Close())
++	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++	require.Empty(t, rig.toldList())
++
++	require.NoError(t, rig.monitor.Start())
++	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++
++	require.Equal(t, []string{"wlan0"}, rig.toldList())
++}
 diff --git a/hiddify-sing-box/experimental/libbox/h_monitor_repeat_test.go b/hiddify-sing-box/experimental/libbox/h_monitor_repeat_test.go
 new file mode 100644
 index 000000000..80d03baa3
@@ -3982,10 +4290,10 @@ index 000000000..80d03baa3
 +}
 diff --git a/hiddify-sing-box/experimental/libbox/h_monitor_retry_test.go b/hiddify-sing-box/experimental/libbox/h_monitor_retry_test.go
 new file mode 100644
-index 000000000..05fe11018
+index 000000000..c66356efa
 --- /dev/null
 +++ b/hiddify-sing-box/experimental/libbox/h_monitor_retry_test.go
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,270 @@
 +package libbox
 +
 +import (
@@ -4076,6 +4384,14 @@ index 000000000..05fe11018
 +	return found
 +}
 +
++// fakePlatform is the platform's side of the monitor: it only takes the monitor's start and close.
++type fakePlatform struct {
++	PlatformInterface
++}
++
++func (*fakePlatform) StartDefaultInterfaceMonitor(listener InterfaceUpdateListener) error { return nil }
++func (*fakePlatform) CloseDefaultInterfaceMonitor(listener InterfaceUpdateListener) error { return nil }
++
 +type monitorRig struct {
 +	monitor *platformDefaultInterfaceMonitor
 +	network *listedNetworks
@@ -4098,7 +4414,7 @@ index 000000000..05fe11018
 +	t.Cleanup(func() { interfaceRetryDelays = previous })
 +	rig := &monitorRig{network: newListedNetworks(), log: &recordedLog{ContextLogger: logger.NOP()}}
 +	rig.monitor = &platformDefaultInterfaceMonitor{
-+		platformInterfaceWrapper: &platformInterfaceWrapper{networkManager: rig.network},
++		platformInterfaceWrapper: &platformInterfaceWrapper{networkManager: rig.network, iif: &fakePlatform{}},
 +		logger:                   rig.log,
 +	}
 +	rig.monitor.RegisterCallback(func(defaultInterface *control.Interface, flags int) {
@@ -4202,6 +4518,26 @@ index 000000000..05fe11018
 +	require.Equal(t, []string{"rmnet0"}, rig.toldList())
 +}
 +
++// What the platform says of the network (expensive, constrained) belongs to the report that is
++// applied: a stale report, which is dropped, does not leave its flags behind.
++func TestH_MonitorStaleReportDoesNotChangeTheNetworkFlags(t *testing.T) {
++	rig := newMonitorRig(t, time.Hour)
++	rig.network.list(netIf(3, "rmnet0"), netIf(7, "wlan0"))
++	rig.monitor.UpdateDefaultInterface("rmnet0", 3, true, true) // a mobile network: expensive and constrained
++	require.True(t, rig.monitor.isExpensive)
++	require.True(t, rig.monitor.isConstrained)
++	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++	newest := rig.monitor.interfaceGeneration.Load()
++	require.False(t, rig.monitor.isExpensive, "the applied report's flags")
++
++	// an older report's look, with the flags of the mobile network, comes late
++	require.NoError(t, rig.monitor.updateDefaultInterface("rmnet0", 3, true, true, newest-1, true))
++
++	require.False(t, rig.monitor.isExpensive, "the stale report overwrote the flags")
++	require.False(t, rig.monitor.isConstrained, "the stale report overwrote the flags")
++	require.Equal(t, "wlan0", rig.defaultName())
++}
++
 +// A report of no network is applied at once and needs no looks.
 +func TestH_MonitorNoNetworkIsToldAtOnce(t *testing.T) {
 +	rig := newMonitorRig(t, 10*time.Millisecond)
@@ -4229,7 +4565,7 @@ index 000000000..05fe11018
 +
 +var _ tun.DefaultInterfaceMonitor = (*platformDefaultInterfaceMonitor)(nil)
 diff --git a/hiddify-sing-box/experimental/libbox/monitor.go b/hiddify-sing-box/experimental/libbox/monitor.go
-index e42ea17d0..4727bbdf9 100644
+index e42ea17d0..e7fec5233 100644
 --- a/hiddify-sing-box/experimental/libbox/monitor.go
 +++ b/hiddify-sing-box/experimental/libbox/monitor.go
 @@ -3,6 +3,9 @@ package libbox
@@ -4242,13 +4578,14 @@ index e42ea17d0..4727bbdf9 100644
  
  	"github.com/sagernet/sing-box/adapter"
  	C "github.com/sagernet/sing-box/constant"
-@@ -30,8 +33,21 @@ type platformDefaultInterfaceMonitor struct {
+@@ -30,9 +33,24 @@ type platformDefaultInterfaceMonitor struct {
  	defaultDNSServers           []string
  	dnsWatcher                  *dnsinfo.Watcher
  	lastNetworkPath             string
 +
 +	// PIXELLNET T-038 (G1), see retryInterfaceUpdate
 +	interfaceGeneration atomic.Uint64 // the number of the platform's latest report
++	closed              atomic.Bool   // Close was called: a late report of the platform starts nothing, and no look is made
 +	retryAccess         sync.Mutex
 +	retryTimer          *time.Timer // the next look for an interface the platform named and did not list
  }
@@ -4262,20 +4599,26 @@ index e42ea17d0..4727bbdf9 100644
 +var interfaceRetryDelays = []time.Duration{200 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second, 5 * time.Second}
 +
  func (m *platformDefaultInterfaceMonitor) Start() error {
++	m.closed.Store(false)
  	if C.IsDarwin {
  		dnsWatcher, err := dnsinfo.NewWatcher(m.updateDNSServers, m.logger)
-@@ -51,6 +67,7 @@ func (m *platformDefaultInterfaceMonitor) Start() error {
+ 		if err != nil {
+@@ -51,6 +69,8 @@ func (m *platformDefaultInterfaceMonitor) Start() error {
  }
  
  func (m *platformDefaultInterfaceMonitor) Close() error {
++	m.closed.Store(true)
 +	m.supersedeInterfaceRetry()
  	err := m.iif.CloseDefaultInterfaceMonitor(m)
  	if C.IsDarwin {
  		err = E.Errors(err, m.dnsWatcher.Close())
-@@ -100,21 +117,70 @@ func (m *platformDefaultInterfaceMonitor) UpdateNetworkPath(networkPath string)
+@@ -100,21 +120,73 @@ func (m *platformDefaultInterfaceMonitor) UpdateNetworkPath(networkPath string)
  }
  
  func (m *platformDefaultInterfaceMonitor) UpdateDefaultInterface(interfaceName string, interfaceIndex32 int32, isExpensive bool, isConstrained bool) {
++	if m.closed.Load() { // T-038 review: a late report after Close told the callbacks of a core that is closing, and started looks again
++		return
++	}
 +	generation := m.supersedeInterfaceRetry()
 +	var err error
  	if sFixAndroidStack {
@@ -4318,11 +4661,11 @@ index e42ea17d0..4727bbdf9 100644
 +	}
 +	m.retryAccess.Lock()
 +	defer m.retryAccess.Unlock()
-+	if m.interfaceGeneration.Load() != generation {
++	if m.closed.Load() || m.interfaceGeneration.Load() != generation {
 +		return
  	}
 +	m.retryTimer = time.AfterFunc(interfaceRetryDelays[attempt], func() {
-+		if m.interfaceGeneration.Load() != generation {
++		if m.closed.Load() || m.interfaceGeneration.Load() != generation {
 +			return
 +		}
 +		err := m.updateDefaultInterface(interfaceName, interfaceIndex32, isExpensive, isConstrained, generation, true)
@@ -4347,7 +4690,14 @@ index e42ea17d0..4727bbdf9 100644
  		recorder = m.powerManager.Recorder()
  	}
  	if recorder != nil {
-@@ -138,7 +204,18 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
+@@ -131,14 +203,27 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
+ 		}
+ 		recorder.UpdateNetworkType(networkType)
+ 	}
+-	m.isExpensive = isExpensive
+-	m.isConstrained = isConstrained
+ 	err := m.networkManager.UpdateInterfaces()
+ 	if err != nil {
  		m.logger.Error(E.Cause(err, "update interfaces"))
  	}
  	m.defaultInterfaceAccess.Lock()
@@ -4355,6 +4705,10 @@ index e42ea17d0..4727bbdf9 100644
 +		m.defaultInterfaceAccess.Unlock()
 +		return nil
 +	}
++	// T-038 review: what the platform says of the network is recorded only of the report that is
++	// applied; an older one, being dropped, used to overwrite the newer one's
++	m.isExpensive = isExpensive
++	m.isConstrained = isConstrained
  	if interfaceIndex32 == -1 {
 +		if m.defaultInterfaceInitialized && m.defaultInterface == nil {
 +			// PIXELLNET T-038: "no network" again, with none told in between: the app repeats its
@@ -4366,7 +4720,7 @@ index e42ea17d0..4727bbdf9 100644
  		m.defaultInterface = nil
  		m.defaultDNSServers = nil
  		m.defaultInterfaceInitialized = true
-@@ -147,21 +224,20 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
+@@ -147,21 +232,20 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
  		for _, callback := range callbacks {
  			callback(nil, 0)
  		}
@@ -4391,7 +4745,7 @@ index e42ea17d0..4727bbdf9 100644
  	}
  	m.defaultInterfaceInitialized = true
  	callbacks := m.callbacks.Array()
-@@ -169,6 +245,7 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
+@@ -169,6 +253,7 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
  	for _, callback := range callbacks {
  		callback(newInterface, 0)
  	}
@@ -4400,7 +4754,7 @@ index e42ea17d0..4727bbdf9 100644
  
  func (m *platformDefaultInterfaceMonitor) updateDNSServers() {
 diff --git a/hiddify-sing-box/option/balancer.go b/hiddify-sing-box/option/balancer.go
-index fc79821dd..2e1747cf1 100644
+index fc79821dd..56841c3e2 100644
 --- a/hiddify-sing-box/option/balancer.go
 +++ b/hiddify-sing-box/option/balancer.go
 @@ -19,4 +19,9 @@ type BalancerOutboundOptions struct {
@@ -4410,17 +4764,40 @@ index fc79821dd..2e1747cf1 100644
 +	// pool: members that take back a slot from one that is not preferred as soon as they work and
 +	// are not slower than it by more than 50 ms (tolerance only moves a slot to a faster member).
 +	// For members that hold one flow to the server and so cost it fewer connections than the
-+	// others (QUIC, AnyTLS). PIXELLNET T-038
++	// others (QUIC: all its streams go over one connection). PIXELLNET T-038
 +	Preferred badoption.Listable[string] `json:"preferred,omitempty"`
  }
 diff --git a/hiddify-sing-box/protocol/group/balancer/h_pool.go b/hiddify-sing-box/protocol/group/balancer/h_pool.go
-index abd242bf4..35f58239d 100644
+index abd242bf4..bed5bd490 100644
 --- a/hiddify-sing-box/protocol/group/balancer/h_pool.go
 +++ b/hiddify-sing-box/protocol/group/balancer/h_pool.go
-@@ -17,6 +17,11 @@ const StrategyPool = "pool"
+@@ -2,6 +2,7 @@ package balancer
+ 
+ import (
+ 	"sync"
++	"time"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+ 	"github.com/sagernet/sing-box/common/monitoring"
+@@ -17,6 +18,26 @@ const StrategyPool = "pool"
  
  const defaultPoolSize = 3
  
++// T-038 (review): how long a member that works keeps its slot against a faster one that the
++// tolerance would prefer (a variable for the tests). The results of a cycle come one by one and
++// with the noise of a path (80 ms is an ordinary swing), and a slot that follows each swing hops
++// between two channels, every hop a new set of connections to the entry server. The stay counts
++// from when the member took the slot, and does not hold:
++//   - a dead member (it is replaced at once);
++//   - a preferred member taking a slot back (the return to a channel with one flow, as soon as
++//     it works: this is what the hold must not delay);
++//   - a slot filled while it was empty or its member dead, for poolProvisionalStay: then it is
++//     the first answer of a cycle (the start, the network back), which better ones follow.
++var (
++	poolMinStay         = 60 * time.Second
++	poolProvisionalStay = 30 * time.Second // as settleWindow of the lowest-delay strategy
++)
++
 +// preferredSlack is how much slower than the slot's member (ms) a preferred member may be and
 +// still take the slot from it, see Pool. Under the smallest step by which the pool leaves a
 +// member (80 ms at tolerance 80), so that taking a slot back never starts the move away from it.
@@ -4429,14 +4806,14 @@ index abd242bf4..35f58239d 100644
  // Pool fills min(pool, members) slots with working members and keeps them there:
  //   - a member stays in its slot while it answers, so the keys of the other slots never move;
  //   - a dead member is replaced in its slot by a working member outside the pool; while none is
-@@ -28,11 +33,21 @@ const defaultPoolSize = 3
+@@ -28,18 +49,31 @@ const defaultPoolSize = 3
  //
  // A connection goes to slot hash(sticky key) % slots; with sticky_hash ["none"] connections go
  // round-robin over the working slots. Refilling a slot does not interrupt connections.
 +//
 +// PIXELLNET T-038: with preferred, a preferred member outside the pool also takes the slot of a
 +// member that is not preferred, as soon as it works and is not slower than that one by more than
-+// preferredSlack. A channel that holds one flow to the server (Hysteria2, TUIC, AnyTLS) costs the
++// preferredSlack. A channel that holds one flow to the server (QUIC: Hysteria2, TUIC) costs the
 +// server's anti-DDoS fewer connections than one that opens a TCP connection for each one of the
 +// apps (WS, XHTTP, Reality), and tolerance alone left the slot on the latter after the former
 +// came back (it moves only to a member faster by more than max(tolerance, ratio x delay); a
@@ -4450,25 +4827,75 @@ index abd242bf4..35f58239d 100644
 +	preferred  map[string]bool
  	stickyHash []string
  	hash       maphash.Hasher[string]
++	now        func() time.Time // a field for the tests
  
-@@ -65,12 +80,16 @@ func NewPool(outbounds []adapter.Outbound, options option.BalancerOutboundOption
- 		size:       size,
- 		tolerance:  options.Tolerance,
- 		ratio:      ratio,
-+		preferred:  make(map[string]bool, len(options.Preferred)),
- 		stickyHash: stickyHash,
- 		hash:       maphash.NewHasher[string](),
- 		slots:      make(map[string][]string),
- 		delays:     make(map[string]uint16),
- 		next:       make(map[string]int),
+-	access sync.Mutex
+-	slots  map[string][]string // per network: the member tag of each slot, "" while empty
+-	delays map[string]uint16
+-	next   map[string]int
++	access      sync.Mutex
++	slots       map[string][]string    // per network: the member tag of each slot, "" while empty
++	placed      map[string][]time.Time // per network: when each slot's member took it
++	provisional map[string][]bool      // per network: the slot was filled while empty or its member dead
++	delays      map[string]uint16
++	next        map[string]int
+ }
+ 
+ var _ Strategy = (*Pool)(nil)
+@@ -61,18 +95,27 @@ func NewPool(outbounds []adapter.Outbound, options option.BalancerOutboundOption
+ 		ratio = defaultToleranceRatio
  	}
+ 	pool := &Pool{
+-		outbounds:  convertOutbounds(outbounds),
+-		size:       size,
+-		tolerance:  options.Tolerance,
+-		ratio:      ratio,
+-		stickyHash: stickyHash,
+-		hash:       maphash.NewHasher[string](),
+-		slots:      make(map[string][]string),
+-		delays:     make(map[string]uint16),
+-		next:       make(map[string]int),
++		outbounds:   convertOutbounds(outbounds),
++		size:        size,
++		tolerance:   options.Tolerance,
++		ratio:       ratio,
++		preferred:   make(map[string]bool, len(options.Preferred)),
++		stickyHash:  stickyHash,
++		hash:        maphash.NewHasher[string](),
++		now:         time.Now,
++		slots:       make(map[string][]string),
++		placed:      make(map[string][]time.Time),
++		provisional: make(map[string][]bool),
++		delays:      make(map[string]uint16),
++		next:        make(map[string]int),
++	}
 +	for _, tag := range options.Preferred {
 +		pool.preferred[tag] = true // a tag that is no member is never met: nothing to take back
-+	}
+ 	}
  	for network, members := range pool.outbounds {
  		pool.slots[network] = make([]string, min(size, len(members)))
++		pool.placed[network] = make([]time.Time, len(pool.slots[network]))
++		pool.provisional[network] = make([]bool, len(pool.slots[network]))
  	}
-@@ -127,8 +146,19 @@ func (p *Pool) refill(network string, members []adapter.Outbound) {
+ 	return pool, nil
+ }
+@@ -118,23 +161,43 @@ func (p *Pool) refill(network string, members []adapter.Outbound) {
+ 		}
+ 		return ""
+ 	}
++	now := p.now()
++	placed, provisional := p.placed[network], p.provisional[network]
++	take := func(i int, member string, isProvisional bool) {
++		slots[i] = member
++		placed[i], provisional[i] = now, isProvisional
++	}
+ 	for i, tag := range slots {
+ 		if tag == "" || !p.alive(tag) {
+ 			// an empty or dead slot takes the first working spare; a dead member keeps its slot
+ 			// while there is none, so its keys come back when it answers again
+ 			if replacement := takeSpare(nil); replacement != "" {
+-				slots[i] = replacement
++				take(i, replacement, true)
  			}
  			continue
  		}
@@ -4480,18 +4907,28 @@ index abd242bf4..35f58239d 100644
 +				return p.preferred[candidate] && uint32(p.delays[candidate]) <= uint32(current)+uint32(preferredSlack)
 +			}); replacement != "" {
 +				spare = append(spare, tag)
-+				slots[i] = replacement
++				take(i, replacement, false)
 +				continue
 +			}
 +		}
  		if p.tolerance > 0 { // unset: the first working members keep their slots
 -			current := p.delays[tag]
++			if age := now.Sub(placed[i]); age < poolMinStay && !(provisional[i] && age < poolProvisionalStay) {
++				continue // a working member keeps its slot for the minimum stay
++			}
  			threshold := switchThreshold(current, p.tolerance, p.ratio)
  			if replacement := takeSpare(func(candidate string) bool {
  				return uint32(p.delays[candidate])+threshold < uint32(current)
+ 			}); replacement != "" {
+ 				spare = append(spare, tag)
+-				slots[i] = replacement
++				take(i, replacement, false)
+ 			}
+ 		}
+ 	}
 diff --git a/hiddify-sing-box/protocol/group/balancer/h_pool_preferred_test.go b/hiddify-sing-box/protocol/group/balancer/h_pool_preferred_test.go
 new file mode 100644
-index 000000000..442107914
+index 000000000..5f6ae78c4
 --- /dev/null
 +++ b/hiddify-sing-box/protocol/group/balancer/h_pool_preferred_test.go
 @@ -0,0 +1,152 @@
@@ -4508,18 +4945,18 @@ index 000000000..442107914
 +	"github.com/stretchr/testify/require"
 +)
 +
-+// PIXELLNET T-038: a preferred member (one flow to the server: QUIC, AnyTLS) takes back the slot of
++// PIXELLNET T-038: a preferred member (one flow to the server: QUIC) takes back the slot of
 +// one that is not (WS, XHTTP, Reality: a TCP connection to the server for each app connection)
 +// as soon as it works again, if it is not slower by more than preferredSlack. Tolerance alone
 +// did not: it moves a slot only to a member faster by more than max(tolerance, ratio x delay).
 +
 +// autoPool is the "auto" group as the app builds it: one slot, tolerance 80 ms and half the delay,
-+// the QUIC and AnyTLS channels first in the order and preferred.
++// the QUIC channels first in the order and preferred, AnyTLS next in the order, not preferred.
 +func autoPool(t *testing.T) *Pool {
 +	t.Helper()
 +	return hPool(t, option.BalancerOutboundOptions{
 +		Pool: 1, Tolerance: 80, ToleranceRatio: 0.5,
-+		Preferred: []string{"hy2", "tuic", "anytls"},
++		Preferred: []string{"hy2", "tuic"},
 +	}, "hy2", "tuic", "anytls", "ws", "reality")
 +}
 +
@@ -4647,12 +5084,204 @@ index 000000000..442107914
 +	pool.UpdateOutboundsInfo(map[string]*adapter.URLTestHistory{"a": his(50), "b": his(100)})
 +	require.Equal(t, []string{"b"}, pool.Slots(N.NetworkTCP), "a is faster by 50 only")
 +}
+diff --git a/hiddify-sing-box/protocol/group/balancer/h_pool_stay_test.go b/hiddify-sing-box/protocol/group/balancer/h_pool_stay_test.go
+new file mode 100644
+index 000000000..e1a550950
+--- /dev/null
++++ b/hiddify-sing-box/protocol/group/balancer/h_pool_stay_test.go
+@@ -0,0 +1,186 @@
++package balancer
++
++import (
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/option"
++	N "github.com/sagernet/sing/common/network"
++
++	"github.com/stretchr/testify/require"
++)
++
++// PIXELLNET T-038 (review): a working member keeps its slot for poolMinStay (60 s) against a
++// faster member that the tolerance would prefer. The results come one by one and with the noise
++// of a path (80 ms is an ordinary swing); a slot that follows each swing hops between two
++// channels, every hop a new set of connections to the entry server. Not held: a dead member, a
++// preferred member taking a slot back, and a slot filled while it was empty or its member dead,
++// for the first poolProvisionalStay (the first answers of a cycle are followed by better ones).
++
++type fakeClock struct{ at time.Time }
++
++func (c *fakeClock) now() time.Time       { return c.at }
++func (c *fakeClock) pass(d time.Duration) { c.at = c.at.Add(d) }
++
++func stayPool(t *testing.T, options option.BalancerOutboundOptions, tags ...string) (*Pool, *fakeClock) {
++	t.Helper()
++	pool := hPool(t, options, tags...)
++	clock := &fakeClock{at: time.Unix(1_000_000, 0)}
++	pool.now = clock.now
++	return pool, clock
++}
++
++func ab(a, b uint16) map[string]*adapter.URLTestHistory {
++	return map[string]*adapter.URLTestHistory{"a": his(a), "b": his(b)}
++}
++
++var autoOptions = option.BalancerOutboundOptions{Pool: 1, Tolerance: 80, ToleranceRatio: 0.5}
++
++// A faster member that the tolerance prefers waits for the end of the stay.
++func TestH_PoolStayHoldsAWorkingMemberFor60Seconds(t *testing.T) {
++	pool, clock := stayPool(t, autoOptions, "a", "b")
++	pool.UpdateOutboundsInfo(ab(200, 200))
++	require.Equal(t, "a", hSlot(pool), "the first working member")
++
++	clock.pass(40 * time.Second)          // past the settling of a first answer, inside the stay
++	pool.UpdateOutboundsInfo(ab(200, 90)) // faster by 110 > max(80, 100)
++	require.Equal(t, "a", hSlot(pool), "taken out of its slot inside the stay")
++	clock.pass(19 * time.Second)
++	pool.UpdateOutboundsInfo(ab(200, 90))
++	require.Equal(t, "a", hSlot(pool), "59 s")
++
++	clock.pass(2 * time.Second)
++	pool.UpdateOutboundsInfo(ab(200, 90))
++	require.Equal(t, "b", hSlot(pool), "61 s: the stay is over and b is faster by more than the tolerance")
++
++	// the stay starts again for b
++	clock.pass(10 * time.Second)
++	pool.UpdateOutboundsInfo(ab(90, 200))
++	require.Equal(t, "b", hSlot(pool), "a is faster, and b has stayed 10 s")
++	clock.pass(51 * time.Second)
++	pool.UpdateOutboundsInfo(ab(90, 200))
++	require.Equal(t, "a", hSlot(pool))
++}
++
++// Ten minutes of noise that makes each channel faster by 110 ms in turn, every 5 s: a hop each
++// stay at most, where the slot used to hop at every swing.
++func TestH_PoolStayNoiseDoesNotMakeASeesaw(t *testing.T) {
++	hops := func(minStay time.Duration) int {
++		previous := poolMinStay
++		poolMinStay = minStay
++		defer func() { poolMinStay = previous }()
++		pool, clock := stayPool(t, autoOptions, "a", "b")
++		pool.UpdateOutboundsInfo(ab(200, 200))
++		clock.pass(40 * time.Second)
++		moves, last := 0, hSlot(pool)
++		for step := range 120 { // 10 minutes
++			if step%2 == 0 {
++				pool.UpdateOutboundsInfo(ab(200, 90))
++			} else {
++				pool.UpdateOutboundsInfo(ab(90, 200))
++			}
++			if now := hSlot(pool); now != last {
++				moves++
++				last = now
++			}
++			clock.pass(5 * time.Second)
++		}
++		return moves
++	}
++	require.GreaterOrEqual(t, hops(0), 100, "without the stay the slot follows every swing: the test noise is no noise")
++	held := hops(60 * time.Second)
++	require.LessOrEqual(t, held, 10, "more than one hop a minute: %d in 10 minutes", held)
++	require.GreaterOrEqual(t, held, 1)
++}
++
++// A dead member is replaced at once, whatever the stay.
++func TestH_PoolStayDoesNotHoldADeadMember(t *testing.T) {
++	pool, clock := stayPool(t, autoOptions, "a", "b")
++	pool.UpdateOutboundsInfo(ab(200, 200))
++	clock.pass(40 * time.Second)
++
++	pool.UpdateOutboundsInfo(ab(dead, 300))
++
++	require.Equal(t, "b", hSlot(pool))
++}
++
++// The first answers of a cycle are followed by better ones: a slot filled while it was empty
++// takes a much better one that comes within the settling time, as before.
++func TestH_PoolStayFirstAnswerIsNotHeld(t *testing.T) {
++	pool, clock := stayPool(t, autoOptions, "a", "b")
++	pool.UpdateOutboundsInfo(ab(439, dead)) // WS answered first
++	require.Equal(t, "a", hSlot(pool))
++
++	clock.pass(3 * time.Second)
++	pool.UpdateOutboundsInfo(ab(439, 80))
++	require.Equal(t, "b", hSlot(pool), "the better answer, 3 s later, waited for the stay")
++
++	// the same for a slot refilled after its member died
++	clock.pass(10 * time.Second)
++	pool.UpdateOutboundsInfo(ab(100, dead)) // b died: a takes the slot (provisional)
++	require.Equal(t, "a", hSlot(pool))
++	clock.pass(5 * time.Second)
++	pool.UpdateOutboundsInfo(ab(300, 60)) // a slowed, and b answers again, much better
++	require.Equal(t, "b", hSlot(pool))
++}
++
++// ... but not for ever: a better answer that comes after the settling time waits for the stay.
++func TestH_PoolStayLateBetterAnswerWaitsForTheEnd(t *testing.T) {
++	pool, clock := stayPool(t, autoOptions, "a", "b")
++	pool.UpdateOutboundsInfo(ab(439, dead))
++	clock.pass(45 * time.Second) // past the settling (30 s), inside the stay (60 s)
++	pool.UpdateOutboundsInfo(ab(439, 80))
++	require.Equal(t, "a", hSlot(pool))
++	clock.pass(16 * time.Second)
++	pool.UpdateOutboundsInfo(ab(439, 80))
++	require.Equal(t, "b", hSlot(pool), "61 s after the first answer")
++}
++
++// A preferred member takes its slot back at once, inside the stay of the member it takes it from;
++// leaving it again is held for the stay.
++func TestH_PoolStayDoesNotDelayTheReturnToAPreferredMember(t *testing.T) {
++	options := option.BalancerOutboundOptions{Pool: 1, Tolerance: 80, ToleranceRatio: 0.5, Preferred: []string{"a"}}
++	pool, clock := stayPool(t, options, "a", "b")
++	pool.UpdateOutboundsInfo(ab(100, 100))
++	clock.pass(40 * time.Second)
++	pool.UpdateOutboundsInfo(ab(dead, 250)) // the QUIC channel died with the network
++	require.Equal(t, "b", hSlot(pool))
++
++	clock.pass(2 * time.Second)
++	pool.UpdateOutboundsInfo(ab(100, 250)) // and is back two seconds later
++	require.Equal(t, "a", hSlot(pool), "the return waited for the stay of b")
++
++	// the slot just taken back is held against a faster b
++	clock.pass(10 * time.Second)
++	pool.UpdateOutboundsInfo(ab(300, 60))
++	require.Equal(t, "a", hSlot(pool), "left a at once after taking it back")
++	clock.pass(51 * time.Second)
++	pool.UpdateOutboundsInfo(ab(300, 60))
++	require.Equal(t, "b", hSlot(pool))
++}
++
++// Every slot has its own stay.
++func TestH_PoolStaySlotsAreIndependent(t *testing.T) {
++	pool, clock := stayPool(t, option.BalancerOutboundOptions{Pool: 2, Tolerance: 80, ToleranceRatio: 0.5}, "a", "b", "c")
++	three := func(a, b, c uint16) map[string]*adapter.URLTestHistory {
++		return map[string]*adapter.URLTestHistory{"a": his(a), "b": his(b), "c": his(c)}
++	}
++	pool.UpdateOutboundsInfo(three(200, 200, dead))
++	require.Equal(t, []string{"a", "b"}, pool.Slots(N.NetworkTCP))
++	clock.pass(40 * time.Second)
++	pool.UpdateOutboundsInfo(three(200, dead, 90)) // b dies: c takes its slot (provisional), a is held
++	require.Equal(t, []string{"a", "c"}, pool.Slots(N.NetworkTCP))
++	clock.pass(10 * time.Second)
++	pool.UpdateOutboundsInfo(three(dead, 70, 90)) // a dies: b takes its slot at once
++	require.Equal(t, []string{"b", "c"}, pool.Slots(N.NetworkTCP))
++}
++
++// Without tolerance the slots keep the first working members and nothing moves (as before).
++func TestH_PoolStayWithoutToleranceIsUnchanged(t *testing.T) {
++	pool, clock := stayPool(t, option.BalancerOutboundOptions{Pool: 1}, "a", "b")
++	pool.UpdateOutboundsInfo(ab(200, 50))
++	clock.pass(3 * time.Minute)
++	pool.UpdateOutboundsInfo(ab(200, 50))
++	require.Equal(t, "a", hSlot(pool))
++}
 diff --git a/hiddify-sing-box/route/h_interface_repeat_test.go b/hiddify-sing-box/route/h_interface_repeat_test.go
 new file mode 100644
-index 000000000..52221513a
+index 000000000..eb83d9673
 --- /dev/null
 +++ b/hiddify-sing-box/route/h_interface_repeat_test.go
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,89 @@
 +package route
 +
 +import (
@@ -4705,6 +5334,43 @@ index 000000000..52221513a
 +	time.Sleep(100 * time.Millisecond)
 +	require.Equal(t, afterBack, outbounds.resets.Load(), "one reset for the interface that came back")
 +}
++
++// "No default interface" ends an update of the interface that is still running (it waits for the
++// list of networks, and the network it was for is gone): it must not reset the connections or tell
++// the monitoring of an interface afterwards.
++func TestH_NoDefaultInterfaceCancelsTheUpdateThatIsRunning(t *testing.T) {
++	manager, _, logger, outbounds := listRig(t)
++	interfaceListWaits = []time.Duration{20 * time.Second} // the platform never lists wlan0: the update waits
++	monitor := &scriptedDefault{}
++	manager.interfaceMonitor = monitor
++	before := outbounds.resets.Load()
++	current := wifi().Interface
++	monitor.current.Store(&current)
++
++	manager.notifyInterfaceUpdate(&current, 0) // the update starts, and waits for the list
++	require.Eventually(t, func() bool {
++		if manager.resetRunAccess.TryLock() { // the update holds this while it runs
++			manager.resetRunAccess.Unlock()
++			return false
++		}
++		return true
++	}, 3*time.Second, 5*time.Millisecond, "the update did not start")
++
++	monitor.current.Store(nil)
++	manager.notifyInterfaceUpdate(nil, 0) // the network is gone
++
++	require.Eventually(t, func() bool {
++		if manager.resetRunAccess.TryLock() {
++			manager.resetRunAccess.Unlock()
++			return true
++		}
++		return false
++	}, 3*time.Second, 5*time.Millisecond, "the update went on waiting after the network was gone")
++	require.True(t, manager.pauseManager.IsNetworkPaused())
++	require.Equal(t, before, outbounds.resets.Load(), "the update of a gone network reset the connections")
++	require.False(t, logger.has("is not in the list of networks"), "the update of a gone network reported")
++	require.False(t, logger.has("updated default interface"))
++}
 diff --git a/hiddify-sing-box/route/h_interface_wait.go b/hiddify-sing-box/route/h_interface_wait.go
 new file mode 100644
 index 000000000..8a9f0c58a
@@ -4753,10 +5419,10 @@ index 000000000..8a9f0c58a
 +}
 diff --git a/hiddify-sing-box/route/h_interface_wait_test.go b/hiddify-sing-box/route/h_interface_wait_test.go
 new file mode 100644
-index 000000000..1f3d4bc6d
+index 000000000..b280853ee
 --- /dev/null
 +++ b/hiddify-sing-box/route/h_interface_wait_test.go
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,229 @@
 +package route
 +
 +import (
@@ -4943,19 +5609,25 @@ index 000000000..1f3d4bc6d
 +	require.False(t, logger.has("is not in the list of networks"))
 +}
 +
-+// A default interface the platform does not list at all: not silent (the old code returned
-+// without a word), the monitoring is told, and the reset stays pending for the update that finds it.
-+func TestH_UpdateInterfaceNotListedTellsTheMonitoring(t *testing.T) {
++// A default interface the platform does not list at all: after the looks the update goes on
++// without its type (the old code returned without a word, and the reset waited for a report that
++// might not come): the connections are reset, once, and the monitoring is told.
++func TestH_UpdateInterfaceNotListedStillResetsAndTellsTheMonitoring(t *testing.T) {
 +	manager, platform, logger, outbounds := listRig(t)
 +	manager.networkResetPending = true
 +	before := outbounds.resets.Load()
 +
 +	manager.updateInterface(context.Background(), &control.Interface{Index: 7, Name: "wlan0"})
 +
-+	require.True(t, logger.has("default interface wlan0 (index 7) is not in the list of networks"))
++	require.True(t, logger.has("default interface wlan0 (index 7) is not in the list of networks"), "not a word in the log")
 +	require.GreaterOrEqual(t, platform.asked.Load(), int32(2), "the list was asked for again")
-+	require.Equal(t, before, outbounds.resets.Load(), "no reset without the interface: it waits for the next update")
-+	require.True(t, manager.networkResetPending, "the reset is still due")
++	require.True(t, logger.has("updated default interface wlan0, index 7"), "the update did not go on: %v", logger.lines)
++	require.False(t, logger.has("type "), "a type for an interface that is not listed")
++	require.Greater(t, outbounds.resets.Load(), before, "the connections of the old network were not reset")
++	manager.interfaceUpdateAccess.Lock()
++	pending := manager.networkResetPending
++	manager.interfaceUpdateAccess.Unlock()
++	require.False(t, pending, "the reset is still due")
 +	// the monitoring tests every outbound again once the network has settled
 +	require.Eventually(t, func() bool { return logger.has("network changed, testing every outbound again") },
 +		6*time.Second, 50*time.Millisecond, "the monitoring was not told of the change")
@@ -5106,10 +5778,24 @@ index 000000000..a08cda2ef
 +	require.True(t, canBeAsked, "sing-tun's default interface monitor has no RecheckNow")
 +}
 diff --git a/hiddify-sing-box/route/network.go b/hiddify-sing-box/route/network.go
-index 3ed78c899..5c009fb61 100644
+index 3ed78c899..cb4003591 100644
 --- a/hiddify-sing-box/route/network.go
 +++ b/hiddify-sing-box/route/network.go
-@@ -577,11 +577,26 @@ func (r *NetworkManager) updateInterface(ctx context.Context, defaultInterface *
+@@ -545,6 +545,13 @@ func (r *NetworkManager) notifyInterfaceUpdate(_ *control.Interface, _ int) {
+ func (r *NetworkManager) dispatchInterfaceUpdateLocked() {
+ 	defaultInterface := r.interfaceMonitor.DefaultInterface()
+ 	if defaultInterface == nil {
++		// T-038 (review): an update of the interface that is still running (it may be waiting for the
++		// list of networks) is of a network that is gone: it must not reset the connections or tell the
++		// monitoring of an interface after this
++		if r.interfaceUpdateCancel != nil {
++			r.interfaceUpdateCancel()
++			r.interfaceUpdateCancel = nil
++		}
+ 		r.pauseManager.NetworkPause()
+ 		r.logger.Error("missing default interface")
+ 		// with no network every test fails, and that is what the monitoring has to report
+@@ -577,19 +584,36 @@ func (r *NetworkManager) updateInterface(ctx context.Context, defaultInterface *
  		}
  		options = append(options, "vpn "+vpnStatus)
  	} else if r.platformInterface != nil && r.platformInterface.UsePlatformNetworkInterfaces() {
@@ -5128,19 +5814,36 @@ index 3ed78c899..5c009fb61 100644
  		})
 -		if networkInterface.Name == "" {
 -			// race
+-			return
+-		}
+-		options = append(options, F.ToString("type ", networkInterface.Type))
+-		if networkInterface.Expensive {
+-			options = append(options, "expensive")
 +		if ctx.Err() != nil {
 +			return // a newer update of the interface takes over
-+		}
-+		if !listed {
-+			// race: the platform named the default interface and did not list it. PIXELLNET T-038:
-+			// not silently, the monitoring tests the outbounds again; the connections are reset by
-+			// the next update that finds the interface (networkResetPending stays set)
-+			r.logger.Warn("default interface ", defaultInterface.Name, " (index ", defaultInterface.Index, ") is not in the list of networks")
-+			r.networkChanged()
- 			return
  		}
- 		options = append(options, F.ToString("type ", networkInterface.Type))
-@@ -623,6 +638,7 @@ func (r *NetworkManager) notifyWindowsPowerEvent(event int) {
+-		if networkInterface.Constrained {
+-			options = append(options, "constrained")
++		if !listed {
++			// race: the platform named the default interface and did not list it, and the looks
++			// above did not find it. PIXELLNET T-038 (review): the update goes on, without the type
++			// of the network (a line of the log and nothing else depends on it): the default
++			// network is another one, the connections of the old one are dead, and they are reset
++			// and the outbounds tested again as for any interface. It used to return here, and the
++			// reset waited for a report that might not come.
++			r.logger.Warn("default interface ", defaultInterface.Name, " (index ", defaultInterface.Index, ") is not in the list of networks: going on without its type")
++		} else {
++			options = append(options, F.ToString("type ", networkInterface.Type))
++			if networkInterface.Expensive {
++				options = append(options, "expensive")
++			}
++			if networkInterface.Constrained {
++				options = append(options, "constrained")
++			}
+ 		}
+ 	}
+ 	r.logger.Info("updated default interface ", defaultInterface.Name, ", ", strings.Join(options, ", "))
+@@ -623,6 +647,7 @@ func (r *NetworkManager) notifyWindowsPowerEvent(event int) {
  		fallthrough
  	case winpowrprof.EVENT_RESUME_AUTOMATIC:
  		r.pauseManager.DeviceWake()
@@ -5148,7 +5851,7 @@ index 3ed78c899..5c009fb61 100644
  		updateContext, updateCancel := context.WithCancel(r.startedCtx)
  		r.powerUpdateAccess.Lock()
  		previousCancel := r.powerUpdateCancel
-@@ -643,6 +659,17 @@ func (r *NetworkManager) notifyWindowsPowerEvent(event int) {
+@@ -643,6 +668,17 @@ func (r *NetworkManager) notifyWindowsPowerEvent(event int) {
  	}
  }
  
