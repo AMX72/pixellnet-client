@@ -51,6 +51,16 @@ class NetworkMonitorWiringTest {
         assertTrue(monitor.contains("@Volatile\n    var defaultNetwork: Network? = null"), "defaultNetwork пишут поток колбэков и служба, читает ещё и LocalResolver")
     }
 
+    @Test
+    fun `review 3 - the core listener is volatile, it is set from the Go thread and read from the network threads`() {
+        assertTrue(monitor.contains("@Volatile\n    private var listener: InterfaceUpdateListener? = null"), "поле listener")
+        // и остальные поля, которые читают из двух потоков, тоже
+        for (field in listOf("var defaultNetwork: Network? = null", "private var lastWhy = ", "private var running = false")) {
+            val at = monitor.indexOf(field)
+            assertTrue(at > 0 && monitor.substring(0, at).trimEnd().endsWith("@Volatile"), "нет @Volatile у «$field»")
+        }
+    }
+
     // ------------------------------------------------------------ ревью, п. 2: остановка монитора
 
     @Test

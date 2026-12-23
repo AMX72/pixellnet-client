@@ -27,6 +27,8 @@ object DefaultNetworkMonitor {
     // T-038, A2: пишется на потоке `network-callback` и из службы (IO), читается и оттуда, и из LocalResolver
     @Volatile
     var defaultNetwork: Network? = null
+    // T-038 (ревью): ядро ставит и снимает слушателя со своего потока (Go), читают поток сети и поток колбэков
+    @Volatile
     private var listener: InterfaceUpdateListener? = null
 
     /** T-038, A1: токен единственной отложенной задачи повтора (см. [recheck]). */
