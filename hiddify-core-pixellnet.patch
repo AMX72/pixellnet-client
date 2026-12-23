@@ -4091,6 +4091,81 @@ index 6d5035ea8..0a6cdd57b 100644
  func (m *OutboundMonitoring) runStage(cycleID uint64, tags []string) []testOutcome {
  	resultCh := make(chan testOutcome, len(tags))
  
+diff --git a/hiddify-sing-box/experimental/libbox/h_monitor_close_test.go b/hiddify-sing-box/experimental/libbox/h_monitor_close_test.go
+new file mode 100644
+index 000000000..57b7d4808
+--- /dev/null
++++ b/hiddify-sing-box/experimental/libbox/h_monitor_close_test.go
+@@ -0,0 +1,69 @@
++package libbox
++
++import (
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++)
++
++// T-038 (review): after Close a late report of the platform must not start the looks again, nor
++// tell the callbacks of a core that is closing.
++
++// A report after Close does nothing: no callback, no look at the list, no look scheduled.
++func TestH_MonitorLateReportAfterCloseDoesNothing(t *testing.T) {
++	rig := newMonitorRig(t, 10*time.Millisecond, 10*time.Millisecond)
++	rig.network.list(netIf(3, "rmnet0"))
++	rig.monitor.UpdateDefaultInterface("rmnet0", 3, false, false)
++	require.NoError(t, rig.monitor.Close())
++	asked := rig.network.updates.Load()
++
++	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false) // not listed: it would start the looks
++	rig.monitor.UpdateDefaultInterface("", -1, false, false)
++
++	time.Sleep(120 * time.Millisecond)
++	require.Equal(t, asked, rig.network.updates.Load(), "the list was read after Close")
++	require.Equal(t, []string{"rmnet0"}, rig.toldList(), "a callback was told after Close")
++	require.Equal(t, 0, rig.log.count("find updated interface: wlan0"), "the report was looked at after Close")
++}
++
++// Close while a look is waiting: no look is made. (Close also moves the report number on; this
++// takes that away, so that the flag alone is what stops the look.)
++func TestH_MonitorTimerFiringAfterCloseMakesNoLook(t *testing.T) {
++	rig := newMonitorRig(t, 40*time.Millisecond, 40*time.Millisecond)
++	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false) // not listed: a look in 40 ms
++	asked := rig.network.updates.Load()
++
++	rig.monitor.closed.Store(true) // not Close: the generation stays the report's own
++
++	time.Sleep(150 * time.Millisecond)
++	require.Equal(t, asked, rig.network.updates.Load(), "a look was made after Close")
++}
++
++// A look that has just failed does not schedule the next one after Close.
++func TestH_MonitorRetryAfterCloseSchedulesNothing(t *testing.T) {
++	rig := newMonitorRig(t, 10*time.Millisecond)
++	generation := rig.monitor.interfaceGeneration.Load()
++	rig.monitor.closed.Store(true)
++
++	rig.monitor.retryInterfaceUpdate(generation, 0, "wlan0", 7, false, false)
++
++	rig.monitor.retryAccess.Lock()
++	timer := rig.monitor.retryTimer
++	rig.monitor.retryAccess.Unlock()
++	require.Nil(t, timer, "a look was scheduled after Close")
++}
++
++// Start after Close (a monitor that is started again) takes reports again.
++func TestH_MonitorStartAfterCloseTakesReportsAgain(t *testing.T) {
++	rig := newMonitorRig(t, 10*time.Millisecond)
++	rig.network.list(netIf(7, "wlan0"))
++	require.NoError(t, rig.monitor.Close())
++	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++	require.Empty(t, rig.toldList())
++
++	require.NoError(t, rig.monitor.Start())
++	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++
++	require.Equal(t, []string{"wlan0"}, rig.toldList())
++}
 diff --git a/hiddify-sing-box/experimental/libbox/h_monitor_repeat_test.go b/hiddify-sing-box/experimental/libbox/h_monitor_repeat_test.go
 new file mode 100644
 index 000000000..80d03baa3
@@ -4193,10 +4268,10 @@ index 000000000..80d03baa3
 +}
 diff --git a/hiddify-sing-box/experimental/libbox/h_monitor_retry_test.go b/hiddify-sing-box/experimental/libbox/h_monitor_retry_test.go
 new file mode 100644
-index 000000000..05fe11018
+index 000000000..2c039c062
 --- /dev/null
 +++ b/hiddify-sing-box/experimental/libbox/h_monitor_retry_test.go
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,250 @@
 +package libbox
 +
 +import (
@@ -4287,6 +4362,14 @@ index 000000000..05fe11018
 +	return found
 +}
 +
++// fakePlatform is the platform's side of the monitor: it only takes the monitor's start and close.
++type fakePlatform struct {
++	PlatformInterface
++}
++
++func (*fakePlatform) StartDefaultInterfaceMonitor(listener InterfaceUpdateListener) error { return nil }
++func (*fakePlatform) CloseDefaultInterfaceMonitor(listener InterfaceUpdateListener) error { return nil }
++
 +type monitorRig struct {
 +	monitor *platformDefaultInterfaceMonitor
 +	network *listedNetworks
@@ -4309,7 +4392,7 @@ index 000000000..05fe11018
 +	t.Cleanup(func() { interfaceRetryDelays = previous })
 +	rig := &monitorRig{network: newListedNetworks(), log: &recordedLog{ContextLogger: logger.NOP()}}
 +	rig.monitor = &platformDefaultInterfaceMonitor{
-+		platformInterfaceWrapper: &platformInterfaceWrapper{networkManager: rig.network},
++		platformInterfaceWrapper: &platformInterfaceWrapper{networkManager: rig.network, iif: &fakePlatform{}},
 +		logger:                   rig.log,
 +	}
 +	rig.monitor.RegisterCallback(func(defaultInterface *control.Interface, flags int) {
@@ -4440,7 +4523,7 @@ index 000000000..05fe11018
 +
 +var _ tun.DefaultInterfaceMonitor = (*platformDefaultInterfaceMonitor)(nil)
 diff --git a/hiddify-sing-box/experimental/libbox/monitor.go b/hiddify-sing-box/experimental/libbox/monitor.go
-index e42ea17d0..4727bbdf9 100644
+index e42ea17d0..1848c84e8 100644
 --- a/hiddify-sing-box/experimental/libbox/monitor.go
 +++ b/hiddify-sing-box/experimental/libbox/monitor.go
 @@ -3,6 +3,9 @@ package libbox
@@ -4453,13 +4536,14 @@ index e42ea17d0..4727bbdf9 100644
  
  	"github.com/sagernet/sing-box/adapter"
  	C "github.com/sagernet/sing-box/constant"
-@@ -30,8 +33,21 @@ type platformDefaultInterfaceMonitor struct {
+@@ -30,9 +33,24 @@ type platformDefaultInterfaceMonitor struct {
  	defaultDNSServers           []string
  	dnsWatcher                  *dnsinfo.Watcher
  	lastNetworkPath             string
 +
 +	// PIXELLNET T-038 (G1), see retryInterfaceUpdate
 +	interfaceGeneration atomic.Uint64 // the number of the platform's latest report
++	closed              atomic.Bool   // Close was called: a late report of the platform starts nothing, and no look is made
 +	retryAccess         sync.Mutex
 +	retryTimer          *time.Timer // the next look for an interface the platform named and did not list
  }
@@ -4473,20 +4557,26 @@ index e42ea17d0..4727bbdf9 100644
 +var interfaceRetryDelays = []time.Duration{200 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second, 5 * time.Second}
 +
  func (m *platformDefaultInterfaceMonitor) Start() error {
++	m.closed.Store(false)
  	if C.IsDarwin {
  		dnsWatcher, err := dnsinfo.NewWatcher(m.updateDNSServers, m.logger)
-@@ -51,6 +67,7 @@ func (m *platformDefaultInterfaceMonitor) Start() error {
+ 		if err != nil {
+@@ -51,6 +69,8 @@ func (m *platformDefaultInterfaceMonitor) Start() error {
  }
  
  func (m *platformDefaultInterfaceMonitor) Close() error {
++	m.closed.Store(true)
 +	m.supersedeInterfaceRetry()
  	err := m.iif.CloseDefaultInterfaceMonitor(m)
  	if C.IsDarwin {
  		err = E.Errors(err, m.dnsWatcher.Close())
-@@ -100,21 +117,70 @@ func (m *platformDefaultInterfaceMonitor) UpdateNetworkPath(networkPath string)
+@@ -100,21 +120,73 @@ func (m *platformDefaultInterfaceMonitor) UpdateNetworkPath(networkPath string)
  }
  
  func (m *platformDefaultInterfaceMonitor) UpdateDefaultInterface(interfaceName string, interfaceIndex32 int32, isExpensive bool, isConstrained bool) {
++	if m.closed.Load() { // T-038 review: a late report after Close told the callbacks of a core that is closing, and started looks again
++		return
++	}
 +	generation := m.supersedeInterfaceRetry()
 +	var err error
  	if sFixAndroidStack {
@@ -4526,14 +4616,14 @@ index e42ea17d0..4727bbdf9 100644
 +	if attempt >= len(interfaceRetryDelays) {
 +		m.logger.Error("find updated interface: ", interfaceName, ": not listed after ", len(interfaceRetryDelays), " more looks, the previous default interface stays")
 +		return
-+	}
+ 	}
 +	m.retryAccess.Lock()
 +	defer m.retryAccess.Unlock()
-+	if m.interfaceGeneration.Load() != generation {
++	if m.closed.Load() || m.interfaceGeneration.Load() != generation {
 +		return
- 	}
++	}
 +	m.retryTimer = time.AfterFunc(interfaceRetryDelays[attempt], func() {
-+		if m.interfaceGeneration.Load() != generation {
++		if m.closed.Load() || m.interfaceGeneration.Load() != generation {
 +			return
 +		}
 +		err := m.updateDefaultInterface(interfaceName, interfaceIndex32, isExpensive, isConstrained, generation, true)
@@ -4558,7 +4648,7 @@ index e42ea17d0..4727bbdf9 100644
  		recorder = m.powerManager.Recorder()
  	}
  	if recorder != nil {
-@@ -138,7 +204,18 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
+@@ -138,7 +210,18 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
  		m.logger.Error(E.Cause(err, "update interfaces"))
  	}
  	m.defaultInterfaceAccess.Lock()
@@ -4577,7 +4667,7 @@ index e42ea17d0..4727bbdf9 100644
  		m.defaultInterface = nil
  		m.defaultDNSServers = nil
  		m.defaultInterfaceInitialized = true
-@@ -147,21 +224,20 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
+@@ -147,21 +230,20 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
  		for _, callback := range callbacks {
  			callback(nil, 0)
  		}
@@ -4602,7 +4692,7 @@ index e42ea17d0..4727bbdf9 100644
  	}
  	m.defaultInterfaceInitialized = true
  	callbacks := m.callbacks.Array()
-@@ -169,6 +245,7 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
+@@ -169,6 +251,7 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
  	for _, callback := range callbacks {
  		callback(newInterface, 0)
  	}
