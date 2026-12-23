@@ -355,6 +355,8 @@ class CoreFlagsAndPprofWorkflowTests(unittest.TestCase):
                             "github.com/sagernet/sing-box/route", "github.com/sagernet/sing-box/experimental/libbox",
                             "github.com/sagernet/sing-box/protocol/group/balancer", "./v2/config/pixellnettest/"):
                 self.assertIn(package, step, name)
+            for pattern in ("TestH_NetworkChanged", "TestH_NoDefault", "TestH_Monitor", "TestH_Pool"):
+                self.assertIn(pattern, step, name)
             self.assertIn("set -e", step, "первая упавшая проверка останавливает шаг: " + name)
 
     def test_the_core_patch_carries_the_network_recovery_changes_and_their_tests(self):
@@ -372,6 +374,9 @@ class CoreFlagsAndPprofWorkflowTests(unittest.TestCase):
             "hiddify-sing-box/experimental/libbox/h_monitor_repeat_test.go",
             "hiddify-sing-box/common/monitoring/outbound_monitoring.go",  # M2
             "hiddify-sing-box/common/monitoring/h_link_index_test.go",
+            "hiddify-sing-box/common/monitoring/h_network_changed_test.go",  # не чаще раза в 30 с: круг проверок после смены сети
+            "hiddify-sing-box/experimental/libbox/h_monitor_close_test.go",  # поздний отчёт после Close
+            "hiddify-sing-box/protocol/group/balancer/h_pool_stay_test.go",  # слот держится 60 с
             "hiddify-sing-box/protocol/group/balancer/h_pool.go",  # возврат на канал с одним потоком
             "hiddify-sing-box/protocol/group/balancer/h_pool_preferred_test.go",
             "hiddify-sing-box/option/balancer.go",
