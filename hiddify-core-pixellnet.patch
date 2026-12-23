@@ -5278,10 +5278,10 @@ index 000000000..e1a550950
 +}
 diff --git a/hiddify-sing-box/route/h_interface_repeat_test.go b/hiddify-sing-box/route/h_interface_repeat_test.go
 new file mode 100644
-index 000000000..52221513a
+index 000000000..eb83d9673
 --- /dev/null
 +++ b/hiddify-sing-box/route/h_interface_repeat_test.go
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,89 @@
 +package route
 +
 +import (
@@ -5333,6 +5333,43 @@ index 000000000..52221513a
 +	afterBack := outbounds.resets.Load()
 +	time.Sleep(100 * time.Millisecond)
 +	require.Equal(t, afterBack, outbounds.resets.Load(), "one reset for the interface that came back")
++}
++
++// "No default interface" ends an update of the interface that is still running (it waits for the
++// list of networks, and the network it was for is gone): it must not reset the connections or tell
++// the monitoring of an interface afterwards.
++func TestH_NoDefaultInterfaceCancelsTheUpdateThatIsRunning(t *testing.T) {
++	manager, _, logger, outbounds := listRig(t)
++	interfaceListWaits = []time.Duration{20 * time.Second} // the platform never lists wlan0: the update waits
++	monitor := &scriptedDefault{}
++	manager.interfaceMonitor = monitor
++	before := outbounds.resets.Load()
++	current := wifi().Interface
++	monitor.current.Store(&current)
++
++	manager.notifyInterfaceUpdate(&current, 0) // the update starts, and waits for the list
++	require.Eventually(t, func() bool {
++		if manager.resetRunAccess.TryLock() { // the update holds this while it runs
++			manager.resetRunAccess.Unlock()
++			return false
++		}
++		return true
++	}, 3*time.Second, 5*time.Millisecond, "the update did not start")
++
++	monitor.current.Store(nil)
++	manager.notifyInterfaceUpdate(nil, 0) // the network is gone
++
++	require.Eventually(t, func() bool {
++		if manager.resetRunAccess.TryLock() {
++			manager.resetRunAccess.Unlock()
++			return true
++		}
++		return false
++	}, 3*time.Second, 5*time.Millisecond, "the update went on waiting after the network was gone")
++	require.True(t, manager.pauseManager.IsNetworkPaused())
++	require.Equal(t, before, outbounds.resets.Load(), "the update of a gone network reset the connections")
++	require.False(t, logger.has("is not in the list of networks"), "the update of a gone network reported")
++	require.False(t, logger.has("updated default interface"))
 +}
 diff --git a/hiddify-sing-box/route/h_interface_wait.go b/hiddify-sing-box/route/h_interface_wait.go
 new file mode 100644
@@ -5741,10 +5778,24 @@ index 000000000..a08cda2ef
 +	require.True(t, canBeAsked, "sing-tun's default interface monitor has no RecheckNow")
 +}
 diff --git a/hiddify-sing-box/route/network.go b/hiddify-sing-box/route/network.go
-index 3ed78c899..d8bc8b51e 100644
+index 3ed78c899..cb4003591 100644
 --- a/hiddify-sing-box/route/network.go
 +++ b/hiddify-sing-box/route/network.go
-@@ -577,19 +577,36 @@ func (r *NetworkManager) updateInterface(ctx context.Context, defaultInterface *
+@@ -545,6 +545,13 @@ func (r *NetworkManager) notifyInterfaceUpdate(_ *control.Interface, _ int) {
+ func (r *NetworkManager) dispatchInterfaceUpdateLocked() {
+ 	defaultInterface := r.interfaceMonitor.DefaultInterface()
+ 	if defaultInterface == nil {
++		// T-038 (review): an update of the interface that is still running (it may be waiting for the
++		// list of networks) is of a network that is gone: it must not reset the connections or tell the
++		// monitoring of an interface after this
++		if r.interfaceUpdateCancel != nil {
++			r.interfaceUpdateCancel()
++			r.interfaceUpdateCancel = nil
++		}
+ 		r.pauseManager.NetworkPause()
+ 		r.logger.Error("missing default interface")
+ 		// with no network every test fails, and that is what the monitoring has to report
+@@ -577,19 +584,36 @@ func (r *NetworkManager) updateInterface(ctx context.Context, defaultInterface *
  		}
  		options = append(options, "vpn "+vpnStatus)
  	} else if r.platformInterface != nil && r.platformInterface.UsePlatformNetworkInterfaces() {
@@ -5764,13 +5815,13 @@ index 3ed78c899..d8bc8b51e 100644
 -		if networkInterface.Name == "" {
 -			// race
 -			return
-+		if ctx.Err() != nil {
-+			return // a newer update of the interface takes over
- 		}
+-		}
 -		options = append(options, F.ToString("type ", networkInterface.Type))
 -		if networkInterface.Expensive {
 -			options = append(options, "expensive")
--		}
++		if ctx.Err() != nil {
++			return // a newer update of the interface takes over
+ 		}
 -		if networkInterface.Constrained {
 -			options = append(options, "constrained")
 +		if !listed {
@@ -5792,7 +5843,7 @@ index 3ed78c899..d8bc8b51e 100644
  		}
  	}
  	r.logger.Info("updated default interface ", defaultInterface.Name, ", ", strings.Join(options, ", "))
-@@ -623,6 +640,7 @@ func (r *NetworkManager) notifyWindowsPowerEvent(event int) {
+@@ -623,6 +647,7 @@ func (r *NetworkManager) notifyWindowsPowerEvent(event int) {
  		fallthrough
  	case winpowrprof.EVENT_RESUME_AUTOMATIC:
  		r.pauseManager.DeviceWake()
@@ -5800,7 +5851,7 @@ index 3ed78c899..d8bc8b51e 100644
  		updateContext, updateCancel := context.WithCancel(r.startedCtx)
  		r.powerUpdateAccess.Lock()
  		previousCancel := r.powerUpdateCancel
-@@ -643,6 +661,17 @@ func (r *NetworkManager) notifyWindowsPowerEvent(event int) {
+@@ -643,6 +668,17 @@ func (r *NetworkManager) notifyWindowsPowerEvent(event int) {
  	}
  }
  
