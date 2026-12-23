@@ -22,6 +22,8 @@ import java.net.NetworkInterface
 object DefaultNetworkMonitor {
     private const val TAG = "A/NetMonitor"
 
+    // T-038, A2: пишется на потоке `network-callback` и из службы (IO), читается и оттуда, и из LocalResolver
+    @Volatile
     var defaultNetwork: Network? = null
     private var listener: InterfaceUpdateListener? = null
 

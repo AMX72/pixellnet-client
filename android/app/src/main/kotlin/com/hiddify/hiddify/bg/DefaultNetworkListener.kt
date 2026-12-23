@@ -7,7 +7,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
 import android.os.Handler
-import android.os.Looper
+import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
 import com.hiddify.hiddify.Application
@@ -125,8 +125,8 @@ object DefaultNetworkListener {
      * Задача одна на [token]: прежнюю с тем же токеном этот вызов снимает. Исключение из [task] не должно убить процесс.
      */
     fun postDelayed(token: Any, delayMs: Long, task: () -> Unit) {
-        mainHandler.removeCallbacksAndMessages(token)
-        mainHandler.postAtTime(
+        callbackHandler.removeCallbacksAndMessages(token)
+        callbackHandler.postAtTime(
             {
                 try {
                     task()
@@ -139,9 +139,11 @@ object DefaultNetworkListener {
         )
     }
 
-    fun cancelDelayed(token: Any) = mainHandler.removeCallbacksAndMessages(token)
+    fun cancelDelayed(token: Any) = callbackHandler.removeCallbacksAndMessages(token)
 
-    // NB: this runs in ConnectivityThread, and this behavior cannot be changed until API 26
+    // NB: this runs on callbackHandler's thread (`network-callback`), or in ConnectivityThread below API 26 where no handler
+    // can be passed. The actor is unconfined, so its listeners run here too: they probe the new interface with retries and
+    // must never reach the main thread.
     private object Callback : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) = runBlocking {
             networkActor.send(
@@ -175,7 +177,12 @@ object DefaultNetworkListener {
                 removeCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
             }
         }.build()
-    private val mainHandler = Handler(Looper.getMainLooper())
+    // T-038, A2 (как upstream SFA c169fcc5): колбэки сети — на своём потоке, а не на главном. Актор `Unconfined` исполняет
+    // слушателей на этом же потоке, а они спят до 10 × 100 мс, пока интерфейс новой сети не станет виден, и зовут ядро.
+    // На главном потоке (так было в 0.1.109) это держало окно и службу; отложенный повтор монитора идёт на том же потоке.
+    private val callbackHandler by lazy {
+        Handler(HandlerThread("network-callback").apply { start() }.looper)
+    }
 
     /**
      * Unfortunately registerDefaultNetworkCallback is going to return VPN interface since Android P DP1:
@@ -195,20 +202,20 @@ object DefaultNetworkListener {
                     Application.connectivity.registerBestMatchingNetworkCallback(
                         request,
                         Callback,
-                        mainHandler,
+                        callbackHandler,
                     )
                 }
 
             in 28 until 31 ->
                 @TargetApi(28)
                 { // we want REQUEST here instead of LISTEN
-                    Application.connectivity.requestNetwork(request, Callback, mainHandler)
+                    Application.connectivity.requestNetwork(request, Callback, callbackHandler)
                 }
 
             in 26 until 28 ->
                 @TargetApi(26)
                 {
-                    Application.connectivity.registerDefaultNetworkCallback(Callback, mainHandler)
+                    Application.connectivity.registerDefaultNetworkCallback(Callback, callbackHandler)
                 }
 
             in 24 until 26 ->
