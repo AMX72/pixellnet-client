@@ -61,6 +61,17 @@ class NetworkMonitorWiringTest {
         }
     }
 
+    // ------------------------------------------------------------ ревью, п. 5: «некому сообщать» — не Told
+
+    @Test
+    fun `review 5 - no core listener and a stopped monitor answer Idle, and Told comes only from a real update`() {
+        assertEquals(3, Regex("""return NetReport\.Idle""").findAll(monitor).count(), "остановлен; нет слушателя в круге; нет слушателя в самой проверке")
+        assertEquals(2, Regex("""NetReport\.Told\b""").findAll(monitor).count(), "Told: проверка adopted и результат проверки")
+        assertTrue(monitor.contains("val listener = listener ?: return NetReport.Idle"), "нет слушателя ядра")
+        assertFalse(Regex("""return NetReport\.Told\s*(//.*)?\n""").containsMatchIn(monitor), "голого `return NetReport.Told` быть не должно")
+        assertTrue(monitor.contains("return if (told) NetReport.Told else NetReport.NotTold"))
+    }
+
     // ------------------------------------------------------------ ревью, п. 4: «adopted» — со второго взгляда и после Told
 
     @Test

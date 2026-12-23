@@ -128,11 +128,11 @@ object DefaultNetworkMonitor {
      * каналов (пачка соединений к входу).
      */
     private fun reportCurrent(): NetReport {
-        if (!running) return NetReport.Told // монитор остановлен: ни сеть брать, ни ядро звать
+        if (!running) return NetReport.Idle // монитор остановлен: ни сеть брать, ни ядро звать
         var network = defaultNetwork
         var adopted = false
         if (network == null) {
-            if (listener == null) return NetReport.Told
+            if (listener == null) return NetReport.Idle
             val system = systemDefaultNetwork()
             // T-038 (ревью): берём только со ВТОРОГО взгляда. Колбэк мог просто запаздывать (обычная смена сети), и принять это
             // за «потерян» нельзя; настоящий колбэк за это время запомненное сбросит (см. start()). См. AdoptionConfirm.
@@ -170,12 +170,13 @@ object DefaultNetworkMonitor {
     /**
      * Сообщить ядру об интерфейсе сети.
      *
-     * @return [NetReport.Told] — ядро в курсе (или сообщать некому: ядро ещё не подписалось); [NetReport.NotTold] — сеть есть,
-     *   а интерфейс за все попытки получить не удалось: ядро НЕ узнало (T-038, A1: раньше это был тихий выход);
+     * @return [NetReport.Told] — ядро узнало сеть; [NetReport.Idle] — сообщать некому (ядро не подписано), ничего не сделано
+     *   и «узнало» говорить нельзя (T-038, ревью: иначе серия неудач закрылась бы ложной записью «восстановилось»);
+     *   [NetReport.NotTold] — сеть есть, а интерфейс за все попытки получить не удалось: ядро НЕ узнало (T-038, A1: раньше это был тихий выход);
      *   [NetReport.Waiting] — сети нет, ядру об этом сообщено.
      */
     private fun checkDefaultInterfaceUpdate(newNetwork: Network?): NetReport {
-        val listener = listener ?: return NetReport.Told
+        val listener = listener ?: return NetReport.Idle
         if (newNetwork == null) {
             listener.updateDefaultInterface("", -1, false, false)
             return NetReport.Waiting

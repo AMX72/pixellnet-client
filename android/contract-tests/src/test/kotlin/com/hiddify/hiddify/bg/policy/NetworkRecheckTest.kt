@@ -136,6 +136,39 @@ class NetworkRecheckTest {
     }
 
     @Test
+    fun `review 5 - nobody to tell (core unsubscribed) closes the series quietly - no recovered line, no timer`() {
+        val r = Rig()
+        r.recheck.afterEvent(NetReport.NotTold) // серия неудач пошла, запись unseen сделана
+        assertEquals(listOf("unseen"), r.journal)
+        r.recheck.afterEvent(NetReport.Idle) // ядро отписалось: сообщать некому
+        assertNull(r.pending, "таймера нет")
+        assertEquals(listOf("unseen"), r.journal, "ложного «восстановилось» нет: ядро ничего не узнало")
+        // новая неудача после этого — снова первая в серии
+        r.recheck.afterEvent(NetReport.NotTold)
+        assertEquals(listOf("unseen", "unseen"), r.journal)
+        assertEquals(1_000L, r.delays.last())
+    }
+
+    @Test
+    fun `review 5 - the same from the timer - a retry that finds nobody to tell stops and writes nothing`() {
+        val r = Rig(mutableListOf(NetReport.Idle))
+        r.recheck.afterEvent(NetReport.NotTold)
+        r.fire()
+        assertNull(r.pending)
+        assertEquals(listOf("unseen"), r.journal)
+        assertEquals(1, r.attempts)
+    }
+
+    @Test
+    fun `review 5 - idle is not told, so told after idle writes nothing either, the series is over`() {
+        val r = Rig()
+        r.recheck.afterEvent(NetReport.NotTold)
+        r.recheck.afterEvent(NetReport.Idle)
+        r.recheck.afterEvent(NetReport.Told)
+        assertEquals(listOf("unseen"), r.journal)
+    }
+
+    @Test
     fun `review 2 - why reset must come AFTER leaving the network - an event that arrives after reset arms the timer again`() {
         val r = Rig()
         r.recheck.afterEvent(NetReport.NotTold)
