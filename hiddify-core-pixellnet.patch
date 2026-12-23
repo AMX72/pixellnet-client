@@ -375,10 +375,10 @@ index 6932ebe..f007e93 100644
  	URLTestOptions
 diff --git a/v2/config/pixellnet.go b/v2/config/pixellnet.go
 new file mode 100644
-index 0000000..3fd11f6
+index 0000000..131262f
 --- /dev/null
 +++ b/v2/config/pixellnet.go
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,222 @@
 +package config
 +
 +// PIXELLNET (v0.1.103): fewer new connections from one user to the entry server.
@@ -524,30 +524,39 @@ index 0000000..3fd11f6
 +// about twice as much. The list used to end in https addresses, and the monitor moves to the next
 +// address after a round in which every test failed (a network that blinked, or a round of dead
 +// channels), and had no way back: after one blink the button read twice the time of the real
-+// traffic (264-310 ms against 117-146 ms on the phone, 21.12.2026) and stayed there. Now every
-+// address after the first is http, so a move to the next address changes the host, not the
-+// price of the test. The first is the app's own setting (http by default), kept as chosen. TLS
-+// through the channel is not tested by this: the channel carries TLS of the apps all day.
++// traffic (264-310 ms against 117-146 ms on the phone, 21.12.2026) and stayed there. Now the
++// addresses the monitor starts with are all http, so a move to the next one changes the host, not
++// the price of the test. TLS through the channel is not tested by this: the channel carries TLS
++// of the apps all day.
 +var pixellnetFallbackTestURLs = []string{
 +	"http://captive.apple.com/generate_204",
 +	"http://cp.cloudflare.com/",
 +	"http://connectivitycheck.gstatic.com/generate_204",
 +}
 +
-+// pixellnetTestURLs is the monitor's list of test addresses: first (the app's setting), then the
-+// http fallbacks, none twice.
-+func pixellnetTestURLs(first string) []string {
++// pixellnetTestURLs is the monitor's list of test addresses, none twice: the http ones first, the
++// app's setting (http by default) the first of them, then the http fallbacks; an https setting
++// (the settings page offers some, and a subscription may send one) goes after them, so it is
++// tested by only when no http address answers anywhere, not on every round and not by the
++// button. T-038 review: it used to stay first as chosen, and the button read the price of a TLS
++// handshake again.
++func pixellnetTestURLs(setting string) []string {
 +	key := func(address string) string { return strings.ToLower(strings.TrimRight(address, "/")) }
-+	urls := make([]string, 0, 1+len(pixellnetFallbackTestURLs))
++	isHTTPS := func(address string) bool { return strings.HasPrefix(strings.ToLower(address), "https://") }
++	var plain, secure []string
 +	seen := make(map[string]bool, 1+len(pixellnetFallbackTestURLs))
-+	for _, address := range append([]string{first}, pixellnetFallbackTestURLs...) {
++	for _, address := range append([]string{setting}, pixellnetFallbackTestURLs...) {
 +		if address == "" || seen[key(address)] {
 +			continue
 +		}
 +		seen[key(address)] = true
-+		urls = append(urls, address)
++		if isHTTPS(address) {
++			secure = append(secure, address)
++		} else {
++			plain = append(plain, address)
++		}
 +	}
-+	return urls
++	return append(plain, secure...)
 +}
 +
 +// pixellnetTestHostsStrategy is the strategy of the DNS rule for the hosts of the channel tests.
@@ -1803,10 +1812,10 @@ index 0000000..47619a4
 +}
 diff --git a/v2/config/pixellnettest/test_urls_test.go b/v2/config/pixellnettest/test_urls_test.go
 new file mode 100644
-index 0000000..8f21f3a
+index 0000000..6603d62
 --- /dev/null
 +++ b/v2/config/pixellnettest/test_urls_test.go
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,143 @@
 +package pixellnettest
 +
 +// PIXELLNET T-038 (M1): the channel monitor tests by http addresses only.
@@ -1854,15 +1863,39 @@ index 0000000..8f21f3a
 +	}
 +}
 +
-+// What the user chose in the settings stays first as chosen (https included); the fallbacks that
-+// move the monitor after a failed round are http all the same.
-+func TestURLsKeepTheUsersChoiceFirst(t *testing.T) {
-+	urls := monitorURLs(t, "https://203.0.113.9/generate_204")
-+	require.Equal(t, "https://203.0.113.9/generate_204", urls[0])
++// An https setting (the settings page offers some; a subscription may send one) goes after the
++// http addresses: the monitor starts with http, so the button never reads the price of a TLS
++// handshake because of it. The setting stays in the list, as the last one tried.
++func TestURLsAnHTTPSSettingGoesAfterTheHTTPOnes(t *testing.T) {
++	const https = "https://203.0.113.9/generate_204"
++	urls := monitorURLs(t, https)
++	require.Equal(t, []string{
++		"http://captive.apple.com/generate_204",
++		"http://cp.cloudflare.com/",
++		"http://connectivitycheck.gstatic.com/generate_204",
++		https,
++	}, urls)
++	require.True(t, strings.HasPrefix(urls[0], "http://"), "the first address is the one the button measures by")
++}
++
++// An http setting is still the first of them, as the app sends it.
++func TestURLsAnHTTPSettingStaysFirst(t *testing.T) {
++	urls := monitorURLs(t, "http://203.0.113.9/hotspot-detect.html")
++	require.Equal(t, "http://203.0.113.9/hotspot-detect.html", urls[0])
 +	require.Len(t, urls, 4)
-+	for _, address := range urls[1:] {
-+		require.True(t, strings.HasPrefix(address, "http://"), "%s: a fallback must be http", address)
++}
++
++// The https setting that is also a fallback's host over http does not duplicate it, and is not lost.
++func TestURLsAnHTTPSSettingIsNotDuplicated(t *testing.T) {
++	urls := monitorURLs(t, "https://cp.cloudflare.com")
++	seen := map[string]int{}
++	for _, address := range urls {
++		seen[strings.ToLower(strings.TrimRight(address, "/"))]++
 +	}
++	for address, count := range seen {
++		require.Equal(t, 1, count, "%s is in the list twice: %v", address, urls)
++	}
++	require.Equal(t, "https://cp.cloudflare.com", urls[len(urls)-1], "the https setting is the last")
 +}
 +
 +// The setting is one of the fallbacks: it is not tested twice (a stage per address, and a stage
