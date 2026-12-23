@@ -3659,3 +3659,454 @@ index 6d5035ea8..98e6ad533 100644
  func (m *OutboundMonitoring) runStage(cycleID uint64, tags []string) []testOutcome {
  	resultCh := make(chan testOutcome, len(tags))
  
+diff --git a/hiddify-sing-box/route/h_power_resume_test.go b/hiddify-sing-box/route/h_power_resume_test.go
+new file mode 100644
+index 000000000..a08cda2ef
+--- /dev/null
++++ b/hiddify-sing-box/route/h_power_resume_test.go
+@@ -0,0 +1,119 @@
++package route
++
++import (
++	"context"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/log"
++	tun "github.com/sagernet/sing-tun"
++	"github.com/sagernet/sing/common/winpowrprof"
++	"github.com/sagernet/sing/service"
++	"github.com/sagernet/sing/service/pause"
++
++	"github.com/stretchr/testify/require"
++)
++
++// PIXELLNET T-038: after the system wakes up from sleep the default interface is looked for
++// again. Wi-Fi comes back seconds after the wake-up, and a look that was made before it left the
++// core with no interface for hours.
++
++// recheckingMonitor is an interface monitor that counts the looks it was asked for.
++type recheckingMonitor struct {
++	tun.DefaultInterfaceMonitor
++	rechecks atomic.Int32
++}
++
++func (m *recheckingMonitor) RecheckNow() { m.rechecks.Add(1) }
++
++// plainMonitor is one that cannot be asked (the platform's own on Android).
++type plainMonitor struct {
++	tun.DefaultInterfaceMonitor
++}
++
++type countingOutbounds struct {
++	adapter.OutboundManager
++	resets atomic.Int32
++}
++
++func (o *countingOutbounds) Outbounds() []adapter.Outbound {
++	o.resets.Add(1)
++	return nil
++}
++
++type noEndpoints struct{ adapter.EndpointManager }
++
++func (noEndpoints) Endpoints() []adapter.Endpoint { return nil }
++
++type noInbounds struct{ adapter.InboundManager }
++
++func (noInbounds) Inbounds() []adapter.Inbound { return nil }
++
++func powerRig(t *testing.T, monitor tun.DefaultInterfaceMonitor) (*NetworkManager, *countingOutbounds) {
++	t.Helper()
++	ctx, cancel := context.WithCancel(context.Background())
++	t.Cleanup(cancel)
++	ctx = service.ContextWithDefaultRegistry(ctx)
++	ctx = pause.WithDefaultManager(ctx)
++	outbounds := &countingOutbounds{}
++	return &NetworkManager{
++		ctx:              ctx,
++		startedCtx:       ctx,
++		logger:           log.NewNOPFactory().NewLogger("network"),
++		pauseManager:     service.FromContext[pause.Manager](ctx),
++		endpoint:         noEndpoints{},
++		inbound:          noInbounds{},
++		outbound:         outbounds,
++		interfaceMonitor: monitor,
++	}, outbounds
++}
++
++func TestH_ResumeFromSleepRechecksTheDefaultInterface(t *testing.T) {
++	monitor := &recheckingMonitor{}
++	manager, outbounds := powerRig(t, monitor)
++
++	manager.notifyWindowsPowerEvent(winpowrprof.EVENT_SUSPEND)
++	require.True(t, manager.pauseManager.IsDevicePaused())
++	require.EqualValues(t, 0, monitor.rechecks.Load(), "no look while falling asleep")
++
++	manager.notifyWindowsPowerEvent(winpowrprof.EVENT_RESUME_AUTOMATIC)
++	require.False(t, manager.pauseManager.IsDevicePaused())
++	require.EqualValues(t, 1, monitor.rechecks.Load(), "the default interface is looked for again after the wake-up")
++	// the connections are reset as before (the suspend reset and the wake-up one)
++	require.Eventually(t, func() bool { return outbounds.resets.Load() >= 2 }, 3*time.Second, 10*time.Millisecond)
++}
++
++func TestH_ResumeByTheUserRechecksOnlyAfterASleep(t *testing.T) {
++	monitor := &recheckingMonitor{}
++	manager, _ := powerRig(t, monitor)
++
++	manager.notifyWindowsPowerEvent(winpowrprof.EVENT_RESUME)
++	require.EqualValues(t, 0, monitor.rechecks.Load(), "the user's input on a device that did not sleep: nothing changed")
++
++	manager.notifyWindowsPowerEvent(winpowrprof.EVENT_SUSPEND)
++	manager.notifyWindowsPowerEvent(winpowrprof.EVENT_RESUME)
++	require.EqualValues(t, 1, monitor.rechecks.Load())
++}
++
++// A monitor that cannot be asked, or no monitor at all, is no reason to fail.
++func TestH_ResumeFromSleepWithAMonitorThatCannotBeAsked(t *testing.T) {
++	for name, monitor := range map[string]tun.DefaultInterfaceMonitor{"platform's": &plainMonitor{}, "none": nil} {
++		t.Run(name, func(t *testing.T) {
++			manager, outbounds := powerRig(t, monitor)
++			manager.notifyWindowsPowerEvent(winpowrprof.EVENT_SUSPEND)
++			manager.notifyWindowsPowerEvent(winpowrprof.EVENT_RESUME_AUTOMATIC)
++			require.Eventually(t, func() bool { return outbounds.resets.Load() >= 2 }, 3*time.Second, 10*time.Millisecond)
++		})
++	}
++}
++
++// The monitor sing-tun makes on this platform can be asked: that is what the wake-up relies on
++// (the method is added to the monitor of the sing-tun in replace/ by the patch of the app).
++func TestH_TheSystemInterfaceMonitorCanBeAskedToLookAgain(t *testing.T) {
++	monitor, err := tun.NewDefaultInterfaceMonitor(nil, log.NewNOPFactory().NewLogger("monitor"), tun.DefaultInterfaceMonitorOptions{})
++	require.NoError(t, err)
++	_, canBeAsked := monitor.(interface{ RecheckNow() })
++	require.True(t, canBeAsked, "sing-tun's default interface monitor has no RecheckNow")
++}
+diff --git a/hiddify-sing-box/route/network.go b/hiddify-sing-box/route/network.go
+index 3ed78c899..dd77dadbe 100644
+--- a/hiddify-sing-box/route/network.go
++++ b/hiddify-sing-box/route/network.go
+@@ -623,6 +623,7 @@ func (r *NetworkManager) notifyWindowsPowerEvent(event int) {
+ 		fallthrough
+ 	case winpowrprof.EVENT_RESUME_AUTOMATIC:
+ 		r.pauseManager.DeviceWake()
++		r.recheckDefaultInterface()
+ 		updateContext, updateCancel := context.WithCancel(r.startedCtx)
+ 		r.powerUpdateAccess.Lock()
+ 		previousCancel := r.powerUpdateCancel
+@@ -643,6 +644,17 @@ func (r *NetworkManager) notifyWindowsPowerEvent(event int) {
+ 	}
+ }
+ 
++// recheckDefaultInterface has the interface monitor look for the default interface again, as a
++// system that woke up from sleep may have another network (or none yet, while the adapter
++// reconnects) without having told: PIXELLNET T-038, 21.12.2026, a sleep of 15 s on Windows left
++// the core with no default interface for hours. A monitor that cannot (the platform's own, on
++// Android) is left to its platform's notices.
++func (r *NetworkManager) recheckDefaultInterface() {
++	if rechecker, isRechecker := r.interfaceMonitor.(interface{ RecheckNow() }); isRechecker {
++		rechecker.RecheckNow()
++	}
++}
++
+ func (r *NetworkManager) cancelPowerUpdate() {
+ 	r.powerUpdateAccess.Lock()
+ 	previousCancel := r.powerUpdateCancel
+diff --git a/hiddify-sing-box/replace/sing-tun/h_monitor_no_route_test.go b/hiddify-sing-box/replace/sing-tun/h_monitor_no_route_test.go
+new file mode 100644
+index 0000000..94f3aad
+--- /dev/null
++++ b/hiddify-sing-box/replace/sing-tun/h_monitor_no_route_test.go
+@@ -0,0 +1,184 @@
++//go:build linux || windows || darwin
++
++package tun
++
++import (
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing/common/control"
++	"github.com/sagernet/sing/common/logger"
++
++	"github.com/stretchr/testify/require"
++)
++
++// PIXELLNET (T-038): a check that finds no default route looks again by itself.
++
++type updateOnlyFinder struct {
++	control.InterfaceFinder
++}
++
++func (updateOnlyFinder) Update() error { return nil }
++
++// routeScript is a fake platform check: the answers it gives one after another, then the last one.
++type routeScript struct {
++	access  sync.Mutex
++	answers []error
++	calls   []time.Time
++}
++
++func (s *routeScript) check() error {
++	s.access.Lock()
++	defer s.access.Unlock()
++	s.calls = append(s.calls, time.Now())
++	index := min(len(s.calls)-1, len(s.answers)-1)
++	return s.answers[index]
++}
++
++func (s *routeScript) count() int {
++	s.access.Lock()
++	defer s.access.Unlock()
++	return len(s.calls)
++}
++
++func (s *routeScript) callTimes() []time.Time {
++	s.access.Lock()
++	defer s.access.Unlock()
++	return append([]time.Time(nil), s.calls...)
++}
++
++func scriptedMonitor(t *testing.T, answers ...error) (*defaultInterfaceMonitor, *routeScript, *atomic.Int32) {
++	t.Helper()
++	script := &routeScript{answers: answers}
++	monitor := &defaultInterfaceMonitor{
++		interfaceFinder: updateOnlyFinder{},
++		logger:          logger.NOP(),
++		checkHook:       script.check,
++	}
++	emitted := &atomic.Int32{}
++	monitor.RegisterCallback(func(defaultInterface *control.Interface, flags int) {
++		if defaultInterface == nil {
++			emitted.Add(1)
++		}
++	})
++	t.Cleanup(func() { monitor.Close() })
++	return monitor, script, emitted
++}
++
++// shortRetryDelays makes the pauses milliseconds for the test and puts them back after it.
++func shortRetryDelays(t *testing.T, delays ...time.Duration) {
++	t.Helper()
++	previous := noRouteRetryDelays
++	noRouteRetryDelays = delays
++	t.Cleanup(func() { noRouteRetryDelays = previous })
++}
++
++func TestNoRouteDelaysAreTheSpecified(t *testing.T) {
++	require.Equal(t,
++		[]time.Duration{time.Second, 2 * time.Second, 5 * time.Second, 10 * time.Second, 30 * time.Second},
++		noRouteRetryDelays, "1, 2, 5, 10 s, then every 30 s while there is no route")
++}
++
++// The route is missing at the first look and comes back later: no event from the system is
++// needed to find it, and the interface is told missing once, not at every look.
++func TestNoRouteIsLookedForAgainUntilFound(t *testing.T) {
++	shortRetryDelays(t, 10*time.Millisecond, 20*time.Millisecond)
++	monitor, script, emitted := scriptedMonitor(t, ErrNoRoute, ErrNoRoute, ErrNoRoute, nil)
++
++	monitor.postCheckUpdate()
++
++	require.Eventually(t, func() bool { return script.count() >= 4 }, 2*time.Second, 5*time.Millisecond, "no new look after a check without a route")
++	require.Eventually(t, func() bool { return !monitor.noRoute.Load() }, time.Second, 5*time.Millisecond)
++	require.EqualValues(t, 1, emitted.Load(), "the missing interface is told once")
++
++	time.Sleep(100 * time.Millisecond)
++	require.Equal(t, 4, script.count(), "the looks stop when the route is found")
++}
++
++// The pauses grow with each look and stay at the last one for as long as the route is missing.
++func TestNoRoutePausesGrowAndStayAtTheLast(t *testing.T) {
++	shortRetryDelays(t, 20*time.Millisecond, 40*time.Millisecond, 80*time.Millisecond)
++	monitor, script, _ := scriptedMonitor(t, ErrNoRoute)
++
++	monitor.postCheckUpdate()
++
++	require.Eventually(t, func() bool { return script.count() >= 6 }, 5*time.Second, 5*time.Millisecond)
++	calls := script.callTimes()
++	gap := func(i int) time.Duration { return calls[i].Sub(calls[i-1]) }
++	require.GreaterOrEqual(t, gap(1), 20*time.Millisecond)
++	require.GreaterOrEqual(t, gap(2), 40*time.Millisecond)
++	require.GreaterOrEqual(t, gap(3), 80*time.Millisecond)
++	require.GreaterOrEqual(t, gap(4), 80*time.Millisecond, "the last pause repeats")
++	require.GreaterOrEqual(t, gap(5), 80*time.Millisecond, "the last pause repeats")
++	require.Less(t, gap(5), time.Second, "the pause does not grow past the last one")
++}
++
++// A route that goes missing again after being found starts the pauses over from the shortest.
++func TestNoRoutePausesStartOverAfterTheRouteWasFound(t *testing.T) {
++	shortRetryDelays(t, 10*time.Millisecond, 500*time.Millisecond)
++	monitor, script, emitted := scriptedMonitor(t, ErrNoRoute, nil, ErrNoRoute, nil)
++
++	monitor.postCheckUpdate()
++	require.Eventually(t, func() bool { return script.count() >= 2 }, 2*time.Second, 5*time.Millisecond)
++	require.Eventually(t, func() bool { return !monitor.noRoute.Load() }, time.Second, 5*time.Millisecond)
++
++	monitor.postCheckUpdate() // the route is gone again
++	require.Eventually(t, func() bool { return script.count() >= 4 }, 400*time.Millisecond, 5*time.Millisecond,
++		"the second outage waited the first pause, not the grown one")
++	require.EqualValues(t, 2, emitted.Load(), "each outage is told once")
++}
++
++// A failure that is not "no route" keeps its own repeat (the 1 s one of the events) and starts no
++// looks of the new kind.
++func TestOtherErrorsStartNoRouteLooks(t *testing.T) {
++	shortRetryDelays(t, 10*time.Millisecond)
++	monitor, script, _ := scriptedMonitor(t, errTestOther)
++
++	monitor.postCheckUpdate()
++
++	time.Sleep(150 * time.Millisecond)
++	require.Equal(t, 1, script.count(), "another error is not a missing route")
++	monitor.retryAccess.Lock()
++	timer := monitor.noRouteTimer
++	monitor.retryAccess.Unlock()
++	require.Nil(t, timer)
++}
++
++// After the monitor is closed no look is scheduled.
++func TestNoRouteLooksStopOnClose(t *testing.T) {
++	shortRetryDelays(t, 10*time.Millisecond)
++	monitor, script, _ := scriptedMonitor(t, ErrNoRoute)
++
++	monitor.postCheckUpdate()
++	require.Eventually(t, func() bool { return script.count() >= 3 }, 2*time.Second, 5*time.Millisecond)
++	require.NoError(t, monitor.Close())
++	time.Sleep(50 * time.Millisecond) // a look already running ends
++	settled := script.count()
++	time.Sleep(150 * time.Millisecond)
++	require.Equal(t, settled, script.count(), "looks go on after Close")
++}
++
++// RecheckNow (after a wake-up from sleep) looks again within the event pause, and while the route
++// is still missing the pauses begin from the shortest, not from where they had grown to.
++func TestRecheckNowLooksSoonAndRestartsThePauses(t *testing.T) {
++	shortRetryDelays(t, 10*time.Millisecond, 10*time.Second)
++	monitor, script, _ := scriptedMonitor(t, ErrNoRoute)
++
++	monitor.postCheckUpdate() // look 1; the next one in 10 ms, then the pause has grown to 10 s
++	require.Eventually(t, func() bool { return script.count() >= 2 }, 2*time.Second, 5*time.Millisecond)
++	before := script.count()
++	monitor.RecheckNow()
++
++	// the look after the event pause, and the one after the shortest pause: with the pauses not
++	// started over the second would be 10 s away
++	require.Eventually(t, func() bool { return script.count() >= before+2 }, 3*time.Second, 10*time.Millisecond,
++		"RecheckNow did not look again within the event pause, or the pauses did not start over")
++}
++
++type testError string
++
++func (e testError) Error() string { return string(e) }
++
++const errTestOther = testError("other failure")
+diff --git a/hiddify-sing-box/replace/sing-tun/monitor_shared.go b/hiddify-sing-box/replace/sing-tun/monitor_shared.go
+index 64add82..855e2a6 100644
+--- a/hiddify-sing-box/replace/sing-tun/monitor_shared.go
++++ b/hiddify-sing-box/replace/sing-tun/monitor_shared.go
+@@ -49,6 +49,11 @@ type defaultInterfaceMonitor struct {
+ 	logger                logger.Logger
+ 	checkAccess           sync.Mutex
+ 	checkUpdateTimer      *time.Timer
++	retryAccess           sync.Mutex  // guards the four fields below
++	noRouteTimer          *time.Timer // the next look for a default route, while there is none
++	noRouteRetries        int         // how many times it was looked for since the route went missing
++	closed                bool
++	checkHook             func() error // a test replaces the platform's check
+ 	element               *list.Element[NetworkUpdateCallback]
+ 	access                sync.Mutex
+ 	callbacks             list.List[DefaultInterfaceUpdateCallback]
+@@ -90,22 +95,88 @@ func (m *defaultInterfaceMonitor) postCheckUpdate() {
+ 		m.delayCheckUpdate()
+ 		return
+ 	}
+-	err = m.checkUpdate()
++	err = m.platformCheckUpdate()
+ 	if errors.Is(err, ErrNoRoute) {
+ 		if !m.noRoute.Load() {
+ 			m.noRoute.Store(true)
+ 			m.defaultInterface.Store(nil)
+ 			m.emit(nil, 0)
+ 		}
++		m.retryNoRoute()
+ 	} else if err != nil {
+ 		m.logger.Error("check interface: ", err)
+ 		m.delayCheckUpdate()
+ 	} else {
+ 		m.noRoute.Store(false)
++		if retries := m.stopNoRouteRetry(); retries > 0 {
++			m.logger.Info("default route found again after ", retries, " checks")
++		}
++	}
++}
++
++// PIXELLNET (T-038): no default route used to be looked for again until the system sent another
++// network event. The check that ran as Wi-Fi was coming back (after a sleep, or a blink of the
++// adapter) found no route, the default interface stayed nil, and every connection of the core
++// failed with "no route to internet" for hours, since no event came to look again. Now a check
++// that finds no route schedules the next one by itself, with a growing pause.
++
++// noRouteRetryDelays are the pauses between looks for the default route while there is none: the
++// last one repeats for as long as the route is missing. A look is a read of the routing table.
++var noRouteRetryDelays = []time.Duration{time.Second, 2 * time.Second, 5 * time.Second, 10 * time.Second, 30 * time.Second}
++
++func (m *defaultInterfaceMonitor) platformCheckUpdate() error {
++	if m.checkHook != nil {
++		return m.checkHook()
++	}
++	return m.checkUpdate()
++}
++
++// retryNoRoute schedules the next look for the default route after one that found none.
++func (m *defaultInterfaceMonitor) retryNoRoute() {
++	m.retryAccess.Lock()
++	defer m.retryAccess.Unlock()
++	if m.closed {
++		return
++	}
++	delay := noRouteRetryDelays[min(m.noRouteRetries, len(noRouteRetryDelays)-1)]
++	m.noRouteRetries++
++	m.logger.Debug("no default route, looking again in ", delay)
++	if m.noRouteTimer == nil {
++		m.noRouteTimer = time.AfterFunc(delay, m.postCheckUpdate)
++	} else {
++		m.noRouteTimer.Reset(delay)
+ 	}
+ }
+ 
++// stopNoRouteRetry cancels the looks that were scheduled and returns how many had been made.
++func (m *defaultInterfaceMonitor) stopNoRouteRetry() int {
++	m.retryAccess.Lock()
++	defer m.retryAccess.Unlock()
++	retries := m.noRouteRetries
++	m.noRouteRetries = 0
++	if m.noRouteTimer != nil {
++		m.noRouteTimer.Stop()
++	}
++	return retries
++}
++
++// RecheckNow looks for the default interface again soon, whatever the system has told: the
++// caller knows the network may have changed without telling (the system woke up from sleep).
++// While there is no route the pauses between looks start over from the shortest.
++func (m *defaultInterfaceMonitor) RecheckNow() {
++	m.retryAccess.Lock()
++	m.noRouteRetries = 0
++	m.retryAccess.Unlock()
++	m.delayCheckUpdate()
++}
++
+ func (m *defaultInterfaceMonitor) Close() error {
++	m.retryAccess.Lock()
++	m.closed = true
++	if m.noRouteTimer != nil {
++		m.noRouteTimer.Stop()
++	}
++	m.retryAccess.Unlock()
+ 	if m.element != nil {
+ 		m.networkMonitor.UnregisterCallback(m.element)
+ 	}
