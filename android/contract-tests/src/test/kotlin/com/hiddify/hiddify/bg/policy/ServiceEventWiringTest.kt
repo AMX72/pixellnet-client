@@ -162,9 +162,20 @@ class ServiceEventWiringTest {
     }
 
     @Test
-    fun `records are written from the service and the window only, nowhere else`() {
+    fun `records are written from the service, the window and the network monitor only, nowhere else`() {
         val files = allKotlin().filter { Regex("""ServiceEventLog\.record\(""").containsMatchIn(codeOf(it)) }.map { rel(it) }.toSet()
-        assertEquals(setOf("bg/BoxService.kt", "MainActivity.kt"), files)
+        // T-038, A1/A3: монитор сети пишет `net_unseen` и `net_recovered` (источник `network`) — только при неудаче и при восстановлении (в т.ч. why=adopted)
+        assertEquals(setOf("bg/BoxService.kt", "MainActivity.kt", "bg/DefaultNetworkMonitor.kt"), files)
+        // в мониторе — только эти два вида записи и только с источником network
+        val calls = Regex("""ServiceEventLog\.record\(([^\n]*)\)""").findAll(Src.code("bg/DefaultNetworkMonitor.kt")).map { it.groupValues[1].trim() }.toList()
+        assertEquals(
+            listOf(
+                "ServiceEventRules.netUnseen(lastWhy), ServiceSource.NETWORK",
+                "ServiceEventRules.netRecovered(byTimer), ServiceSource.NETWORK",
+                "ServiceEventRules.NET_ADOPTED, ServiceSource.NETWORK",
+            ),
+            calls,
+        )
     }
 
     // ------------------------------------------------------------ склейка: logcat, файл, окно диагностики

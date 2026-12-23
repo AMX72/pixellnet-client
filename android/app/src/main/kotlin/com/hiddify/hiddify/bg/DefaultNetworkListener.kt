@@ -7,8 +7,11 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
 import android.os.Handler
-import android.os.Looper
+import android.os.HandlerThread
+import android.os.SystemClock
+import android.util.Log
 import com.hiddify.hiddify.Application
+import com.hiddify.hiddify.bg.policy.NetworkTracker
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
@@ -20,6 +23,8 @@ import java.net.UnknownHostException
 
 
 object DefaultNetworkListener {
+    private const val TAG = "A/NetListener"
+
     private sealed class NetworkMessage {
         class Start(val key: Any, val listener: (Network?) -> Unit) : NetworkMessage()
 
@@ -34,64 +39,28 @@ object DefaultNetworkListener {
         class Update(val network: Network) : NetworkMessage()
 
         class Lost(val network: Network) : NetworkMessage()
+
+        /** T-038 (ревью): сторож взял сеть у системы — актор должен её знать (см. [adopt]). */
+        class Adopt(val network: Network) : NetworkMessage() {
+            val response = CompletableDeferred<Boolean>()
+        }
     }
 
+    // T-038 (ревью): переходы актора вынесены в bg/policy/NetworkTracker.kt (чистый Kotlin, их гоняют тесты); здесь только
+    // очередь сообщений и ответ ждущим. Поведение прежнее, плюс сообщение Adopt.
     @OptIn(DelicateCoroutinesApi::class, ObsoleteCoroutinesApi::class)
     private val networkActor =
         GlobalScope.actor<NetworkMessage>(Dispatchers.Unconfined) {
-            val listeners = mutableMapOf<Any, (Network?) -> Unit>()
-            var network: Network? = null
-            val pendingRequests = arrayListOf<NetworkMessage.Get>()
+            val tracker = NetworkTracker<Network>(register = { register() }, unregister = { unregister() })
             for (message in channel) {
                 when (message) {
-                    is NetworkMessage.Start -> {
-                        if (listeners.isEmpty()) register()
-                        listeners[message.key] = message.listener
-                        if (network != null) message.listener(network)
-                    }
-
-                    is NetworkMessage.Get -> {
-                        check(listeners.isNotEmpty()) { "Getting network without any listeners is not supported" }
-                        if (network == null) {
-                            pendingRequests += message
-                        } else {
-                            message.response.complete(
-                                network,
-                            )
-                        }
-                    }
-
-                    is NetworkMessage.Stop ->
-                        if (listeners.isNotEmpty() &&
-                            // was not empty
-                            listeners.remove(message.key) != null &&
-                            listeners.isEmpty()
-                        ) {
-                            network = null
-                            unregister()
-                        }
-
-                    is NetworkMessage.Put -> {
-                        network = message.network
-                        pendingRequests.forEach { it.response.complete(message.network) }
-                        pendingRequests.clear()
-                        listeners.values.forEach { it(network) }
-                    }
-
-                    is NetworkMessage.Update ->
-                        if (network == message.network) {
-                            listeners.values.forEach {
-                                it(
-                                    network,
-                                )
-                            }
-                        }
-
-                    is NetworkMessage.Lost ->
-                        if (network == message.network) {
-                            network = null
-                            listeners.values.forEach { it(null) }
-                        }
+                    is NetworkMessage.Start -> tracker.start(message.key, message.listener)
+                    is NetworkMessage.Get -> tracker.get { message.response.complete(it) }
+                    is NetworkMessage.Stop -> tracker.stop(message.key)
+                    is NetworkMessage.Put -> tracker.put(message.network)
+                    is NetworkMessage.Update -> tracker.update(message.network)
+                    is NetworkMessage.Lost -> tracker.lost(message.network)
+                    is NetworkMessage.Adopt -> message.response.complete(tracker.adopt(message.network))
                 }
             }
         }
@@ -116,7 +85,59 @@ object DefaultNetworkListener {
 
     suspend fun stop(key: Any) = networkActor.send(NetworkMessage.Stop(key))
 
-    // NB: this runs in ConnectivityThread, and this behavior cannot be changed until API 26
+    /**
+     * T-038 (ревью): сообщить актору сеть, которую сторож монитора взял у системы, пока колбэк `onAvailable` не пришёл.
+     * Без этого актор о ней не знает, и позднейший `onLost` по этой сети отбрасывается (`NetworkTracker.lost` действует только
+     * на известную сеть) — ядру «сети нет» не уходит. Слушателей это не будит: ядру о сети сообщает сам сторож.
+     *
+     * Зовётся не из корутины (поток колбэков сети), поэтому через `runBlocking`, как и сами колбэки.
+     *
+     * @return `true` — актор принял сеть; `false` — монитор остановлен или актор уже узнал сеть сам (настоящему колбэку верим).
+     */
+    fun adopt(network: Network): Boolean = runBlocking {
+        val message = NetworkMessage.Adopt(network)
+        networkActor.send(message)
+        message.response.await()
+    }
+
+    /**
+     * T-038, A1: отложенная задача на том же потоке, что и колбэки сети (повтор и сетевые события не обгоняют друг друга).
+     * Задача одна на [token]: прежнюю с тем же токеном этот вызов снимает. Исключение из [task] не должно убить процесс.
+     */
+    fun postDelayed(token: Any, delayMs: Long, task: () -> Unit) {
+        callbackHandler.removeCallbacksAndMessages(token)
+        callbackHandler.postAtTime(
+            {
+                try {
+                    task()
+                } catch (e: Exception) {
+                    Log.w(TAG, "delayed network task failed: ${e.javaClass.simpleName}")
+                }
+            },
+            token,
+            SystemClock.uptimeMillis() + delayMs,
+        )
+    }
+
+    fun cancelDelayed(token: Any) = callbackHandler.removeCallbacksAndMessages(token)
+
+    /**
+     * T-038, A3: выполнить [task] сейчас, но на потоке колбэков сети: сигнал «экран включился» и «Doze кончился» приходит на
+     * главном потоке, а круг спит и зовёт ядро — ему не место на главном. Порядок с сетевыми событиями сохраняется.
+     */
+    fun post(task: () -> Unit) {
+        callbackHandler.post {
+            try {
+                task()
+            } catch (e: Exception) {
+                Log.w(TAG, "network task failed: ${e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    // NB: this runs on callbackHandler's thread (`network-callback`), or in ConnectivityThread below API 26 where no handler
+    // can be passed. The actor is unconfined, so its listeners run here too: they probe the new interface with retries and
+    // must never reach the main thread.
     private object Callback : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) = runBlocking {
             networkActor.send(
@@ -150,7 +171,12 @@ object DefaultNetworkListener {
                 removeCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
             }
         }.build()
-    private val mainHandler = Handler(Looper.getMainLooper())
+    // T-038, A2 (как upstream SFA c169fcc5): колбэки сети — на своём потоке, а не на главном. Актор `Unconfined` исполняет
+    // слушателей на этом же потоке, а они спят до 10 × 100 мс, пока интерфейс новой сети не станет виден, и зовут ядро.
+    // На главном потоке (так было в 0.1.109) это держало окно и службу; отложенный повтор монитора идёт на том же потоке.
+    private val callbackHandler by lazy {
+        Handler(HandlerThread("network-callback").apply { start() }.looper)
+    }
 
     /**
      * Unfortunately registerDefaultNetworkCallback is going to return VPN interface since Android P DP1:
@@ -170,20 +196,20 @@ object DefaultNetworkListener {
                     Application.connectivity.registerBestMatchingNetworkCallback(
                         request,
                         Callback,
-                        mainHandler,
+                        callbackHandler,
                     )
                 }
 
             in 28 until 31 ->
                 @TargetApi(28)
                 { // we want REQUEST here instead of LISTEN
-                    Application.connectivity.requestNetwork(request, Callback, mainHandler)
+                    Application.connectivity.requestNetwork(request, Callback, callbackHandler)
                 }
 
             in 26 until 28 ->
                 @TargetApi(26)
                 {
-                    Application.connectivity.registerDefaultNetworkCallback(Callback, mainHandler)
+                    Application.connectivity.registerDefaultNetworkCallback(Callback, callbackHandler)
                 }
 
             in 24 until 26 ->
