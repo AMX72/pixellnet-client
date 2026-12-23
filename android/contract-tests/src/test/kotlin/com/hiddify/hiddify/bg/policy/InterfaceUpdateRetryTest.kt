@@ -154,7 +154,7 @@ class InterfaceUpdateRetryTest {
             listOf(
                 "recheck.afterEvent(checkDefaultInterfaceUpdate(it))",
                 "recheck.afterEvent(checkDefaultInterfaceUpdate(defaultNetwork))",
-                "return checkDefaultInterfaceUpdate(network)",
+                "val report = checkDefaultInterfaceUpdate(network)",
                 "private fun checkDefaultInterfaceUpdate(newNetwork: Network?): NetReport {",
             ),
             lines,

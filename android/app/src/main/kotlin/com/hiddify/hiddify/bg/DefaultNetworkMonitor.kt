@@ -6,6 +6,7 @@ import android.os.Build
 import android.util.Log
 import com.hiddify.hiddify.Application
 import com.hiddify.core.libbox.InterfaceUpdateListener
+import com.hiddify.hiddify.bg.policy.AdoptionConfirm
 import com.hiddify.hiddify.bg.policy.InterfaceRef
 import com.hiddify.hiddify.bg.policy.InterfaceUpdateRetry
 import com.hiddify.hiddify.bg.policy.NetReport
@@ -30,6 +31,9 @@ object DefaultNetworkMonitor {
     // T-038 (ревью): ядро ставит и снимает слушателя со своего потока (Go), читают поток сети и поток колбэков
     @Volatile
     private var listener: InterfaceUpdateListener? = null
+
+    /** T-038 (ревью): сеть системы берём со второго взгляда (см. [reportCurrent]). */
+    private val adoption = AdoptionConfirm<Network>()
 
     /** T-038, A1: токен единственной отложенной задачи повтора (см. [recheck]). */
     private val recheckToken = Any()
@@ -70,6 +74,7 @@ object DefaultNetworkMonitor {
         DefaultNetworkListener.start(this) {
             // T-027, 7б: счётчик сетевых событий для прибора cpu-trace.log (bg/CpuTraceRunner.kt)
             TraceCounters.netEvents.incrementAndGet()
+            adoption.clear()
             defaultNetwork = it
             recheck.afterEvent(checkDefaultInterfaceUpdate(it))
         }
@@ -85,6 +90,7 @@ object DefaultNetworkMonitor {
         // сети (колбэков больше нет и никто не поставит таймер заново), и только потом снимаем таймер и серию неудач. Раньше
         // таймер снимался до отписки: колбэк, пришедший между ними, ставил его снова.
         running = false
+        adoption.clear()
         DefaultNetworkListener.stop(this)
         recheck.reset()
     }
@@ -117,25 +123,40 @@ object DefaultNetworkMonitor {
 
     /**
      * T-038, A3: свежий круг по актуальной сети (повтор по таймеру, экран, Doze). Если монитор считает, что сети нет
-     * (`defaultNetwork == null`), а система держит живую сеть — колбэк `onAvailable` потерялся, берём сеть у системы.
-     * Ядру «сети нет» повторно НЕ шлём: каждое такое сообщение в ядре — пауза сети, запись в журнал и повторная проверка
+     * (`defaultNetwork == null`), а система держит ту же живую сеть и на втором взгляде подряд — колбэк `onAvailable`
+     * потерялся, берём сеть у системы (и сообщаем её актору слушателя). Ядру «сети нет» повторно НЕ шлём: каждое такое сообщение в ядре — пауза сети, запись в журнал и повторная проверка
      * каналов (пачка соединений к входу).
      */
     private fun reportCurrent(): NetReport {
         if (!running) return NetReport.Told // монитор остановлен: ни сеть брать, ни ядро звать
         var network = defaultNetwork
+        var adopted = false
         if (network == null) {
             if (listener == null) return NetReport.Told
-            network = systemDefaultNetwork() ?: return NetReport.Waiting
+            val system = systemDefaultNetwork()
+            // T-038 (ревью): берём только со ВТОРОГО взгляда. Колбэк мог просто запаздывать (обычная смена сети), и принять это
+            // за «потерян» нельзя; настоящий колбэк за это время запомненное сбросит (см. start()). См. AdoptionConfirm.
+            if (!adoption.seen(system)) return NetReport.Waiting
+            network = system ?: return NetReport.Waiting
             // T-038 (ревью): сеть должен знать и актор слушателя. Иначе позднейший onLost по ней им отбросится (он действует
             // только на известную сеть), и ядру «сети нет» не уйдёт. Не принял — актор уже получил настоящий колбэк (он сам
             // сообщит о сети и снимет наш таймер) либо монитор остановлен: ничего не берём.
             if (!DefaultNetworkListener.adopt(network)) return NetReport.Waiting
             defaultNetwork = network
-            Log.w(TAG, "the monitor had no default network, the system has one: adopted")
-            ServiceEventLog.record(ServiceEventRules.NET_ADOPTED, ServiceSource.NETWORK)
+            adopted = true
+        } else {
+            adoption.clear()
         }
-        return checkDefaultInterfaceUpdate(network)
+        val report = checkDefaultInterfaceUpdate(network)
+        // T-038 (ревью): в журнал — только когда ядро действительно узнало сеть; не узнало — запись сделает серия неудач
+        if (adopted && report == NetReport.Told) journalAdopted()
+        return report
+    }
+
+    /** Сторож взял сеть у системы и ядро её узнало: колбэк `onAvailable` потерялся (запись — прямое доказательство). */
+    private fun journalAdopted() {
+        Log.w(TAG, "the monitor had no default network, the system had one for two looks in a row: adopted, the core was told")
+        ServiceEventLog.record(ServiceEventRules.NET_ADOPTED, ServiceSource.NETWORK)
     }
 
     /** Сеть по умолчанию по версии системы, но не VPN (так в upstream SFA): свой туннель за «сеть» не считаем. */

@@ -61,6 +61,37 @@ class NetworkMonitorWiringTest {
         }
     }
 
+    // ------------------------------------------------------------ ревью, п. 4: «adopted» — со второго взгляда и после Told
+
+    @Test
+    fun `review 4 - the system network is taken at the second look only, a real callback and stop forget the candidate`() {
+        val current = monitor.substringAfter("private fun reportCurrent(): NetReport {").substringBefore("private fun systemDefaultNetwork()")
+        val seen = current.indexOf("if (!adoption.seen(system)) return NetReport.Waiting")
+        val adopt = current.indexOf("DefaultNetworkListener.adopt(network)")
+        assertTrue(seen in 0 until adopt, "второй взгляд — до передачи сети актору\n$current")
+        assertTrue(monitor.contains("private val adoption = AdoptionConfirm<Network>()"))
+        // настоящий колбэк и остановка сбрасывают кандидата; круг с известной сетью — тоже
+        assertTrue(monitor.substringAfter("suspend fun start() {").substringBefore("suspend fun stop()").contains("adoption.clear()"))
+        assertTrue(monitor.substringAfter("suspend fun stop() {").substringBefore("suspend fun require()").contains("adoption.clear()"))
+        assertTrue(current.contains("} else {\n            adoption.clear()"), current)
+        // start(): сброс — ДО записи сети из колбэка
+        val cb = monitor.substringAfter("suspend fun start() {").substringBefore("defaultNetwork = if")
+        assertTrue(cb.indexOf("adoption.clear()") in 0 until cb.indexOf("defaultNetwork = it"), cb)
+    }
+
+    @Test
+    fun `review 4 - the adopted record is written only after the core was told, in one place`() {
+        val current = monitor.substringAfter("private fun reportCurrent(): NetReport {").substringBefore("private fun systemDefaultNetwork()")
+        assertTrue(current.contains("val report = checkDefaultInterfaceUpdate(network)"), current)
+        assertTrue(current.contains("if (adopted && report == NetReport.Told) journalAdopted()"), current)
+        assertTrue(current.indexOf("val report = checkDefaultInterfaceUpdate(network)") < current.indexOf("journalAdopted()"))
+        assertEquals(2, Regex("""journalAdopted\(\)""").findAll(monitor).count(), "объявление и один вызов")
+        // запись NET_ADOPTED — только внутри journalAdopted
+        assertEquals(1, Regex("""ServiceEventRules\.NET_ADOPTED""").findAll(monitor).count())
+        val journal = monitor.substringAfter("private fun journalAdopted() {").substringBefore("private fun systemDefaultNetwork()")
+        assertTrue(journal.contains("ServiceEventLog.record(ServiceEventRules.NET_ADOPTED, ServiceSource.NETWORK)"), journal)
+    }
+
     // ------------------------------------------------------------ ревью, п. 2: остановка монитора
 
     @Test
@@ -128,8 +159,7 @@ class NetworkMonitorWiringTest {
         assertTrue(current.contains("val network = defaultNetwork") || current.contains("var network = defaultNetwork"), current)
         // чужую сеть берём только когда своей нет
         assertTrue(current.contains("if (network == null) {"), current)
-        assertTrue(current.contains("systemDefaultNetwork() ?: return NetReport.Waiting"), current)
-        assertTrue(current.contains("ServiceEventLog.record(ServiceEventRules.NET_ADOPTED, ServiceSource.NETWORK)"), current)
+        assertTrue(current.contains("val system = systemDefaultNetwork()"), current)
         // у системы спрашиваем сеть без VPN: свой туннель за «сеть» не считаем
         val system = monitor.substringAfter("private fun systemDefaultNetwork(): Network? {").substringBefore("private fun checkDefaultInterfaceUpdate(")
         assertTrue(system.contains("Application.connectivity.activeNetwork"), system)
