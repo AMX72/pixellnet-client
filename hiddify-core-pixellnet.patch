@@ -4768,13 +4768,36 @@ index fc79821dd..56841c3e2 100644
 +	Preferred badoption.Listable[string] `json:"preferred,omitempty"`
  }
 diff --git a/hiddify-sing-box/protocol/group/balancer/h_pool.go b/hiddify-sing-box/protocol/group/balancer/h_pool.go
-index abd242bf4..9f5c655d7 100644
+index abd242bf4..bed5bd490 100644
 --- a/hiddify-sing-box/protocol/group/balancer/h_pool.go
 +++ b/hiddify-sing-box/protocol/group/balancer/h_pool.go
-@@ -17,6 +17,11 @@ const StrategyPool = "pool"
+@@ -2,6 +2,7 @@ package balancer
+ 
+ import (
+ 	"sync"
++	"time"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+ 	"github.com/sagernet/sing-box/common/monitoring"
+@@ -17,6 +18,26 @@ const StrategyPool = "pool"
  
  const defaultPoolSize = 3
  
++// T-038 (review): how long a member that works keeps its slot against a faster one that the
++// tolerance would prefer (a variable for the tests). The results of a cycle come one by one and
++// with the noise of a path (80 ms is an ordinary swing), and a slot that follows each swing hops
++// between two channels, every hop a new set of connections to the entry server. The stay counts
++// from when the member took the slot, and does not hold:
++//   - a dead member (it is replaced at once);
++//   - a preferred member taking a slot back (the return to a channel with one flow, as soon as
++//     it works: this is what the hold must not delay);
++//   - a slot filled while it was empty or its member dead, for poolProvisionalStay: then it is
++//     the first answer of a cycle (the start, the network back), which better ones follow.
++var (
++	poolMinStay         = 60 * time.Second
++	poolProvisionalStay = 30 * time.Second // as settleWindow of the lowest-delay strategy
++)
++
 +// preferredSlack is how much slower than the slot's member (ms) a preferred member may be and
 +// still take the slot from it, see Pool. Under the smallest step by which the pool leaves a
 +// member (80 ms at tolerance 80), so that taking a slot back never starts the move away from it.
@@ -4783,7 +4806,7 @@ index abd242bf4..9f5c655d7 100644
  // Pool fills min(pool, members) slots with working members and keeps them there:
  //   - a member stays in its slot while it answers, so the keys of the other slots never move;
  //   - a dead member is replaced in its slot by a working member outside the pool; while none is
-@@ -28,11 +33,21 @@ const defaultPoolSize = 3
+@@ -28,18 +49,31 @@ const defaultPoolSize = 3
  //
  // A connection goes to slot hash(sticky key) % slots; with sticky_hash ["none"] connections go
  // round-robin over the working slots. Refilling a slot does not interrupt connections.
@@ -4804,25 +4827,75 @@ index abd242bf4..9f5c655d7 100644
 +	preferred  map[string]bool
  	stickyHash []string
  	hash       maphash.Hasher[string]
++	now        func() time.Time // a field for the tests
  
-@@ -65,12 +80,16 @@ func NewPool(outbounds []adapter.Outbound, options option.BalancerOutboundOption
- 		size:       size,
- 		tolerance:  options.Tolerance,
- 		ratio:      ratio,
-+		preferred:  make(map[string]bool, len(options.Preferred)),
- 		stickyHash: stickyHash,
- 		hash:       maphash.NewHasher[string](),
- 		slots:      make(map[string][]string),
- 		delays:     make(map[string]uint16),
- 		next:       make(map[string]int),
+-	access sync.Mutex
+-	slots  map[string][]string // per network: the member tag of each slot, "" while empty
+-	delays map[string]uint16
+-	next   map[string]int
++	access      sync.Mutex
++	slots       map[string][]string    // per network: the member tag of each slot, "" while empty
++	placed      map[string][]time.Time // per network: when each slot's member took it
++	provisional map[string][]bool      // per network: the slot was filled while empty or its member dead
++	delays      map[string]uint16
++	next        map[string]int
+ }
+ 
+ var _ Strategy = (*Pool)(nil)
+@@ -61,18 +95,27 @@ func NewPool(outbounds []adapter.Outbound, options option.BalancerOutboundOption
+ 		ratio = defaultToleranceRatio
  	}
+ 	pool := &Pool{
+-		outbounds:  convertOutbounds(outbounds),
+-		size:       size,
+-		tolerance:  options.Tolerance,
+-		ratio:      ratio,
+-		stickyHash: stickyHash,
+-		hash:       maphash.NewHasher[string](),
+-		slots:      make(map[string][]string),
+-		delays:     make(map[string]uint16),
+-		next:       make(map[string]int),
++		outbounds:   convertOutbounds(outbounds),
++		size:        size,
++		tolerance:   options.Tolerance,
++		ratio:       ratio,
++		preferred:   make(map[string]bool, len(options.Preferred)),
++		stickyHash:  stickyHash,
++		hash:        maphash.NewHasher[string](),
++		now:         time.Now,
++		slots:       make(map[string][]string),
++		placed:      make(map[string][]time.Time),
++		provisional: make(map[string][]bool),
++		delays:      make(map[string]uint16),
++		next:        make(map[string]int),
++	}
 +	for _, tag := range options.Preferred {
 +		pool.preferred[tag] = true // a tag that is no member is never met: nothing to take back
-+	}
+ 	}
  	for network, members := range pool.outbounds {
  		pool.slots[network] = make([]string, min(size, len(members)))
++		pool.placed[network] = make([]time.Time, len(pool.slots[network]))
++		pool.provisional[network] = make([]bool, len(pool.slots[network]))
  	}
-@@ -127,8 +146,19 @@ func (p *Pool) refill(network string, members []adapter.Outbound) {
+ 	return pool, nil
+ }
+@@ -118,23 +161,43 @@ func (p *Pool) refill(network string, members []adapter.Outbound) {
+ 		}
+ 		return ""
+ 	}
++	now := p.now()
++	placed, provisional := p.placed[network], p.provisional[network]
++	take := func(i int, member string, isProvisional bool) {
++		slots[i] = member
++		placed[i], provisional[i] = now, isProvisional
++	}
+ 	for i, tag := range slots {
+ 		if tag == "" || !p.alive(tag) {
+ 			// an empty or dead slot takes the first working spare; a dead member keeps its slot
+ 			// while there is none, so its keys come back when it answers again
+ 			if replacement := takeSpare(nil); replacement != "" {
+-				slots[i] = replacement
++				take(i, replacement, true)
  			}
  			continue
  		}
@@ -4834,15 +4907,25 @@ index abd242bf4..9f5c655d7 100644
 +				return p.preferred[candidate] && uint32(p.delays[candidate]) <= uint32(current)+uint32(preferredSlack)
 +			}); replacement != "" {
 +				spare = append(spare, tag)
-+				slots[i] = replacement
++				take(i, replacement, false)
 +				continue
 +			}
 +		}
  		if p.tolerance > 0 { // unset: the first working members keep their slots
 -			current := p.delays[tag]
++			if age := now.Sub(placed[i]); age < poolMinStay && !(provisional[i] && age < poolProvisionalStay) {
++				continue // a working member keeps its slot for the minimum stay
++			}
  			threshold := switchThreshold(current, p.tolerance, p.ratio)
  			if replacement := takeSpare(func(candidate string) bool {
  				return uint32(p.delays[candidate])+threshold < uint32(current)
+ 			}); replacement != "" {
+ 				spare = append(spare, tag)
+-				slots[i] = replacement
++				take(i, replacement, false)
+ 			}
+ 		}
+ 	}
 diff --git a/hiddify-sing-box/protocol/group/balancer/h_pool_preferred_test.go b/hiddify-sing-box/protocol/group/balancer/h_pool_preferred_test.go
 new file mode 100644
 index 000000000..5f6ae78c4
@@ -5000,6 +5083,198 @@ index 000000000..5f6ae78c4
 +	require.Equal(t, []string{"b"}, pool.Slots(N.NetworkTCP), "faster by 200")
 +	pool.UpdateOutboundsInfo(map[string]*adapter.URLTestHistory{"a": his(50), "b": his(100)})
 +	require.Equal(t, []string{"b"}, pool.Slots(N.NetworkTCP), "a is faster by 50 only")
++}
+diff --git a/hiddify-sing-box/protocol/group/balancer/h_pool_stay_test.go b/hiddify-sing-box/protocol/group/balancer/h_pool_stay_test.go
+new file mode 100644
+index 000000000..e1a550950
+--- /dev/null
++++ b/hiddify-sing-box/protocol/group/balancer/h_pool_stay_test.go
+@@ -0,0 +1,186 @@
++package balancer
++
++import (
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/option"
++	N "github.com/sagernet/sing/common/network"
++
++	"github.com/stretchr/testify/require"
++)
++
++// PIXELLNET T-038 (review): a working member keeps its slot for poolMinStay (60 s) against a
++// faster member that the tolerance would prefer. The results come one by one and with the noise
++// of a path (80 ms is an ordinary swing); a slot that follows each swing hops between two
++// channels, every hop a new set of connections to the entry server. Not held: a dead member, a
++// preferred member taking a slot back, and a slot filled while it was empty or its member dead,
++// for the first poolProvisionalStay (the first answers of a cycle are followed by better ones).
++
++type fakeClock struct{ at time.Time }
++
++func (c *fakeClock) now() time.Time       { return c.at }
++func (c *fakeClock) pass(d time.Duration) { c.at = c.at.Add(d) }
++
++func stayPool(t *testing.T, options option.BalancerOutboundOptions, tags ...string) (*Pool, *fakeClock) {
++	t.Helper()
++	pool := hPool(t, options, tags...)
++	clock := &fakeClock{at: time.Unix(1_000_000, 0)}
++	pool.now = clock.now
++	return pool, clock
++}
++
++func ab(a, b uint16) map[string]*adapter.URLTestHistory {
++	return map[string]*adapter.URLTestHistory{"a": his(a), "b": his(b)}
++}
++
++var autoOptions = option.BalancerOutboundOptions{Pool: 1, Tolerance: 80, ToleranceRatio: 0.5}
++
++// A faster member that the tolerance prefers waits for the end of the stay.
++func TestH_PoolStayHoldsAWorkingMemberFor60Seconds(t *testing.T) {
++	pool, clock := stayPool(t, autoOptions, "a", "b")
++	pool.UpdateOutboundsInfo(ab(200, 200))
++	require.Equal(t, "a", hSlot(pool), "the first working member")
++
++	clock.pass(40 * time.Second)          // past the settling of a first answer, inside the stay
++	pool.UpdateOutboundsInfo(ab(200, 90)) // faster by 110 > max(80, 100)
++	require.Equal(t, "a", hSlot(pool), "taken out of its slot inside the stay")
++	clock.pass(19 * time.Second)
++	pool.UpdateOutboundsInfo(ab(200, 90))
++	require.Equal(t, "a", hSlot(pool), "59 s")
++
++	clock.pass(2 * time.Second)
++	pool.UpdateOutboundsInfo(ab(200, 90))
++	require.Equal(t, "b", hSlot(pool), "61 s: the stay is over and b is faster by more than the tolerance")
++
++	// the stay starts again for b
++	clock.pass(10 * time.Second)
++	pool.UpdateOutboundsInfo(ab(90, 200))
++	require.Equal(t, "b", hSlot(pool), "a is faster, and b has stayed 10 s")
++	clock.pass(51 * time.Second)
++	pool.UpdateOutboundsInfo(ab(90, 200))
++	require.Equal(t, "a", hSlot(pool))
++}
++
++// Ten minutes of noise that makes each channel faster by 110 ms in turn, every 5 s: a hop each
++// stay at most, where the slot used to hop at every swing.
++func TestH_PoolStayNoiseDoesNotMakeASeesaw(t *testing.T) {
++	hops := func(minStay time.Duration) int {
++		previous := poolMinStay
++		poolMinStay = minStay
++		defer func() { poolMinStay = previous }()
++		pool, clock := stayPool(t, autoOptions, "a", "b")
++		pool.UpdateOutboundsInfo(ab(200, 200))
++		clock.pass(40 * time.Second)
++		moves, last := 0, hSlot(pool)
++		for step := range 120 { // 10 minutes
++			if step%2 == 0 {
++				pool.UpdateOutboundsInfo(ab(200, 90))
++			} else {
++				pool.UpdateOutboundsInfo(ab(90, 200))
++			}
++			if now := hSlot(pool); now != last {
++				moves++
++				last = now
++			}
++			clock.pass(5 * time.Second)
++		}
++		return moves
++	}
++	require.GreaterOrEqual(t, hops(0), 100, "without the stay the slot follows every swing: the test noise is no noise")
++	held := hops(60 * time.Second)
++	require.LessOrEqual(t, held, 10, "more than one hop a minute: %d in 10 minutes", held)
++	require.GreaterOrEqual(t, held, 1)
++}
++
++// A dead member is replaced at once, whatever the stay.
++func TestH_PoolStayDoesNotHoldADeadMember(t *testing.T) {
++	pool, clock := stayPool(t, autoOptions, "a", "b")
++	pool.UpdateOutboundsInfo(ab(200, 200))
++	clock.pass(40 * time.Second)
++
++	pool.UpdateOutboundsInfo(ab(dead, 300))
++
++	require.Equal(t, "b", hSlot(pool))
++}
++
++// The first answers of a cycle are followed by better ones: a slot filled while it was empty
++// takes a much better one that comes within the settling time, as before.
++func TestH_PoolStayFirstAnswerIsNotHeld(t *testing.T) {
++	pool, clock := stayPool(t, autoOptions, "a", "b")
++	pool.UpdateOutboundsInfo(ab(439, dead)) // WS answered first
++	require.Equal(t, "a", hSlot(pool))
++
++	clock.pass(3 * time.Second)
++	pool.UpdateOutboundsInfo(ab(439, 80))
++	require.Equal(t, "b", hSlot(pool), "the better answer, 3 s later, waited for the stay")
++
++	// the same for a slot refilled after its member died
++	clock.pass(10 * time.Second)
++	pool.UpdateOutboundsInfo(ab(100, dead)) // b died: a takes the slot (provisional)
++	require.Equal(t, "a", hSlot(pool))
++	clock.pass(5 * time.Second)
++	pool.UpdateOutboundsInfo(ab(300, 60)) // a slowed, and b answers again, much better
++	require.Equal(t, "b", hSlot(pool))
++}
++
++// ... but not for ever: a better answer that comes after the settling time waits for the stay.
++func TestH_PoolStayLateBetterAnswerWaitsForTheEnd(t *testing.T) {
++	pool, clock := stayPool(t, autoOptions, "a", "b")
++	pool.UpdateOutboundsInfo(ab(439, dead))
++	clock.pass(45 * time.Second) // past the settling (30 s), inside the stay (60 s)
++	pool.UpdateOutboundsInfo(ab(439, 80))
++	require.Equal(t, "a", hSlot(pool))
++	clock.pass(16 * time.Second)
++	pool.UpdateOutboundsInfo(ab(439, 80))
++	require.Equal(t, "b", hSlot(pool), "61 s after the first answer")
++}
++
++// A preferred member takes its slot back at once, inside the stay of the member it takes it from;
++// leaving it again is held for the stay.
++func TestH_PoolStayDoesNotDelayTheReturnToAPreferredMember(t *testing.T) {
++	options := option.BalancerOutboundOptions{Pool: 1, Tolerance: 80, ToleranceRatio: 0.5, Preferred: []string{"a"}}
++	pool, clock := stayPool(t, options, "a", "b")
++	pool.UpdateOutboundsInfo(ab(100, 100))
++	clock.pass(40 * time.Second)
++	pool.UpdateOutboundsInfo(ab(dead, 250)) // the QUIC channel died with the network
++	require.Equal(t, "b", hSlot(pool))
++
++	clock.pass(2 * time.Second)
++	pool.UpdateOutboundsInfo(ab(100, 250)) // and is back two seconds later
++	require.Equal(t, "a", hSlot(pool), "the return waited for the stay of b")
++
++	// the slot just taken back is held against a faster b
++	clock.pass(10 * time.Second)
++	pool.UpdateOutboundsInfo(ab(300, 60))
++	require.Equal(t, "a", hSlot(pool), "left a at once after taking it back")
++	clock.pass(51 * time.Second)
++	pool.UpdateOutboundsInfo(ab(300, 60))
++	require.Equal(t, "b", hSlot(pool))
++}
++
++// Every slot has its own stay.
++func TestH_PoolStaySlotsAreIndependent(t *testing.T) {
++	pool, clock := stayPool(t, option.BalancerOutboundOptions{Pool: 2, Tolerance: 80, ToleranceRatio: 0.5}, "a", "b", "c")
++	three := func(a, b, c uint16) map[string]*adapter.URLTestHistory {
++		return map[string]*adapter.URLTestHistory{"a": his(a), "b": his(b), "c": his(c)}
++	}
++	pool.UpdateOutboundsInfo(three(200, 200, dead))
++	require.Equal(t, []string{"a", "b"}, pool.Slots(N.NetworkTCP))
++	clock.pass(40 * time.Second)
++	pool.UpdateOutboundsInfo(three(200, dead, 90)) // b dies: c takes its slot (provisional), a is held
++	require.Equal(t, []string{"a", "c"}, pool.Slots(N.NetworkTCP))
++	clock.pass(10 * time.Second)
++	pool.UpdateOutboundsInfo(three(dead, 70, 90)) // a dies: b takes its slot at once
++	require.Equal(t, []string{"b", "c"}, pool.Slots(N.NetworkTCP))
++}
++
++// Without tolerance the slots keep the first working members and nothing moves (as before).
++func TestH_PoolStayWithoutToleranceIsUnchanged(t *testing.T) {
++	pool, clock := stayPool(t, option.BalancerOutboundOptions{Pool: 1}, "a", "b")
++	pool.UpdateOutboundsInfo(ab(200, 50))
++	clock.pass(3 * time.Minute)
++	pool.UpdateOutboundsInfo(ab(200, 50))
++	require.Equal(t, "a", hSlot(pool))
 +}
 diff --git a/hiddify-sing-box/route/h_interface_repeat_test.go b/hiddify-sing-box/route/h_interface_repeat_test.go
 new file mode 100644
