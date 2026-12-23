@@ -289,7 +289,7 @@ index 0c76f1e..27c7b00 100644
  			Type:   C.RuleSetTypeRemote,
  			Tag:    badoption.Listable[string]{"geoip-" + hopt.Region},
 diff --git a/v2/config/dns.go b/v2/config/dns.go
-index a9d199c..a4c40e7 100644
+index a9d199c..979170e 100644
 --- a/v2/config/dns.go
 +++ b/v2/config/dns.go
 @@ -30,7 +30,12 @@ var DnsRemoteTags = []string{
@@ -349,6 +349,15 @@ index a9d199c..a4c40e7 100644
  			},
  			Final: DNSMultiRemoteTag,
  
+@@ -319,7 +332,7 @@ func addForceDirect(options *option.Options, hopt *HiddifyOptions) ([]option.Def
+ 					RouteOptions: option.DNSRouteActionOptions{
+ 						Server: DNSMultiDirectTag,
+ 						AbstractDNSRouteActionOptions: option.AbstractDNSRouteActionOptions{
+-							Strategy:       dnsStrategy(hopt.DirectDnsDomainStrategy, hopt.IPv6Mode),
++							Strategy:       pixellnetTestHostsStrategy(hopt),
+ 							RewriteTTL:     &DEFAULT_DNS_TTL,
+ 							BypassIfFailed: false,
+ 						},
 diff --git a/v2/config/hiddify_option.go b/v2/config/hiddify_option.go
 index 6932ebe..f007e93 100644
 --- a/v2/config/hiddify_option.go
@@ -366,10 +375,10 @@ index 6932ebe..f007e93 100644
  	URLTestOptions
 diff --git a/v2/config/pixellnet.go b/v2/config/pixellnet.go
 new file mode 100644
-index 0000000..f5ac033
+index 0000000..3fd11f6
 --- /dev/null
 +++ b/v2/config/pixellnet.go
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,213 @@
 +package config
 +
 +// PIXELLNET (v0.1.103): fewer new connections from one user to the entry server.
@@ -539,6 +548,22 @@ index 0000000..f5ac033
 +		urls = append(urls, address)
 +	}
 +	return urls
++}
++
++// pixellnetTestHostsStrategy is the strategy of the DNS rule for the hosts of the channel tests.
++// PIXELLNET T-038: it was prefer_ipv4 (what dnsStrategy makes of ipv4_only): both A and AAAA are
++// asked and the answer waits for both, though the person has no IPv6 (the default: IPv6 mode
++// ipv4_only), and a slow or dropped AAAA answer made a lookup of the core (AmneziaWG and
++// WireGuard endpoints, the apps' own requests to the test hosts) cost a timeout. Now ipv4_only:
++// the A query only. Left as dnsStrategy makes it where IPv6 is wanted: the IPv6 mode that turns
++// IPv6 on needs the AAAA answers (the monitoring verifies each channel's IPv6 with the box's own
++// lookup of the test host, and a rule's strategy replaces the lookup's), a strategy the person
++// set for direct DNS is theirs, and a host without IPv4 cannot do with A answers only.
++func pixellnetTestHostsStrategy(hopt *HiddifyOptions) option.DomainStrategy {
++	if hopt.DirectDnsDomainStrategy == option.DomainStrategy(C.DomainStrategyAsIS) && !ipv6ForClients(hopt.IPv6Mode) && hostHasIPv4() {
++		return option.DomainStrategy(C.DomainStrategyIPv4Only)
++	}
++	return dnsStrategy(hopt.DirectDnsDomainStrategy, hopt.IPv6Mode)
 +}
 +
 +// pixellnetRemoteDNSAddress turns a plain udp/tcp/tls remote DNS into DoH: one HTTP/2 connection
@@ -1703,6 +1728,78 @@ index 0000000..2af4989
 +	ctx, route, _ := builtRoute(t, opt)
 +	joined := strings.Join(ruleJSONs(t, ctx, route.Rules), "\n")
 +	require.NotContains(t, joined, "geosite-ru", "route-rule no longer drops the region rules: the per-app field may be folded into it")
++}
+diff --git a/v2/config/pixellnettest/test_hosts_dns_test.go b/v2/config/pixellnettest/test_hosts_dns_test.go
+new file mode 100644
+index 0000000..47619a4
+--- /dev/null
++++ b/v2/config/pixellnettest/test_hosts_dns_test.go
+@@ -0,0 +1,66 @@
++package pixellnettest
++
++// PIXELLNET T-038: the DNS rule for the hosts of the channel tests asks for A answers only (ipv4_only)
++// where the person has no IPv6. It was prefer_ipv4: A and AAAA both asked, the answer waiting for
++// both. Where IPv6 is wanted the rule keeps both families: the monitoring verifies each channel's
++// IPv6 by the box's own lookup of the test host, and a rule's strategy replaces the lookup's.
++//
++//	go test -count=1 -ldflags=-checklinkname=0 -tags "with_awg,..." -run TestHostsDNS ./v2/config/pixellnettest/
++
++import (
++	"slices"
++	"testing"
++
++	"github.com/hiddify/hiddify-core/v2/config"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/option"
++	"github.com/stretchr/testify/require"
++)
++
++// testHostsRuleStrategy is the strategy of the DNS route rule that names the test hosts.
++func testHostsRuleStrategy(t *testing.T, opt *config.HiddifyOptions) option.DomainStrategy {
++	t.Helper()
++	opt.ConnectionTestUrl = literalTestURL // the fallbacks name the hosts; the builder does not ask the resolver for an address
++	parsed, _ := builtDNS(t, opt)
++	for _, rule := range parsed.Rules {
++		if rule.Type != C.RuleTypeDefault && rule.Type != "" {
++			continue
++		}
++		if slices.Contains(rule.DefaultOptions.Domain, "connectivitycheck.gstatic.com") {
++			return rule.DefaultOptions.DNSRuleAction.RouteOptions.Strategy
++		}
++	}
++	t.Fatal("no DNS rule names the test hosts")
++	return ds(C.DomainStrategyAsIS)
++}
++
++func ds(strategy C.DomainStrategy) option.DomainStrategy { return option.DomainStrategy(strategy) }
++
++func TestHostsDNSAskForIPv4OnlyByDefault(t *testing.T) {
++	for _, mode := range []C.DomainStrategy{C.DomainStrategyAsIS, C.DomainStrategyIPv4Only} {
++		opt := appOptions(false)
++		opt.IPv6Mode = ds(mode)
++		require.Equal(t, ds(C.DomainStrategyIPv4Only), testHostsRuleStrategy(t, opt), "IPv6 mode %q", ds(mode))
++	}
++}
++
++// IPv6 turned on by the person: both families, as dnsStrategy makes them.
++func TestHostsDNSKeepBothFamiliesWhereIPv6IsWanted(t *testing.T) {
++	for mode, want := range map[C.DomainStrategy]C.DomainStrategy{
++		C.DomainStrategyPreferIPv4: C.DomainStrategyPreferIPv4,
++		C.DomainStrategyPreferIPv6: C.DomainStrategyPreferIPv6,
++		C.DomainStrategyIPv6Only:   C.DomainStrategyPreferIPv6,
++	} {
++		opt := appOptions(false)
++		opt.IPv6Mode = ds(mode)
++		require.Equal(t, ds(want), testHostsRuleStrategy(t, opt), "IPv6 mode %q", ds(mode))
++	}
++}
++
++// What the person set for direct DNS is theirs.
++func TestHostsDNSFollowTheDirectDNSStrategyTheUserSet(t *testing.T) {
++	opt := appOptions(false)
++	opt.IPv6Mode = ds(C.DomainStrategyIPv4Only)
++	opt.DirectDnsDomainStrategy = ds(C.DomainStrategyPreferIPv6)
++	require.Equal(t, ds(C.DomainStrategyPreferIPv6), testHostsRuleStrategy(t, opt))
 +}
 diff --git a/v2/config/pixellnettest/test_urls_test.go b/v2/config/pixellnettest/test_urls_test.go
 new file mode 100644
