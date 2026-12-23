@@ -16,7 +16,7 @@ index 8d16bf6..6298ccc 100644
  ios-full: lib_install
  	gomobile bind -v  -target ios,iossimulator,tvos,tvossimulator,macos -libname=hiddify-core -tags=$(TAGS),$(IOS_ADD_TAGS) -trimpath -ldflags="$(LDFLAGS)" -o $(BINDIR)/$(PRODUCT_NAME).xcframework github.com/sagernet/sing-box/experimental/libbox ./platform/mobile 
 diff --git a/v2/config/builder.go b/v2/config/builder.go
-index 0c76f1e..a56efb4 100644
+index 0c76f1e..27c7b00 100644
 --- a/v2/config/builder.go
 +++ b/v2/config/builder.go
 @@ -50,7 +50,7 @@ const (
@@ -28,6 +28,15 @@ index 0c76f1e..a56efb4 100644
  	OutboundRoundRobinTag     = "balance"
  	OutboundDirectFragmentTag = "direct-fragment §hide§"
  
+@@ -258,7 +258,7 @@ func setOutbounds(options *option.Options, input *option.Options, opt *HiddifyOp
+ 	}
+ 	chooseTLSEngines(outbounds, systemEngine)
+ 	if len(opt.ConnectionTestUrls) == 0 {
+-		opt.ConnectionTestUrls = []string{opt.ConnectionTestUrl, "https://www.google.com/generate_204", "http://captive.apple.com/generate_204", "https://cp.cloudflare.com"}
++		opt.ConnectionTestUrls = pixellnetTestURLs(opt.ConnectionTestUrl)
+ 		if isBlockedConnectionTestUrl(opt.ConnectionTestUrl) {
+ 			opt.ConnectionTestUrls = []string{opt.ConnectionTestUrl}
+ 		}
 @@ -277,29 +277,17 @@ func setOutbounds(options *option.Options, input *option.Options, opt *HiddifyOp
  	// 		InterruptExistConnections: true,
  	// 	},
@@ -85,7 +94,13 @@ index 0c76f1e..a56efb4 100644
  		outbounds = append([]option.Outbound{balancer, urlTest}, outbounds...)
  		selectorTags = append([]string{urlTest.Tag, balancer.Tag}, selectorTags...)
  		switch opt.DefaultProxy {
-@@ -401,34 +394,41 @@ func setExperimental(options *option.Options, hopt *HiddifyOptions) {
+@@ -396,39 +389,46 @@ func contains(slice []string, item string) bool {
+ 
+ func setExperimental(options *option.Options, hopt *HiddifyOptions) {
+ 	if len(hopt.ConnectionTestUrls) == 0 {
+-		hopt.ConnectionTestUrls = []string{hopt.ConnectionTestUrl, "http://captive.apple.com/generate_204", "https://cp.cloudflare.com", "https://google.com/generate_204"}
++		hopt.ConnectionTestUrls = pixellnetTestURLs(hopt.ConnectionTestUrl) // PIXELLNET T-038 (M1): http only, see pixellnet.go
+ 		if isBlockedConnectionTestUrl(hopt.ConnectionTestUrl) {
  			hopt.ConnectionTestUrls = []string{hopt.ConnectionTestUrl}
  		}
  	}
@@ -351,10 +366,10 @@ index 6932ebe..f007e93 100644
  	URLTestOptions
 diff --git a/v2/config/pixellnet.go b/v2/config/pixellnet.go
 new file mode 100644
-index 0000000..f833fc2
+index 0000000..00c0066
 --- /dev/null
 +++ b/v2/config/pixellnet.go
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,171 @@
 +package config
 +
 +// PIXELLNET (v0.1.103): fewer new connections from one user to the entry server.
@@ -466,6 +481,38 @@ index 0000000..f833fc2
 +			InterruptExistConnections: true,
 +		},
 +	}
++}
++
++// PIXELLNET (T-038, M1): the channel monitor tests every channel by one address of this list, and
++// the number on the app's "ms" button is that test's time. A test through a channel is a new
++// connection: over http it costs one round trip to the exit, over https a TLS handshake on top,
++// about twice as much. The list used to end in https addresses, and the monitor moves to the next
++// address after a round in which every test failed (a network that blinked, or a round of dead
++// channels), and had no way back: after one blink the button read twice the time of the real
++// traffic (264-310 ms against 117-146 ms on the phone, 21.12.2026) and stayed there. Now every
++// address after the first is http, so a move to the next address changes the host, not the
++// price of the test. The first is the app's own setting (http by default), kept as chosen. TLS
++// through the channel is not tested by this: the channel carries TLS of the apps all day.
++var pixellnetFallbackTestURLs = []string{
++	"http://captive.apple.com/generate_204",
++	"http://cp.cloudflare.com/",
++	"http://connectivitycheck.gstatic.com/generate_204",
++}
++
++// pixellnetTestURLs is the monitor's list of test addresses: first (the app's setting), then the
++// http fallbacks, none twice.
++func pixellnetTestURLs(first string) []string {
++	key := func(address string) string { return strings.ToLower(strings.TrimRight(address, "/")) }
++	urls := make([]string, 0, 1+len(pixellnetFallbackTestURLs))
++	seen := make(map[string]bool, 1+len(pixellnetFallbackTestURLs))
++	for _, address := range append([]string{first}, pixellnetFallbackTestURLs...) {
++		if address == "" || seen[key(address)] {
++			continue
++		}
++		seen[key(address)] = true
++		urls = append(urls, address)
++	}
++	return urls
 +}
 +
 +// pixellnetRemoteDNSAddress turns a plain udp/tcp/tls remote DNS into DoH: one HTTP/2 connection
@@ -1532,6 +1579,131 @@ index 0000000..2af4989
 +	ctx, route, _ := builtRoute(t, opt)
 +	joined := strings.Join(ruleJSONs(t, ctx, route.Rules), "\n")
 +	require.NotContains(t, joined, "geosite-ru", "route-rule no longer drops the region rules: the per-app field may be folded into it")
++}
+diff --git a/v2/config/pixellnettest/test_urls_test.go b/v2/config/pixellnettest/test_urls_test.go
+new file mode 100644
+index 0000000..8f21f3a
+--- /dev/null
++++ b/v2/config/pixellnettest/test_urls_test.go
+@@ -0,0 +1,119 @@
++package pixellnettest
++
++// PIXELLNET T-038 (M1): the channel monitor tests by http addresses only.
++//
++// A test through a channel is a new connection: over http one round trip to the exit, over
++// https a TLS handshake on top (twice the time). The list ended in https addresses and the
++// monitor moves down it after a round of failed tests, so after one network blink the "ms" button
++// read twice the real time (264-310 ms against 117-146 ms of the traffic, 21.12.2026). With http
++// addresses only, a move to the next address changes the host, not the price.
++//
++//	go test -count=1 -ldflags=-checklinkname=0 -tags "with_awg,..." -run TestURLs ./v2/config/pixellnettest/
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/hiddify/hiddify-core/v2/config"
++	"github.com/stretchr/testify/require"
++)
++
++// literalTestURL is an app setting whose host is an IP address: the builder asks the resolver
++// whether a test host is reachable, and an address needs no answer, so the list does not depend
++// on the network of the machine the test runs on.
++const literalTestURL = "http://203.0.113.9/hotspot-detect.html"
++
++func monitorURLs(t *testing.T, testURL string) []string {
++	t.Helper()
++	opt := appOptions(false)
++	opt.ConnectionTestUrl = testURL
++	experimental, _ := builtExperimental(t, opt)
++	require.NotNil(t, experimental.Monitoring)
++	return experimental.Monitoring.URLs
++}
++
++func TestURLsAfterTheFirstAreHTTP(t *testing.T) {
++	urls := monitorURLs(t, literalTestURL)
++	require.Equal(t, []string{
++		literalTestURL,
++		"http://captive.apple.com/generate_204",
++		"http://cp.cloudflare.com/",
++		"http://connectivitycheck.gstatic.com/generate_204",
++	}, urls, "the app's address, then the three http fallbacks")
++	for _, address := range urls {
++		require.True(t, strings.HasPrefix(address, "http://"), "%s: a test over https costs a TLS handshake more", address)
++	}
++}
++
++// What the user chose in the settings stays first as chosen (https included); the fallbacks that
++// move the monitor after a failed round are http all the same.
++func TestURLsKeepTheUsersChoiceFirst(t *testing.T) {
++	urls := monitorURLs(t, "https://203.0.113.9/generate_204")
++	require.Equal(t, "https://203.0.113.9/generate_204", urls[0])
++	require.Len(t, urls, 4)
++	for _, address := range urls[1:] {
++		require.True(t, strings.HasPrefix(address, "http://"), "%s: a fallback must be http", address)
++	}
++}
++
++// The setting is one of the fallbacks: it is not tested twice (a stage per address, and a stage
++// of one failed address is a round of connections).
++func TestURLsHaveNoDuplicates(t *testing.T) {
++	for _, same := range []string{
++		"http://cp.cloudflare.com/",
++		"http://cp.cloudflare.com",
++		"HTTP://CP.CLOUDFLARE.COM/",
++	} {
++		opt := appOptions(false)
++		opt.ConnectionTestUrl = same
++		experimental, _ := builtExperimental(t, opt)
++		urls := experimental.Monitoring.URLs
++		seen := map[string]bool{}
++		for _, address := range urls {
++			key := strings.ToLower(strings.TrimRight(address, "/"))
++			require.False(t, seen[key], "%q: %s is in the list twice: %v", same, address, urls)
++			seen[key] = true
++		}
++		require.Equal(t, same, urls[0], "the setting stays first")
++	}
++}
++
++// The same list builds from the options the core itself defaults to (no setting from the app).
++func TestURLsFromTheCoreDefault(t *testing.T) {
++	opt := config.DefaultHiddifyOptions()
++	opt.ConnectionTestUrl = literalTestURL
++	opt.ConnectionTestUrls = nil
++	experimental, _ := builtExperimental(t, opt)
++	require.Len(t, experimental.Monitoring.URLs, 4)
++	require.Equal(t, literalTestURL, experimental.Monitoring.URLs[0])
++}
++
++// An explicit list (a profile's own "connection-test-urls") is not touched.
++func TestURLsExplicitListIsKept(t *testing.T) {
++	opt := appOptions(false)
++	opt.ConnectionTestUrls = []string{"https://203.0.113.9/a", "https://203.0.113.9/b"}
++	experimental, _ := builtExperimental(t, opt)
++	require.Equal(t, []string{"https://203.0.113.9/a", "https://203.0.113.9/b"}, experimental.Monitoring.URLs)
++}
++
++// The DNS rule for the test hosts names the hosts of the new list, and not the https ones that
++// left it.
++func TestURLsTestHostsHaveTheirDNSRule(t *testing.T) {
++	opt := appOptions(false)
++	opt.ConnectionTestUrl = literalTestURL
++	_, raw := builtDNS(t, opt)
++	rules, _ := raw["rules"].([]any)
++	var hosts []string
++	for _, item := range rules {
++		rule, _ := item.(map[string]any)
++		domains, _ := rule["domain"].([]any)
++		for _, domain := range domains {
++			hosts = append(hosts, domain.(string))
++		}
++	}
++	require.Contains(t, hosts, "captive.apple.com")
++	require.Contains(t, hosts, "cp.cloudflare.com")
++	require.Contains(t, hosts, "connectivitycheck.gstatic.com")
++	require.NotContains(t, hosts, "google.com", "an https address of the old list")
++	require.NotContains(t, hosts, "www.google.com", "an https address of the old list")
 +}
 diff --git a/v2/grpcguard/grpcguard.go b/v2/grpcguard/grpcguard.go
 new file mode 100644
