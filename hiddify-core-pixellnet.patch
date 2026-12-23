@@ -3783,12 +3783,112 @@ index 6d5035ea8..98e6ad533 100644
  func (m *OutboundMonitoring) runStage(cycleID uint64, tags []string) []testOutcome {
  	resultCh := make(chan testOutcome, len(tags))
  
+diff --git a/hiddify-sing-box/experimental/libbox/h_monitor_repeat_test.go b/hiddify-sing-box/experimental/libbox/h_monitor_repeat_test.go
+new file mode 100644
+index 000000000..80d03baa3
+--- /dev/null
++++ b/hiddify-sing-box/experimental/libbox/h_monitor_repeat_test.go
+@@ -0,0 +1,94 @@
++package libbox
++
++import (
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++)
++
++// PIXELLNET T-038: the app reports the default network to the core again at every screen-on and
++// every exit from Doze, and "no network" again every few seconds while there is none. A report
++// that says what the core already knows must not reach the rest of the core: a new default
++// interface resets every connection and has every outbound tested again (a burst of new
++// connections to the entry server, which its anti-DDoS counts).
++
++// The same interface, reported again and again: told once.
++func TestH_MonitorRepeatedSameInterfaceIsToldOnce(t *testing.T) {
++	rig := newMonitorRig(t, 10*time.Millisecond)
++	rig.network.list(netIf(7, "wlan0"))
++
++	for range 10 {
++		rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++	}
++
++	require.Equal(t, []string{"wlan0"}, rig.toldList(), "a repeat of the same interface reached the core")
++}
++
++// The same name and index with other DNS servers is a change (the DNS servers are the network's).
++func TestH_MonitorSameInterfaceWithOtherDNSIsToldAgain(t *testing.T) {
++	rig := newMonitorRig(t, 10*time.Millisecond)
++	rig.network.list(netIf(7, "wlan0"))
++	rig.network.dns = []string{"192.168.1.1"}
++	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++	require.Equal(t, []string{"wlan0"}, rig.toldList())
++
++	rig.network.dns = []string{"10.0.0.1"}
++	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++	require.Equal(t, []string{"wlan0", "wlan0"}, rig.toldList())
++}
++
++// "No network" repeated: told once.
++func TestH_MonitorRepeatedNoNetworkIsToldOnce(t *testing.T) {
++	rig := newMonitorRig(t, 10*time.Millisecond)
++	rig.network.list(netIf(7, "wlan0"))
++	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++
++	for range 5 {
++		rig.monitor.UpdateDefaultInterface("", -1, false, false)
++	}
++
++	require.Equal(t, []string{"wlan0", "none"}, rig.toldList())
++	require.Equal(t, "none", rig.defaultName())
++}
++
++// The first report of all may be "no network": that is told (the core starts paused).
++func TestH_MonitorFirstReportOfNoNetworkIsTold(t *testing.T) {
++	rig := newMonitorRig(t, 10*time.Millisecond)
++
++	rig.monitor.UpdateDefaultInterface("", -1, false, false)
++	rig.monitor.UpdateDefaultInterface("", -1, false, false)
++
++	require.Equal(t, []string{"none"}, rig.toldList())
++}
++
++// The network that was gone comes back (the same interface as before): told, and once.
++func TestH_MonitorNetworkBackAfterNoNetworkIsToldOnce(t *testing.T) {
++	rig := newMonitorRig(t, 10*time.Millisecond)
++	rig.network.list(netIf(7, "wlan0"))
++	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++	rig.monitor.UpdateDefaultInterface("", -1, false, false)
++	rig.monitor.UpdateDefaultInterface("", -1, false, false)
++
++	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++
++	require.Equal(t, []string{"wlan0", "none", "wlan0"}, rig.toldList())
++}
++
++// "No network" while a look for an interface that was not listed is waiting: the look ends, the
++// network is gone.
++func TestH_MonitorNoNetworkEndsTheLooks(t *testing.T) {
++	rig := newMonitorRig(t, 20*time.Millisecond, 20*time.Millisecond)
++	rig.network.list(netIf(3, "rmnet0"))
++	rig.monitor.UpdateDefaultInterface("rmnet0", 3, false, false)
++	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false) // not listed: looks start
++
++	rig.monitor.UpdateDefaultInterface("", -1, false, false)
++	rig.network.list(netIf(3, "rmnet0"), netIf(7, "wlan0"))
++	time.Sleep(150 * time.Millisecond)
++
++	require.Equal(t, []string{"rmnet0", "none"}, rig.toldList(), "the older report was applied after the news of no network")
++	require.Equal(t, "none", rig.defaultName())
++}
 diff --git a/hiddify-sing-box/experimental/libbox/h_monitor_retry_test.go b/hiddify-sing-box/experimental/libbox/h_monitor_retry_test.go
 new file mode 100644
-index 000000000..54db6868f
+index 000000000..05fe11018
 --- /dev/null
 +++ b/hiddify-sing-box/experimental/libbox/h_monitor_retry_test.go
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,242 @@
 +package libbox
 +
 +import (
@@ -3817,6 +3917,7 @@ index 000000000..54db6868f
 +	finder  control.InterfaceFinder
 +	access  sync.Mutex
 +	listed  []control.Interface
++	dns     []string // the DNS servers of the interface of index 7
 +	updates atomic.Int32
 +}
 +
@@ -3824,8 +3925,12 @@ index 000000000..54db6868f
 +	return &listedNetworks{finder: control.NewDefaultInterfaceFinder()}
 +}
 +
-+func (n *listedNetworks) InterfaceFinder() control.InterfaceFinder      { return n.finder }
-+func (n *listedNetworks) NetworkInterfaces() []adapter.NetworkInterface { return nil }
++func (n *listedNetworks) InterfaceFinder() control.InterfaceFinder { return n.finder }
++func (n *listedNetworks) NetworkInterfaces() []adapter.NetworkInterface {
++	n.access.Lock()
++	defer n.access.Unlock()
++	return []adapter.NetworkInterface{{Interface: control.Interface{Index: 7, Name: "wlan0"}, DNSServers: n.dns}}
++}
 +
 +func (n *listedNetworks) UpdateInterfaces() error {
 +	n.updates.Add(1)
@@ -4027,7 +4132,7 @@ index 000000000..54db6868f
 +
 +var _ tun.DefaultInterfaceMonitor = (*platformDefaultInterfaceMonitor)(nil)
 diff --git a/hiddify-sing-box/experimental/libbox/monitor.go b/hiddify-sing-box/experimental/libbox/monitor.go
-index e42ea17d0..e5c8485de 100644
+index e42ea17d0..4727bbdf9 100644
 --- a/hiddify-sing-box/experimental/libbox/monitor.go
 +++ b/hiddify-sing-box/experimental/libbox/monitor.go
 @@ -3,6 +3,9 @@ package libbox
@@ -4113,12 +4218,12 @@ index e42ea17d0..e5c8485de 100644
 +	if attempt >= len(interfaceRetryDelays) {
 +		m.logger.Error("find updated interface: ", interfaceName, ": not listed after ", len(interfaceRetryDelays), " more looks, the previous default interface stays")
 +		return
- 	}
++	}
 +	m.retryAccess.Lock()
 +	defer m.retryAccess.Unlock()
 +	if m.interfaceGeneration.Load() != generation {
 +		return
-+	}
+ 	}
 +	m.retryTimer = time.AfterFunc(interfaceRetryDelays[attempt], func() {
 +		if m.interfaceGeneration.Load() != generation {
 +			return
@@ -4145,7 +4250,7 @@ index e42ea17d0..e5c8485de 100644
  		recorder = m.powerManager.Recorder()
  	}
  	if recorder != nil {
-@@ -138,6 +204,10 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
+@@ -138,7 +204,18 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
  		m.logger.Error(E.Cause(err, "update interfaces"))
  	}
  	m.defaultInterfaceAccess.Lock()
@@ -4154,9 +4259,17 @@ index e42ea17d0..e5c8485de 100644
 +		return nil
 +	}
  	if interfaceIndex32 == -1 {
++		if m.defaultInterfaceInitialized && m.defaultInterface == nil {
++			// PIXELLNET T-038: "no network" again, with none told in between: the app repeats its
++			// report (every screen-on, every few seconds while there is no network), and each one
++			// told to the core logged an error and had every outbound tested again
++			m.defaultInterfaceAccess.Unlock()
++			return nil
++		}
  		m.defaultInterface = nil
  		m.defaultDNSServers = nil
-@@ -147,21 +217,20 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
+ 		m.defaultInterfaceInitialized = true
+@@ -147,21 +224,20 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
  		for _, callback := range callbacks {
  			callback(nil, 0)
  		}
@@ -4181,7 +4294,7 @@ index e42ea17d0..e5c8485de 100644
  	}
  	m.defaultInterfaceInitialized = true
  	callbacks := m.callbacks.Array()
-@@ -169,6 +238,7 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
+@@ -169,6 +245,7 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
  	for _, callback := range callbacks {
  		callback(newInterface, 0)
  	}
@@ -4436,6 +4549,64 @@ index 000000000..442107914
 +	require.Equal(t, []string{"b"}, pool.Slots(N.NetworkTCP), "faster by 200")
 +	pool.UpdateOutboundsInfo(map[string]*adapter.URLTestHistory{"a": his(50), "b": his(100)})
 +	require.Equal(t, []string{"b"}, pool.Slots(N.NetworkTCP), "a is faster by 50 only")
++}
+diff --git a/hiddify-sing-box/route/h_interface_repeat_test.go b/hiddify-sing-box/route/h_interface_repeat_test.go
+new file mode 100644
+index 000000000..52221513a
+--- /dev/null
++++ b/hiddify-sing-box/route/h_interface_repeat_test.go
+@@ -0,0 +1,52 @@
++package route
++
++import (
++	"sync/atomic"
++	"testing"
++	"time"
++
++	tun "github.com/sagernet/sing-tun"
++	"github.com/sagernet/sing/common/control"
++
++	"github.com/stretchr/testify/require"
++)
++
++// PIXELLNET T-038: what the manager does with the interface monitor's reports. A report of "no
++// default interface" repeated is harmless (no reset of connections: the reset belongs to an
++// interface that comes back), and an interface that comes back resets the connections once.
++
++// scriptedDefault is an interface monitor whose default interface a test sets.
++type scriptedDefault struct {
++	tun.DefaultInterfaceMonitor
++	current atomic.Pointer[control.Interface]
++}
++
++func (m *scriptedDefault) DefaultInterface() *control.Interface { return m.current.Load() }
++
++func TestH_RepeatedNoDefaultInterfaceDoesNotResetConnections(t *testing.T) {
++	manager, platform, logger, outbounds := listRig(t)
++	platform.set(wifi())
++	monitor := &scriptedDefault{}
++	manager.interfaceMonitor = monitor
++	before := outbounds.resets.Load()
++
++	for range 5 {
++		manager.notifyInterfaceUpdate(nil, 0) // the monitor has no default interface
++	}
++
++	require.True(t, manager.pauseManager.IsNetworkPaused(), "the core is paused with no network")
++	time.Sleep(100 * time.Millisecond) // an update, if one were started, runs in a goroutine
++	require.Equal(t, before, outbounds.resets.Load(), "a report of no interface reset the connections")
++	require.False(t, logger.has("updated default interface"))
++
++	// the interface comes back: the connections are reset, once, and the core wakes
++	current := wifi().Interface
++	monitor.current.Store(&current)
++	manager.notifyInterfaceUpdate(&current, 0)
++	require.Eventually(t, func() bool { return logger.has("updated default interface wlan0") }, 3*time.Second, 10*time.Millisecond)
++	require.False(t, manager.pauseManager.IsNetworkPaused(), "the core is awake")
++	require.Eventually(t, func() bool { return outbounds.resets.Load() > before }, 3*time.Second, 10*time.Millisecond)
++	afterBack := outbounds.resets.Load()
++	time.Sleep(100 * time.Millisecond)
++	require.Equal(t, afterBack, outbounds.resets.Load(), "one reset for the interface that came back")
 +}
 diff --git a/hiddify-sing-box/route/h_interface_wait.go b/hiddify-sing-box/route/h_interface_wait.go
 new file mode 100644
