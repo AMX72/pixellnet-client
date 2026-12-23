@@ -121,7 +121,7 @@ class InterfaceUpdateRetryTest {
 
     @Test
     fun `the monitor goes through the retry and has no loop of its own that could lose the break again`() {
-        val check = monitor.substringAfter("private fun checkDefaultInterfaceUpdate(newNetwork: Network?): Boolean {")
+        val check = monitor.substringAfter("private fun checkDefaultInterfaceUpdate(newNetwork: Network?): NetReport {")
         assertTrue(check.contains("InterfaceUpdateRetry.run("), check)
         assertFalse(check.contains("for (times"), "собственного цикла быть не должно: $check")
         assertFalse(check.contains("while ("), check)
@@ -136,14 +136,15 @@ class InterfaceUpdateRetryTest {
 
     @Test
     fun `the link properties are taken inside the lookup, and the result of run is read, not dropped (T-038, A1)`() {
-        val check = monitor.substringAfter("private fun checkDefaultInterfaceUpdate(newNetwork: Network?): Boolean {")
+        val check = monitor.substringAfter("private fun checkDefaultInterfaceUpdate(newNetwork: Network?): NetReport {")
         val lookup = check.substringAfter("lookup = {").substringBefore("notify = {")
         assertTrue(lookup.contains("Application.connectivity.getLinkProperties(newNetwork)"), lookup)
         // тихий выход `getLinkProperties(...) ?: return` до цикла — именно то, что убрано
         assertFalse(Regex("""getLinkProperties\([^)]*\)\s*\?:\s*return""").containsMatchIn(monitor), "`?: return` вернулся")
         assertFalse(check.substringBefore("InterfaceUpdateRetry.run(").contains("getLinkProperties"), "свойства берутся до цикла")
         // результат run() отдаётся наверх
-        assertTrue(check.contains("return InterfaceUpdateRetry.run("), check)
+        assertTrue(check.contains("val told = InterfaceUpdateRetry.run("), check)
+        assertTrue(check.contains("return if (told) NetReport.Told else NetReport.NotTold"), check)
     }
 
     @Test
@@ -151,10 +152,10 @@ class InterfaceUpdateRetryTest {
         val lines = monitor.lines().map { it.trim() }.filter { it.contains("checkDefaultInterfaceUpdate(") }
         assertEquals(
             listOf(
-                "attempt = { checkDefaultInterfaceUpdate(defaultNetwork) },",
                 "recheck.afterEvent(checkDefaultInterfaceUpdate(it))",
                 "recheck.afterEvent(checkDefaultInterfaceUpdate(defaultNetwork))",
-                "private fun checkDefaultInterfaceUpdate(newNetwork: Network?): Boolean {",
+                "return checkDefaultInterfaceUpdate(network)",
+                "private fun checkDefaultInterfaceUpdate(newNetwork: Network?): NetReport {",
             ),
             lines,
         )

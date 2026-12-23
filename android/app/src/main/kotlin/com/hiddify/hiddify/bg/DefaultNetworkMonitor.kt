@@ -1,12 +1,14 @@
 package com.hiddify.hiddify.bg
 
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.util.Log
 import com.hiddify.hiddify.Application
 import com.hiddify.core.libbox.InterfaceUpdateListener
 import com.hiddify.hiddify.bg.policy.InterfaceRef
 import com.hiddify.hiddify.bg.policy.InterfaceUpdateRetry
+import com.hiddify.hiddify.bg.policy.NetReport
 import com.hiddify.hiddify.bg.policy.NetworkRecheck
 import com.hiddify.hiddify.bg.policy.ServiceEventRules
 import com.hiddify.hiddify.bg.policy.ServiceSource
@@ -35,13 +37,15 @@ object DefaultNetworkMonitor {
     private var lastWhy = ServiceEventRules.WHY_NO_INTERFACE
 
     /**
-     * T-038, A1: круг не смог сообщить ядру интерфейс — не молчим: запись в журнал и повтор через 1, 2, 4, 8 с.
-     * Логика и числа — `bg/policy/NetworkRecheck.kt` (её гоняют тесты); здесь только склейка с системой.
+     * T-038, A1 и A3: самолечение. Круг не смог сообщить ядру интерфейс (A1) или сети по умолчанию нет (A3) — не молчим и
+     * не ждём вслепую следующего колбэка Android: запись в журнал при неудаче и повторный круг через 1, 2, 4, 8, 16 с,
+     * дальше каждые 30 с, пока ядро не узнает актуальной сети. Логика и числа — `bg/policy/NetworkRecheck.kt` (её гоняют
+     * тесты); здесь только склейка с системой.
      */
     private val recheck = NetworkRecheck(
         schedule = { delayMs, task -> DefaultNetworkListener.postDelayed(recheckToken, delayMs, task) },
         cancelScheduled = { DefaultNetworkListener.cancelDelayed(recheckToken) },
-        attempt = { checkDefaultInterfaceUpdate(defaultNetwork) },
+        attempt = { reportCurrent() },
         onFirstFailure = {
             Log.w(TAG, "the core was not told about the default network interface (${lastWhy}): will retry")
             ServiceEventLog.record(ServiceEventRules.netUnseen(lastWhy), ServiceSource.NETWORK)
@@ -50,7 +54,6 @@ object DefaultNetworkMonitor {
             Log.i(TAG, "the core was told about the default network interface after a failure (by_timer=$byTimer)")
             ServiceEventLog.record(ServiceEventRules.netRecovered(byTimer), ServiceSource.NETWORK)
         },
-        onGiveUp = { Log.w(TAG, "the core was not told about the default network interface: no more retries until the next network event") },
     )
 
     suspend fun start() {
@@ -86,22 +89,61 @@ object DefaultNetworkMonitor {
     }
 
     /**
+     * T-038, A3: экран включился или устройство вышло из Doze (зовёт `BoxService`). Если ядро в курсе актуальной сети — круг
+     * ничего не меняет (ядро отбрасывает повтор того же интерфейса); если нет — исправляет и пишет в журнал. Работает на
+     * потоке колбэков сети: приёмник вещания живёт на главном, а круг спит и зовёт ядро.
+     */
+    fun recheckNow() {
+        DefaultNetworkListener.post {
+            if (listener == null) return@post
+            recheck.afterEvent(reportCurrent())
+        }
+    }
+
+    /**
+     * T-038, A3: свежий круг по актуальной сети (повтор по таймеру, экран, Doze). Если монитор считает, что сети нет
+     * (`defaultNetwork == null`), а система держит живую сеть — колбэк `onAvailable` потерялся, берём сеть у системы.
+     * Ядру «сети нет» повторно НЕ шлём: каждое такое сообщение в ядре — пауза сети, запись в журнал и повторная проверка
+     * каналов (пачка соединений к входу).
+     */
+    private fun reportCurrent(): NetReport {
+        var network = defaultNetwork
+        if (network == null) {
+            if (listener == null) return NetReport.Told
+            network = systemDefaultNetwork() ?: return NetReport.Waiting
+            defaultNetwork = network
+            Log.w(TAG, "the monitor had no default network, the system has one: adopted")
+            ServiceEventLog.record(ServiceEventRules.NET_ADOPTED, ServiceSource.NETWORK)
+        }
+        return checkDefaultInterfaceUpdate(network)
+    }
+
+    /** Сеть по умолчанию по версии системы, но не VPN (так в upstream SFA): свой туннель за «сеть» не считаем. */
+    private fun systemDefaultNetwork(): Network? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
+        val network = Application.connectivity.activeNetwork ?: return null
+        val capabilities = Application.connectivity.getNetworkCapabilities(network) ?: return null
+        return if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) null else network
+    }
+
+    /**
      * Сообщить ядру об интерфейсе сети.
      *
-     * @return `true` — ядро в курсе (или сообщать некому: ядро ещё не подписалось); `false` — сеть есть, а интерфейс за все
-     *   попытки получить не удалось: ядро НЕ узнало (T-038, A1: раньше это был тихий выход).
+     * @return [NetReport.Told] — ядро в курсе (или сообщать некому: ядро ещё не подписалось); [NetReport.NotTold] — сеть есть,
+     *   а интерфейс за все попытки получить не удалось: ядро НЕ узнало (T-038, A1: раньше это был тихий выход);
+     *   [NetReport.Waiting] — сети нет, ядру об этом сообщено.
      */
-    private fun checkDefaultInterfaceUpdate(newNetwork: Network?): Boolean {
-        val listener = listener ?: return true
+    private fun checkDefaultInterfaceUpdate(newNetwork: Network?): NetReport {
+        val listener = listener ?: return NetReport.Told
         if (newNetwork == null) {
             listener.updateDefaultInterface("", -1, false, false)
-            return true
+            return NetReport.Waiting
         }
         // T-027, 7б: ядру сообщаем ОДИН раз. В линии 0.1.x здесь потерялся `break`: цикл после успеха звал
         // updateDefaultInterface все 10 раз (каждый вызов — полный обход сетей в getInterfaces()). Логика цикла — в
         // bg/policy/InterfaceUpdateRetry.kt (его гоняют тесты): успех — одно сообщение и выход.
         // T-038, A1: свойства сети берём ВНУТРИ попытки (как upstream SFA), результат читаем (см. [recheck]).
-        return InterfaceUpdateRetry.run(
+        val told = InterfaceUpdateRetry.run(
             lookup = {
                 val props = Application.connectivity.getLinkProperties(newNetwork)
                 if (props == null) {
@@ -118,5 +160,6 @@ object DefaultNetworkMonitor {
             },
             sleep = { Thread.sleep(it) },
         )
+        return if (told) NetReport.Told else NetReport.NotTold
     }
 }

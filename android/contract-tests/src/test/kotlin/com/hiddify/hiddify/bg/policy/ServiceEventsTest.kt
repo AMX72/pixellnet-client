@@ -191,6 +191,14 @@ class ServiceEventsTest {
             val l = ServiceEventFormat.format(ms(12, 0, 0), tz, d.kind, ServiceSource.NETWORK, 7, d.why)
             assertTrue(ServiceEventFormat.isValid(l), l)
         }
+        // A3: сторож взял сеть у системы — запись, по которой на телефоне видно, что колбэк потерялся
+        val adopted = ServiceEventRules.NET_ADOPTED
+        assertEquals(ServiceEventKind.NetRecovered, adopted.kind)
+        assertEquals("adopted", adopted.why)
+        assertEquals(
+            "2026-12-14T12:00:00+0500 net_recovered network pid=7 why=adopted",
+            ServiceEventFormat.format(ms(12, 0, 0), tz, adopted.kind, ServiceSource.NETWORK, 7, adopted.why),
+        )
     }
 
     // ------------------------------------------------------------ кто запустил

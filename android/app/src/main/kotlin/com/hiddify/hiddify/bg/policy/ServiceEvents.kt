@@ -138,16 +138,25 @@ object ServiceEventRules {
     /** Свойства есть, а интерфейса по имени нет или он не открылся. */
     const val WHY_NO_INTERFACE = "no_interface"
 
-    /** Повтор по таймеру (1, 2, 4, 8 с) дал результат. */
+    /** Повтор по таймеру (1, 2, 4, 8, 16 с, дальше каждые 30 с) дал результат. */
     const val WHY_TIMER = "timer"
 
     /** Новое сетевое событие дало результат раньше таймера. */
     const val WHY_EVENT = "event"
 
+    /**
+     * T-038, A3: сторож взял сеть у системы, потому что монитор считал, что сети нет (`defaultNetwork == null`), а система
+     * держала живую сеть. Запись доказывает, что колбэк `onAvailable` потерялся.
+     */
+    const val WHY_ADOPTED = "adopted"
+
     fun netUnseen(why: String): ServiceEventDraft = ServiceEventDraft(ServiceEventKind.NetUnseen, why)
 
     fun netRecovered(byTimer: Boolean): ServiceEventDraft =
         ServiceEventDraft(ServiceEventKind.NetRecovered, if (byTimer) WHY_TIMER else WHY_EVENT)
+
+    /** T-038, A3: сеть взята у системы (см. [WHY_ADOPTED]). */
+    val NET_ADOPTED = ServiceEventDraft(ServiceEventKind.NetRecovered, WHY_ADOPTED)
 }
 
 /**

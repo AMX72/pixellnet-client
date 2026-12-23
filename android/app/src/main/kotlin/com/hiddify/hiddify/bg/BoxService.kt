@@ -171,6 +171,11 @@ class BoxService(
                         serviceUpdateIdleMode()
                     }
                 }
+
+                // T-038, A3: один пересчёт «какую сеть знает ядро» на включение экрана; ядро повтор того же интерфейса отбрасывает
+                Intent.ACTION_SCREEN_ON -> {
+                    DefaultNetworkMonitor.recheckNow()
+                }
             }
         }
     }
@@ -376,6 +381,8 @@ class BoxService(
             //Mobile.pause()
         } else {
             Mobile.wake()
+            // T-038, A3: Mobile.wake() сеть заново не проверяет; после Doze ядро могло остаться на прежнем состоянии сети
+            DefaultNetworkMonitor.recheckNow()
 //            boxService?.wake()
         }
     }
@@ -515,6 +522,7 @@ class BoxService(
             ContextCompat.registerReceiver(service, receiver, IntentFilter().apply {
                 addAction(Action.SERVICE_CLOSE)
                 addAction(Action.LINK_STATE)
+                addAction(Intent.ACTION_SCREEN_ON)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
                 }

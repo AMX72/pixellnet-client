@@ -50,4 +50,65 @@ class NetworkMonitorWiringTest {
     fun `A2 - the default network is visible to all the threads that touch it`() {
         assertTrue(monitor.contains("@Volatile\n    var defaultNetwork: Network? = null"), "defaultNetwork пишут поток колбэков и служба, читает ещё и LocalResolver")
     }
+
+    // ------------------------------------------------------------ A3: сторож
+
+    private val box = Src.code("bg/BoxService.kt")
+
+    @Test
+    fun `A3 - the screen turning on and the end of Doze each ask the monitor for one recount`() {
+        // приёмник службы слушает SCREEN_ON и по нему зовёт пересчёт
+        val filter = box.substringAfter("ContextCompat.registerReceiver(service, receiver, IntentFilter().apply {").substringBefore("RECEIVER_NOT_EXPORTED")
+        assertTrue(filter.contains("addAction(Intent.ACTION_SCREEN_ON)"), filter)
+        val receiver = box.substringAfter("private val receiver = object : BroadcastReceiver() {").substringBefore("private var activeProfileName")
+        val screen = receiver.substringAfter("Intent.ACTION_SCREEN_ON -> {").substringBefore("}")
+        assertTrue(screen.contains("DefaultNetworkMonitor.recheckNow()"), screen)
+        // выход из Doze: после Mobile.wake(), вход в Doze — ничего не делаем
+        val idle = box.substringAfter("private fun serviceUpdateIdleMode() {").substringBefore("private fun stopFrom(")
+        val awake = idle.substringAfter("} else {")
+        assertTrue(awake.contains("Mobile.wake()") && awake.contains("DefaultNetworkMonitor.recheckNow()"), idle)
+        assertTrue(awake.indexOf("Mobile.wake()") < awake.indexOf("DefaultNetworkMonitor.recheckNow()"), idle)
+        assertFalse(idle.substringBefore("} else {").contains("recheckNow"), "в Doze пересчёта нет: там и сети-то нет")
+        // и больше пересчёт никто не зовёт: два места в службе, ни одного другого
+        assertEquals(2, Regex("""DefaultNetworkMonitor\.recheckNow\(\)""").findAll(box).count())
+    }
+
+    @Test
+    fun `A3 - the recount runs on the network thread and does nothing while the core is not subscribed`() {
+        val now = monitor.substringAfter("fun recheckNow() {").substringBefore("private fun reportCurrent()")
+        assertTrue(now.contains("DefaultNetworkListener.post {"), "приёмник вещания — на главном потоке, круг спит и зовёт ядро: нужен поток сети\n$now")
+        assertTrue(now.contains("if (listener == null) return@post"), now)
+        assertTrue(now.contains("recheck.afterEvent(reportCurrent())"), now)
+        assertTrue(listener.contains("fun post(task: () -> Unit) {"), listener)
+        assertTrue(listener.substringAfter("fun post(task: () -> Unit) {").substringBefore("private").contains("callbackHandler.post {"))
+    }
+
+    @Test
+    fun `A3 - the watchdog never repeats the no-network message to the core, and takes the system network only when it has none`() {
+        // «сети нет» ядру шлёт ОДНО место — круг по событию; каждое такое сообщение в ядре — пауза сети и повторная проверка каналов
+        assertEquals(1, Regex("""-1, false, false""").findAll(monitor).count())
+        val current = monitor.substringAfter("private fun reportCurrent(): NetReport {").substringBefore("private fun systemDefaultNetwork()")
+        assertFalse(current.contains("updateDefaultInterface("), current)
+        assertFalse(current.contains("-1"), current)
+        assertTrue(current.contains("val network = defaultNetwork") || current.contains("var network = defaultNetwork"), current)
+        // чужую сеть берём только когда своей нет
+        assertTrue(current.contains("if (network == null) {"), current)
+        assertTrue(current.contains("systemDefaultNetwork() ?: return NetReport.Waiting"), current)
+        assertTrue(current.contains("ServiceEventLog.record(ServiceEventRules.NET_ADOPTED, ServiceSource.NETWORK)"), current)
+        // у системы спрашиваем сеть без VPN: свой туннель за «сеть» не считаем
+        val system = monitor.substringAfter("private fun systemDefaultNetwork(): Network? {").substringBefore("private fun checkDefaultInterfaceUpdate(")
+        assertTrue(system.contains("Application.connectivity.activeNetwork"), system)
+        assertTrue(system.contains("NetworkCapabilities.TRANSPORT_VPN"), system)
+        assertTrue(system.contains("Build.VERSION_CODES.M"), system)
+    }
+
+    @Test
+    fun `A3 - every kind of circle result is told to the recheck, and the timer is the one and only`() {
+        // ожидание сети идёт через те же `afterEvent` и `attempt`: ни отдельного таймера, ни второго Handler
+        assertFalse(monitor.contains("Handler("), "второго таймера нет")
+        assertFalse(monitor.contains("Timer("), "второго таймера нет")
+        assertFalse(monitor.contains("GlobalScope.launch") && monitor.contains("delay("), "и корутинного тоже")
+        assertEquals(1, Regex("""NetworkRecheck\(""").findAll(monitor).count())
+        assertEquals(1, Regex("""postDelayed\(""").findAll(monitor).count())
+    }
 }

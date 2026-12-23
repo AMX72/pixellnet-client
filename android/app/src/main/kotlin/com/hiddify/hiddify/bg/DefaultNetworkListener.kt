@@ -141,6 +141,20 @@ object DefaultNetworkListener {
 
     fun cancelDelayed(token: Any) = callbackHandler.removeCallbacksAndMessages(token)
 
+    /**
+     * T-038, A3: выполнить [task] сейчас, но на потоке колбэков сети: сигнал «экран включился» и «Doze кончился» приходит на
+     * главном потоке, а круг спит и зовёт ядро — ему не место на главном. Порядок с сетевыми событиями сохраняется.
+     */
+    fun post(task: () -> Unit) {
+        callbackHandler.post {
+            try {
+                task()
+            } catch (e: Exception) {
+                Log.w(TAG, "network task failed: ${e.javaClass.simpleName}")
+            }
+        }
+    }
+
     // NB: this runs on callbackHandler's thread (`network-callback`), or in ConnectivityThread below API 26 where no handler
     // can be passed. The actor is unconfined, so its listeners run here too: they probe the new interface with retries and
     // must never reach the main thread.
