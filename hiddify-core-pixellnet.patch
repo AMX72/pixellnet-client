@@ -3416,3 +3416,246 @@ index debdb89..a2f65d0 100644
  				out.GroupSelectedTagDisplay = &stg
  			}
  		}
+diff --git a/hiddify-sing-box/common/monitoring/h_link_index_test.go b/hiddify-sing-box/common/monitoring/h_link_index_test.go
+new file mode 100644
+index 000000000..763665f5c
+--- /dev/null
++++ b/hiddify-sing-box/common/monitoring/h_link_index_test.go
+@@ -0,0 +1,185 @@
++package monitoring
++
++import (
++	"context"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/adapter/htest"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/json/badoption"
++	M "github.com/sagernet/sing/common/metadata"
++
++	"github.com/stretchr/testify/require"
++)
++
++// T-038 (M2): the address the monitor tests by (currentLinkIndex) does not drift. A cycle begins at
++// the first address; what moves it is an address at which something answered, not a round in
++// which nothing did.
++
++// linkRig is a monitor with one channel, whose test addresses are served by one local server: a
++// request to the path of an address is answered while that address is up, and refused otherwise.
++type linkRig struct {
++	monitor *OutboundMonitoring
++	// urls are the monitor's addresses, in order
++	urls []string
++	// up says whether the server answers each address's path
++	up []atomic.Bool
++	// hits counts the requests to the addresses' paths: one for each test made at an address
++	hits atomic.Int32
++}
++
++func newLinkRig(t *testing.T, addresses int) *linkRig {
++	t.Helper()
++	rig := &linkRig{up: make([]atomic.Bool, addresses)}
++	paths := make(map[string]int, addresses)
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		index, known := paths[r.URL.Path]
++		if known {
++			rig.hits.Add(1)
++		}
++		if !known || !rig.up[index].Load() {
++			// a URL test fails on a broken connection, not on a status: cut it
++			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
++				conn.Close()
++			}
++			return
++		}
++		time.Sleep(3 * time.Millisecond) // a delay of 0 ms reads as "not measured"
++		w.WriteHeader(http.StatusNoContent)
++	}))
++	t.Cleanup(server.Close)
++	for i := range addresses {
++		path := "/address" + string(rune('0'+i))
++		paths[path] = i
++		rig.urls = append(rig.urls, server.URL+path)
++	}
++	var dialer net.Dialer
++	serverAddr := M.ParseSocksaddr(server.Listener.Addr().String())
++	channel := &fakeOutbound{tag: "channel", dial: func(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++		return dialer.DialContext(ctx, network, serverAddr.String())
++	}}
++	grp := &fakeGroup{fakeOutbound: fakeOutbound{tag: "grp"}, all: []string{"channel"}}
++	rig.monitor = newTestMonitor(t, nil, option.MonitoringOptions{
++		Interval:       badoption.Duration(time.Hour),
++		Workers:        1,
++		URLs:           rig.urls,
++		URLTestTimeout: badoption.Duration(2 * time.Second),
++	}, channel, grp)
++	require.NoError(t, htest.Start(rig.monitor, adapter.StartStateInitialize))
++	rig.monitor.workerWG.Add(1)
++	go rig.monitor.workerLoop()
++	return rig
++}
++
++func (r *linkRig) allUp(up bool) {
++	for i := range r.up {
++		r.up[i].Store(up)
++	}
++}
++
++// cycle runs one cycle and waits for it to end. The channel is due in it, as in a cycle after a
++// network change (retestAll marks every outbound invalid) or after the interval.
++func (r *linkRig) cycle(t *testing.T) {
++	t.Helper()
++	for _, state := range r.monitor.reg().outbounds {
++		state.mu.Lock()
++		state.invalid = true
++		state.mu.Unlock()
++	}
++	require.Eventually(t, func() bool { return r.monitor.startCycleOnce() }, 5*time.Second, 10*time.Millisecond, "a cycle is running")
++	require.Eventually(t, func() bool { return !r.monitor.cycleRunning.Load() }, 15*time.Second, 10*time.Millisecond, "the cycle ends")
++}
++
++func (r *linkRig) index() uint32 { return r.monitor.currentLinkIndex.Load() }
++
++// A cycle begins at the first address, whatever the index was left at: the first address that
++// works is the one it ends on.
++func TestH_LinkIndexCycleBeginsAtTheFirstAddress(t *testing.T) {
++	rig := newLinkRig(t, 4)
++	rig.allUp(true)
++	rig.monitor.currentLinkIndex.Store(3) // left there by an earlier cycle (or by 0.1.109)
++
++	rig.cycle(t)
++
++	require.EqualValues(t, 0, rig.index(), "the first address works: the cycle ends on it")
++	require.EqualValues(t, 1, rig.hits.Load(), "one test, at the first address")
++}
++
++// An address at which something answered stays for the tests asked for between cycles, and the
++// next cycle tries the first again: when the first is back, the index is back.
++func TestH_LinkIndexKeepsTheAddressThatWorkedAndGoesBack(t *testing.T) {
++	rig := newLinkRig(t, 4)
++	rig.up[2].Store(true)
++	rig.up[3].Store(true)
++
++	rig.cycle(t)
++	require.EqualValues(t, 2, rig.index(), "the first two addresses fail, the third answers")
++	require.EqualValues(t, 3, rig.hits.Load(), "a test at each address up to the one that answered")
++
++	rig.up[0].Store(true)
++	rig.cycle(t)
++	require.EqualValues(t, 0, rig.index(), "the first address is back: so is the index")
++}
++
++// A round in which nothing answered at any address says nothing about the addresses: the index
++// is the first (it used to be left three steps along, and stay there).
++func TestH_LinkIndexAFailedRoundLeavesTheFirstAddress(t *testing.T) {
++	rig := newLinkRig(t, 4)
++	rig.allUp(false)
++
++	rig.cycle(t)
++	require.EqualValues(t, 0, rig.index(), "no address answered: none is better than another")
++	require.EqualValues(t, 4, rig.hits.Load(), "every address was tried")
++
++	rig.cycle(t)
++	require.EqualValues(t, 0, rig.index(), "and the next failed round does not move it either")
++}
++
++// The index never leaves the range of the addresses.
++func TestH_LinkIndexStaysInRange(t *testing.T) {
++	for addresses := 1; addresses <= 4; addresses++ {
++		rig := newLinkRig(t, addresses)
++		rig.allUp(false)
++		rig.cycle(t)
++		require.Less(t, rig.index(), uint32(addresses))
++		rig.up[addresses-1].Store(true)
++		rig.cycle(t)
++		require.EqualValues(t, addresses-1, rig.index())
++	}
++}
++
++// With no network (the platform told so) every test fails for that, whatever the address: the
++// cycle does not go on to the next address, and each stage it skips is a round of connections to
++// the servers of all the channels that is not made.
++func TestH_LinkIndexNoStagesWhileThereIsNoNetwork(t *testing.T) {
++	rig := newLinkRig(t, 4)
++	rig.allUp(false)
++	rig.monitor.pause.NetworkPause()
++
++	rig.cycle(t)
++	require.EqualValues(t, 1, rig.hits.Load(), "one stage only: the other addresses would fail the same")
++	require.EqualValues(t, 0, rig.index())
++
++	rig.monitor.pause.NetworkWake()
++	rig.allUp(false)
++	before := rig.hits.Load()
++	rig.cycle(t)
++	require.EqualValues(t, 4, rig.hits.Load()-before, "with the network back a failed round tries every address")
++}
++
++// The same while the device sleeps.
++func TestH_LinkIndexNoStagesWhileTheDeviceSleeps(t *testing.T) {
++	rig := newLinkRig(t, 4)
++	rig.allUp(false)
++	rig.monitor.pause.DevicePause()
++
++	rig.cycle(t)
++	require.EqualValues(t, 1, rig.hits.Load())
++	require.EqualValues(t, 0, rig.index())
++}
+diff --git a/hiddify-sing-box/common/monitoring/outbound_monitoring.go b/hiddify-sing-box/common/monitoring/outbound_monitoring.go
+index 6d5035ea8..98e6ad533 100644
+--- a/hiddify-sing-box/common/monitoring/outbound_monitoring.go
++++ b/hiddify-sing-box/common/monitoring/outbound_monitoring.go
+@@ -810,21 +810,44 @@ func (m *OutboundMonitoring) runCycle() {
+ 		}
+ 	}()
+ 
+-	for idx, _ := range m.urls {
++	// T-038 (M2): a cycle begins at the first address, and the address a cycle ends on is the one
++	// the tests asked for between cycles use. The index used to move one step on every stage in
++	// which no test succeeded and never came back (a round that failed everywhere moved it three
++	// steps of four), so after one network blink the "ms" button measured by another address for
++	// good. Now only evidence moves it: an address at which something answered stays until the
++	// next cycle, which tries the first again; a round in which nothing answered anywhere says
++	// nothing about the addresses, and leaves the first.
++	m.currentLinkIndex.Store(0)
++	for idx := range m.urls {
+ 		outcomes := m.runStage(cycleID, tags)
++		if m.ctx.Err() != nil || len(outcomes) == 0 { // closed, or nothing was tested: no evidence
++			return
++		}
+ 		success := 0
+ 		for _, result := range outcomes {
+ 			if result.err == nil {
+ 				success++
+ 			}
+ 		}
+-		if success > 0 || idx == len(m.urls)-1 {
++		if success > 0 {
++			return
++		}
++		if idx == len(m.urls)-1 || m.networkDown() {
++			// with no network another address fails the same, and each stage is a round of
++			// connections to every channel's server
++			m.currentLinkIndex.Store(0)
+ 			return
+ 		}
+-		m.currentLinkIndex.Store((m.currentLinkIndex.Load() + 1) % uint32(len(m.urls)))
++		m.currentLinkIndex.Store(uint32(idx + 1))
+ 	}
+ }
+ 
++// networkDown reports that the platform has told there is no network, or the device sleeps:
++// tests made now fail for that, whatever the address.
++func (m *OutboundMonitoring) networkDown() bool {
++	return m.pause != nil && (m.pause.IsNetworkPaused() || m.pause.IsDevicePaused())
++}
++
+ func (m *OutboundMonitoring) runStage(cycleID uint64, tags []string) []testOutcome {
+ 	resultCh := make(chan testOutcome, len(tags))
+ 
