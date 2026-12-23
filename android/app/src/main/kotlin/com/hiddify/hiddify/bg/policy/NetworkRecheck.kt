@@ -31,7 +31,9 @@ enum class NetReport {
  *  - в обоих случаях один отложенный повтор с нарастающей паузой 1, 2, 4, 8, 16 с, дальше каждые 30 с ([delayMs]).
  *    Таймер ОДИН: любое новое сетевое событие снимает его ([afterEvent]), потому что само делает свежий круг по актуальной сети;
  *  - удачный круг после неудачи — запись «восстановилось» ([onRecovered]), таймер останавливается;
- *  - [NetReport.Idle] (ядро не подписано, монитор остановлен) — не «удача»: таймера нет, серия закрыта молча, записи нет.
+ *  - [NetReport.Idle] (ядро не подписано, монитор остановлен) — не «удача»: таймера нет, серия закрыта молча, записи нет;
+ *  - пара «неудача + восстановилось» пишется в журнал не чаще раза в 10 минут ([JournalGate]) и всегда целиком: нет записи о
+ *    неудаче — нет и записи о восстановлении; остальное идёт только в logcat (флаг `journal` в обратных вызовах).
  *
  * В обычной работе (круг удался с первого раза) ничего не запускается: таймера нет, записей нет. Таймер живёт только пока
  * ядро не знает актуальной сети; цена одного тика — несколько вызовов системы, а сам таймер идёт по `uptimeMillis` и
@@ -47,8 +49,18 @@ class NetworkRecheck(
     private val cancelScheduled: () -> Unit,
     /** Свежий круг по актуальной сети. Исключение — как [NetReport.NotTold]. */
     private val attempt: () -> NetReport,
-    private val onFirstFailure: () -> Unit = {},
-    private val onRecovered: (byTimer: Boolean) -> Unit = {},
+    /** Затвор журнала: пара «неудача + восстановилось» пишется не чаще одного раза в 10 минут (T-038, ревью, п. 6). */
+    private val journalGate: JournalGate = JournalGate(),
+    /**
+     * Серия неудач началась. [journal] — затвор открыт, запись в `service-events.log` делать; закрыт — только logcat.
+     * Ровно один вызов на серию.
+     */
+    private val onFirstFailure: (journal: Boolean) -> Unit = {},
+    /**
+     * После неудачи ядро наконец узнало сеть. [journal] — `true` ТОЛЬКО если запись о неудаче этой серии была сделана:
+     * пара пишется вместе или не пишется вовсе.
+     */
+    private val onRecovered: (byTimer: Boolean, journal: Boolean) -> Unit = { _, _ -> },
 ) {
     companion object {
         /** Первые паузы между повторами; дальше — [CAP_MS]. */
@@ -64,8 +76,14 @@ class NetworkRecheck(
     /** Поколение: любое событие и [reset] увеличивают его, и отложенный круг прежнего поколения свой результат выбрасывает. */
     private var generation = 0
 
-    /** Серия неудач идёт (запись [onFirstFailure] уже сделана, записи [onRecovered] ещё нет). */
+    /** Серия неудач идёт ([onFirstFailure] уже вызван, [onRecovered] ещё нет). */
     private var failed = false
+
+    /**
+     * Запись о неудаче этой серии сделана (затвор был открыт): значит, и «восстановилось» надо записать, пара целая.
+     * Значимо только пока [failed]; новая серия выставляет заново, поэтому при её окончании сбрасывать не нужно.
+     */
+    private var pairWritten = false
 
     /** Какая по счёту пауза следующая; новое сетевое событие начинает отсчёт заново. */
     private var step = 0
@@ -94,14 +112,15 @@ class NetworkRecheck(
                 step = 0
                 if (failed) {
                     failed = false
-                    onRecovered(byTimer)
+                    onRecovered(byTimer, pairWritten)
                 }
             }
 
             NetReport.NotTold -> {
                 if (!failed) {
                     failed = true
-                    onFirstFailure()
+                    pairWritten = journalGate.tryOpen()
+                    onFirstFailure(pairWritten)
                 }
                 arm()
             }

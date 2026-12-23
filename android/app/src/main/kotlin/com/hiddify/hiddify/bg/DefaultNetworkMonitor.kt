@@ -3,12 +3,14 @@ package com.hiddify.hiddify.bg
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import com.hiddify.hiddify.Application
 import com.hiddify.core.libbox.InterfaceUpdateListener
 import com.hiddify.hiddify.bg.policy.AdoptionConfirm
 import com.hiddify.hiddify.bg.policy.InterfaceRef
 import com.hiddify.hiddify.bg.policy.InterfaceUpdateRetry
+import com.hiddify.hiddify.bg.policy.JournalGate
 import com.hiddify.hiddify.bg.policy.NetReport
 import com.hiddify.hiddify.bg.policy.NetworkRecheck
 import com.hiddify.hiddify.bg.policy.ServiceEventRules
@@ -43,6 +45,12 @@ object DefaultNetworkMonitor {
     private var lastWhy = ServiceEventRules.WHY_NO_INTERFACE
 
     /**
+     * T-038 (ревью, п. 6): в `service-events.log` записи монитора сети — не чаще одной пары (или одной записи `adopted`) за
+     * 10 минут, иначе дребезжащая сеть вытеснит из кольца на 20 строк записи о запусках и остановках службы. В logcat пишем всё.
+     */
+    private val journalGate = JournalGate(nowMs = { SystemClock.elapsedRealtime() })
+
+    /**
      * T-038, A1 и A3: самолечение. Круг не смог сообщить ядру интерфейс (A1) или сети по умолчанию нет (A3) — не молчим и
      * не ждём вслепую следующего колбэка Android: запись в журнал при неудаче и повторный круг через 1, 2, 4, 8, 16 с,
      * дальше каждые 30 с, пока ядро не узнает актуальной сети. Логика и числа — `bg/policy/NetworkRecheck.kt` (её гоняют
@@ -52,13 +60,18 @@ object DefaultNetworkMonitor {
         schedule = { delayMs, task -> DefaultNetworkListener.postDelayed(recheckToken, delayMs, task) },
         cancelScheduled = { DefaultNetworkListener.cancelDelayed(recheckToken) },
         attempt = { reportCurrent() },
-        onFirstFailure = {
-            Log.w(TAG, "the core was not told about the default network interface (${lastWhy}): will retry")
-            ServiceEventLog.record(ServiceEventRules.netUnseen(lastWhy), ServiceSource.NETWORK)
+        journalGate = journalGate,
+        onFirstFailure = { journal ->
+            Log.w(TAG, "the core was not told about the default network interface (${lastWhy}): will retry (journal=$journal)")
+            if (journal) {
+                ServiceEventLog.record(ServiceEventRules.netUnseen(lastWhy), ServiceSource.NETWORK)
+            }
         },
-        onRecovered = { byTimer ->
-            Log.i(TAG, "the core was told about the default network interface after a failure (by_timer=$byTimer)")
-            ServiceEventLog.record(ServiceEventRules.netRecovered(byTimer), ServiceSource.NETWORK)
+        onRecovered = { byTimer, journal ->
+            Log.i(TAG, "the core was told about the default network interface after a failure (by_timer=$byTimer, journal=$journal)")
+            if (journal) {
+                ServiceEventLog.record(ServiceEventRules.netRecovered(byTimer), ServiceSource.NETWORK)
+            }
         },
     )
 
@@ -156,7 +169,9 @@ object DefaultNetworkMonitor {
     /** Сторож взял сеть у системы и ядро её узнало: колбэк `onAvailable` потерялся (запись — прямое доказательство). */
     private fun journalAdopted() {
         Log.w(TAG, "the monitor had no default network, the system had one for two looks in a row: adopted, the core was told")
-        ServiceEventLog.record(ServiceEventRules.NET_ADOPTED, ServiceSource.NETWORK)
+        if (journalGate.tryOpen()) {
+            ServiceEventLog.record(ServiceEventRules.NET_ADOPTED, ServiceSource.NETWORK)
+        }
     }
 
     /** Сеть по умолчанию по версии системы, но не VPN (так в upstream SFA): свой туннель за «сеть» не считаем. */

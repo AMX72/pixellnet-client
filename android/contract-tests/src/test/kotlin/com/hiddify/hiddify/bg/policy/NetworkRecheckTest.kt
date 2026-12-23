@@ -17,12 +17,25 @@ class NetworkRecheckTest {
         var attempts = 0
         val journal = mutableListOf<String>()
 
+        /** Всё, что дошло бы до logcat (со знаком «в журнал» или «затвор закрыт»). */
+        val heard = mutableListOf<String>()
+
+        /** Часы затвора журнала, мс. Десять минут проходят одной строкой: `r.now += JournalGate.GAP_MS`. */
+        var now = 0L
+
         val recheck = NetworkRecheck(
             schedule = { d, t -> pending = d to t; delays.add(d) },
             cancelScheduled = { pending = null; cancels++ },
             attempt = { attempts++; if (results.isEmpty()) NetReport.NotTold else results.removeAt(0) },
-            onFirstFailure = { journal.add("unseen") },
-            onRecovered = { journal.add(if (it) "recovered_timer" else "recovered_event") },
+            journalGate = JournalGate(nowMs = { now }),
+            onFirstFailure = { j ->
+                heard.add(if (j) "unseen" else "unseen(muted)")
+                if (j) journal.add("unseen")
+            },
+            onRecovered = { timer, j ->
+                heard.add(if (j) "recovered" else "recovered(muted)")
+                if (j) journal.add(if (timer) "recovered_timer" else "recovered_event")
+            },
         )
 
         /** Время дошло до отложенной задачи. */
@@ -77,7 +90,8 @@ class NetworkRecheckTest {
         r.recheck.afterEvent(NetReport.Told) // пришло событие и оно удалось
         assertNull(r.pending)
         assertEquals(listOf("unseen", "recovered_event"), r.journal)
-        // новая серия неудач после восстановления — это снова «первая» неудача: запись о ней есть, таймер снова с 1 с
+        // новая серия неудач после восстановления — это снова «первая» неудача: запись о ней есть (через 10 минут), таймер снова с 1 с
+        r.now += JournalGate.GAP_MS
         r.recheck.afterEvent(NetReport.NotTold)
         assertEquals(2, r.journal.count { it == "unseen" })
         assertEquals(1_000L, r.delays.last())
@@ -114,7 +128,7 @@ class NetworkRecheckTest {
                 NetReport.Told
             },
             onFirstFailure = { journal.add("unseen") },
-            onRecovered = { journal.add("recovered") },
+            onRecovered = { _, _ -> journal.add("recovered") },
         )
         recheck.afterEvent(NetReport.NotTold)
         val first = pending!!
@@ -130,9 +144,81 @@ class NetworkRecheckTest {
         r.recheck.afterEvent(NetReport.NotTold)
         r.recheck.reset()
         assertNull(r.pending)
-        // следующая неудача — снова «первая»: запись о ней есть
+        // следующая неудача — снова «первая»: запись о ней есть (затвор журнала открыт через 10 минут)
+        r.now += JournalGate.GAP_MS
         r.recheck.afterEvent(NetReport.NotTold)
         assertEquals(listOf("unseen", "unseen"), r.journal)
+    }
+
+    // ------------------------------------------------------------ ревью, п. 6: пара записей — не чаще раза в 10 минут
+
+    @Test
+    fun `review 6 - the first pair is written, a second pair within 10 minutes is only heard in logcat, both its lines`() {
+        val r = Rig()
+        r.recheck.afterEvent(NetReport.NotTold)
+        r.recheck.afterEvent(NetReport.Told)
+        assertEquals(listOf("unseen", "recovered_event"), r.journal)
+        r.now += JournalGate.GAP_MS - 1 // почти десять минут
+        r.recheck.afterEvent(NetReport.NotTold)
+        r.recheck.afterEvent(NetReport.Told)
+        assertEquals(listOf("unseen", "recovered_event"), r.journal, "вторая пара в файл не попала")
+        assertEquals(listOf("unseen", "recovered", "unseen(muted)", "recovered(muted)"), r.heard, "в logcat — обе")
+    }
+
+    @Test
+    fun `review 6 - exactly 10 minutes after the first pair the gate is open again`() {
+        val r = Rig()
+        r.recheck.afterEvent(NetReport.NotTold)
+        r.recheck.afterEvent(NetReport.Told)
+        r.now += JournalGate.GAP_MS
+        r.recheck.afterEvent(NetReport.NotTold)
+        r.recheck.afterEvent(NetReport.Told)
+        assertEquals(listOf("unseen", "recovered_event", "unseen", "recovered_event"), r.journal)
+    }
+
+    @Test
+    fun `review 6 - a pair is whole - the recovered line follows its unseen even if the gate would be closed by then`() {
+        val r = Rig()
+        r.recheck.afterEvent(NetReport.NotTold) // unseen записана, затвор закрылся на 10 минут
+        r.now += 1_000 // восстановилось через секунду, затвор ещё закрыт
+        r.recheck.afterEvent(NetReport.Told)
+        assertEquals(listOf("unseen", "recovered_event"), r.journal, "recovered не зависит от затвора: пара пишется целиком")
+    }
+
+    @Test
+    fun `review 6 - a muted unseen has no recovered line either, no orphan recovered in the journal`() {
+        val r = Rig()
+        r.recheck.afterEvent(NetReport.NotTold)
+        r.recheck.afterEvent(NetReport.Told) // первая пара записана
+        r.now += 1_000
+        r.recheck.afterEvent(NetReport.NotTold) // затвор закрыт: unseen не пишем
+        r.recheck.afterEvent(NetReport.Told)
+        assertEquals(1, r.journal.count { it == "unseen" })
+        assertEquals(1, r.journal.count { it.startsWith("recovered") }, "«восстановилось» без своей неудачи в журнал не идёт")
+    }
+
+    @Test
+    fun `review 6 - a series closed without recovery (idle, reset) leaves no open pair for the next series`() {
+        val r = Rig()
+        r.recheck.afterEvent(NetReport.NotTold) // unseen записана
+        r.recheck.reset() // служба остановлена, пара осталась «открытой» без recovered
+        r.now += 1_000
+        r.recheck.afterEvent(NetReport.NotTold) // затвор закрыт: unseen не пишем
+        r.recheck.afterEvent(NetReport.Told) // и «восстановилось» к чужой записи не пристёгиваем
+        assertEquals(listOf("unseen"), r.journal)
+    }
+
+    @Test
+    fun `review 6 - flapping network for an hour writes at most six pairs`() {
+        val r = Rig()
+        var t = 0L
+        repeat(120) { // каждые 30 с неудача и восстановление
+            r.now = t
+            r.recheck.afterEvent(NetReport.NotTold)
+            r.recheck.afterEvent(NetReport.Told)
+            t += 30_000
+        }
+        assertEquals(6 * 2, r.journal.size, "час = шесть пар по десять минут, 12 строк в кольце на 20, а не 240")
     }
 
     @Test
@@ -144,6 +230,7 @@ class NetworkRecheckTest {
         assertNull(r.pending, "таймера нет")
         assertEquals(listOf("unseen"), r.journal, "ложного «восстановилось» нет: ядро ничего не узнало")
         // новая неудача после этого — снова первая в серии
+        r.now += JournalGate.GAP_MS
         r.recheck.afterEvent(NetReport.NotTold)
         assertEquals(listOf("unseen", "unseen"), r.journal)
         assertEquals(1_000L, r.delays.last())
