@@ -280,6 +280,25 @@ jobs:
         working-directory: hiddify-core
         run: go test -count=1 -v -ldflags=-checklinkname=0 -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_grpc,with_awg,tfogo_checklinkname0,with_conntrack" -run Monitoring ./v2/config/pixellnettest/
 
+      # T-038 (23.12): the core recovers after the network goes and comes back (a Wi-Fi blink, sleep of the PC, a change of network).
+      # The patch carries parts for hiddify-sing-box and its sing-tun (paths hiddify-sing-box/...), applied by the same git apply.
+      # Gate before the build, on the patched tree: the interface monitor of sing-tun looks for the default route again by itself
+      # and after a wake-up; the Android monitor (libbox) and the "race" branch look for an interface the platform named and did not
+      # list yet; the monitor's test address begins each cycle at the first and does not move while there is no network; the
+      # auto group takes back a one-flow channel (QUIC, AnyTLS); repeats of the same network do nothing; the test addresses are
+      # http only and the DNS rule for their hosts asks A answers only.
+      - name: Core network recovery tests (T-038) - gate
+        working-directory: hiddify-core
+        run: |
+          set -e
+          TAGS="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_grpc,with_awg,tfogo_checklinkname0,with_conntrack"
+          go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestNoRoute|TestRecheckNow|TestOtherErrorsStartNoRouteLooks' github.com/sagernet/sing-tun
+          go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestH_LinkIndex' github.com/sagernet/sing-box/common/monitoring
+          go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestH_Resume|TestH_TheSystem|TestH_Wait|TestH_Update|TestH_InterfaceList|TestH_Repeated' github.com/sagernet/sing-box/route
+          go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestH_Monitor' github.com/sagernet/sing-box/experimental/libbox
+          go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestH_Pool' github.com/sagernet/sing-box/protocol/group/balancer
+          go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestURLs|TestAutoGroup|TestHostsDNS' ./v2/config/pixellnettest/
+
       - name: Build hiddify-core Android AAR (from source with PIXELLNET patches)
         working-directory: hiddify-core
         run: |

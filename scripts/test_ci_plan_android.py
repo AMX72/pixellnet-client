@@ -342,6 +342,55 @@ class CoreFlagsAndPprofWorkflowTests(unittest.TestCase):
         self.assertIn("-\tstatic.globalPlatformInterface = platformInterface\n", patch)
         self.assertIn("./v2/grpcguard/ ./v2/grpcguard/hcoretest/", self.wf)
 
+    def test_core_network_recovery_gate_runs_after_the_patch_and_before_the_build_in_both_workflows(self):
+        # T-038 (23.12): тесты восстановления сети (sing-tun, монитор, libbox, route, пул «Автовыбора», адреса проверки)
+        # идут по пропатченному дереву до сборки; патч один и тот же для двух систем
+        windows = self._read(".github", "workflows", "build-windows.yml")
+        for name, wf, build in (("android", self.wf, "make android TAGS="), ("windows", windows, "make windows-amd64")):
+            gate = wf.index("Core network recovery tests (T-038) - gate")
+            self.assertLess(wf.index("git apply ../hiddify-core-pixellnet.patch"), gate, name)
+            self.assertLess(gate, wf.index(build), name)
+            step = wf[gate:wf.index(build)]
+            for package in ("github.com/sagernet/sing-tun", "github.com/sagernet/sing-box/common/monitoring",
+                            "github.com/sagernet/sing-box/route", "github.com/sagernet/sing-box/experimental/libbox",
+                            "github.com/sagernet/sing-box/protocol/group/balancer", "./v2/config/pixellnettest/"):
+                self.assertIn(package, step, name)
+            self.assertIn("set -e", step, "первая упавшая проверка останавливает шаг: " + name)
+
+    def test_the_core_patch_carries_the_network_recovery_changes_and_their_tests(self):
+        patch = self._read("hiddify-core-pixellnet.patch")
+        for path in (
+            "hiddify-sing-box/replace/sing-tun/monitor_shared.go",  # повтор поиска маршрута, RecheckNow
+            "hiddify-sing-box/replace/sing-tun/h_monitor_no_route_test.go",
+            "hiddify-sing-box/route/network.go",  # проверка после сна, ветка «race»
+            "hiddify-sing-box/route/h_interface_wait.go",
+            "hiddify-sing-box/route/h_interface_wait_test.go",
+            "hiddify-sing-box/route/h_power_resume_test.go",
+            "hiddify-sing-box/route/h_interface_repeat_test.go",
+            "hiddify-sing-box/experimental/libbox/monitor.go",  # G1: повтор, дедуп «сети нет»
+            "hiddify-sing-box/experimental/libbox/h_monitor_retry_test.go",
+            "hiddify-sing-box/experimental/libbox/h_monitor_repeat_test.go",
+            "hiddify-sing-box/common/monitoring/outbound_monitoring.go",  # M2
+            "hiddify-sing-box/common/monitoring/h_link_index_test.go",
+            "hiddify-sing-box/protocol/group/balancer/h_pool.go",  # возврат на канал с одним потоком
+            "hiddify-sing-box/protocol/group/balancer/h_pool_preferred_test.go",
+            "hiddify-sing-box/option/balancer.go",
+            "v2/config/pixellnettest/test_urls_test.go",  # M1
+            "v2/config/pixellnettest/test_hosts_dns_test.go",  # ipv4_only для доменов проверки
+            "v2/config/pixellnettest/auto_preferred_test.go",
+        ):
+            self.assertIn("diff --git a/%s b/%s\n" % (path, path), patch, path)
+        # пути подмодулей идут ПОСЛЕ всех путей самого ядра: тест про Makefile (первая часть) и разбор по «a/v2/» их не задевают
+        self.assertGreater(patch.index("diff --git a/hiddify-sing-box/"), patch.rindex("diff --git a/v2/"))
+        # M1: в списке адресов проверки нет https-адресов
+        self.assertIn('+\t"http://connectivitycheck.gstatic.com/generate_204",\n', patch)
+        self.assertNotIn('+\t\t"https://www.google.com/generate_204"', patch)
+        # повтор поиска маршрута: 1, 2, 5, 10 и 30 секунд
+        self.assertIn(
+            "var noRouteRetryDelays = []time.Duration{time.Second, 2 * time.Second, 5 * time.Second, 10 * time.Second, 30 * time.Second}",
+            patch,
+        )
+
 
 class EntrypointTests(unittest.TestCase):
     def test_every_flutter_build_uses_main_prod(self):
