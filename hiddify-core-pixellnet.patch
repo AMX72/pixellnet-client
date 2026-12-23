@@ -4268,10 +4268,10 @@ index 000000000..80d03baa3
 +}
 diff --git a/hiddify-sing-box/experimental/libbox/h_monitor_retry_test.go b/hiddify-sing-box/experimental/libbox/h_monitor_retry_test.go
 new file mode 100644
-index 000000000..2c039c062
+index 000000000..c66356efa
 --- /dev/null
 +++ b/hiddify-sing-box/experimental/libbox/h_monitor_retry_test.go
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,270 @@
 +package libbox
 +
 +import (
@@ -4496,6 +4496,26 @@ index 000000000..2c039c062
 +	require.Equal(t, []string{"rmnet0"}, rig.toldList())
 +}
 +
++// What the platform says of the network (expensive, constrained) belongs to the report that is
++// applied: a stale report, which is dropped, does not leave its flags behind.
++func TestH_MonitorStaleReportDoesNotChangeTheNetworkFlags(t *testing.T) {
++	rig := newMonitorRig(t, time.Hour)
++	rig.network.list(netIf(3, "rmnet0"), netIf(7, "wlan0"))
++	rig.monitor.UpdateDefaultInterface("rmnet0", 3, true, true) // a mobile network: expensive and constrained
++	require.True(t, rig.monitor.isExpensive)
++	require.True(t, rig.monitor.isConstrained)
++	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++	newest := rig.monitor.interfaceGeneration.Load()
++	require.False(t, rig.monitor.isExpensive, "the applied report's flags")
++
++	// an older report's look, with the flags of the mobile network, comes late
++	require.NoError(t, rig.monitor.updateDefaultInterface("rmnet0", 3, true, true, newest-1, true))
++
++	require.False(t, rig.monitor.isExpensive, "the stale report overwrote the flags")
++	require.False(t, rig.monitor.isConstrained, "the stale report overwrote the flags")
++	require.Equal(t, "wlan0", rig.defaultName())
++}
++
 +// A report of no network is applied at once and needs no looks.
 +func TestH_MonitorNoNetworkIsToldAtOnce(t *testing.T) {
 +	rig := newMonitorRig(t, 10*time.Millisecond)
@@ -4523,7 +4543,7 @@ index 000000000..2c039c062
 +
 +var _ tun.DefaultInterfaceMonitor = (*platformDefaultInterfaceMonitor)(nil)
 diff --git a/hiddify-sing-box/experimental/libbox/monitor.go b/hiddify-sing-box/experimental/libbox/monitor.go
-index e42ea17d0..1848c84e8 100644
+index e42ea17d0..e7fec5233 100644
 --- a/hiddify-sing-box/experimental/libbox/monitor.go
 +++ b/hiddify-sing-box/experimental/libbox/monitor.go
 @@ -3,6 +3,9 @@ package libbox
@@ -4616,12 +4636,12 @@ index e42ea17d0..1848c84e8 100644
 +	if attempt >= len(interfaceRetryDelays) {
 +		m.logger.Error("find updated interface: ", interfaceName, ": not listed after ", len(interfaceRetryDelays), " more looks, the previous default interface stays")
 +		return
- 	}
++	}
 +	m.retryAccess.Lock()
 +	defer m.retryAccess.Unlock()
 +	if m.closed.Load() || m.interfaceGeneration.Load() != generation {
 +		return
-+	}
+ 	}
 +	m.retryTimer = time.AfterFunc(interfaceRetryDelays[attempt], func() {
 +		if m.closed.Load() || m.interfaceGeneration.Load() != generation {
 +			return
@@ -4648,7 +4668,14 @@ index e42ea17d0..1848c84e8 100644
  		recorder = m.powerManager.Recorder()
  	}
  	if recorder != nil {
-@@ -138,7 +210,18 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
+@@ -131,14 +203,27 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
+ 		}
+ 		recorder.UpdateNetworkType(networkType)
+ 	}
+-	m.isExpensive = isExpensive
+-	m.isConstrained = isConstrained
+ 	err := m.networkManager.UpdateInterfaces()
+ 	if err != nil {
  		m.logger.Error(E.Cause(err, "update interfaces"))
  	}
  	m.defaultInterfaceAccess.Lock()
@@ -4656,6 +4683,10 @@ index e42ea17d0..1848c84e8 100644
 +		m.defaultInterfaceAccess.Unlock()
 +		return nil
 +	}
++	// T-038 review: what the platform says of the network is recorded only of the report that is
++	// applied; an older one, being dropped, used to overwrite the newer one's
++	m.isExpensive = isExpensive
++	m.isConstrained = isConstrained
  	if interfaceIndex32 == -1 {
 +		if m.defaultInterfaceInitialized && m.defaultInterface == nil {
 +			// PIXELLNET T-038: "no network" again, with none told in between: the app repeats its
@@ -4667,7 +4698,7 @@ index e42ea17d0..1848c84e8 100644
  		m.defaultInterface = nil
  		m.defaultDNSServers = nil
  		m.defaultInterfaceInitialized = true
-@@ -147,21 +230,20 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
+@@ -147,21 +232,20 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
  		for _, callback := range callbacks {
  			callback(nil, 0)
  		}
@@ -4692,7 +4723,7 @@ index e42ea17d0..1848c84e8 100644
  	}
  	m.defaultInterfaceInitialized = true
  	callbacks := m.callbacks.Array()
-@@ -169,6 +251,7 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
+@@ -169,6 +253,7 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
  	for _, callback := range callbacks {
  		callback(newInterface, 0)
  	}
