@@ -21,9 +21,13 @@ import java.util.TimeZone
  * главный поток процесса), процессор главного потока (`main_cpu`) и байты туннеля за период (`tun_rx`, `tun_tx`, `tun_src`) —
  * см. [TraceFormat.sample] и [TunTraffic]. Начало строки не менялось.
  *
+ * T-039: у строки `tick` (и только у неё) есть ещё хвост — пакеты, переключения потоков, `wchan`, ядро и частота, сокеты,
+ * строка ядра; он дописан после `tun_src`, см. [TickProbe].
+ *
  * Чистый Kotlin, без android.*: часы, чтение `/proc` и файл подставляются. Склейка — `bg/CpuTraceRunner.kt`.
  */
-data class ThreadSample(val tid: Int, val name: String, val ticks: Long)
+/** [cpu] — ядро процессора, на котором поток выполнялся в последний раз (поле 39 `stat`); `-1` — неизвестно. */
+data class ThreadSample(val tid: Int, val name: String, val ticks: Long, val cpu: Int = -1)
 
 data class HotThread(val tid: Int, val name: String, val deltaTicks: Long)
 
@@ -42,7 +46,7 @@ object ProcStat {
     /**
      * Разбор `/proc/<pid>/task/<tid>/stat`: `tid (имя) состояние ... utime stime ...`. Имя в скобках может содержать
      * пробелы и скобки, поэтому режем по ПОСЛЕДНЕЙ `)`. После неё поле 3 (состояние) — `rest[0]`, `utime` (поле 14) —
-     * `rest[11]`, `stime` (поле 15) — `rest[12]`. Не разобралось — `null`.
+     * `rest[11]`, `stime` (поле 15) — `rest[12]`, `processor` (поле 39) — `rest[36]`. Не разобралось — `null`.
      */
     fun parse(tid: Int, text: String): ThreadSample? {
         val open = text.indexOf('(')
@@ -53,7 +57,7 @@ object ProcStat {
         if (rest.size < 13) return null
         val utime = rest[11].toLongOrNull() ?: return null
         val stime = rest[12].toLongOrNull() ?: return null
-        return ThreadSample(tid, name, utime + stime)
+        return ThreadSample(tid, name, utime + stime, rest.getOrNull(36)?.toIntOrNull() ?: -1)
     }
 }
 
@@ -204,6 +208,8 @@ class CpuTraceSession(
     private val readTun: () -> TunCounters? = { null },
     /** Шаг 7в: номер главного потока процесса (`Process.myPid()`; у главного `tid == pid`); `-1` — неизвестен. */
     private val mainTid: Int = -1,
+    /** T-039: добавка к строке `tick`; `null` — без неё. */
+    private val probe: TickProbe? = null,
 ) {
     private class Snapshot(
         val elapsedMs: Long,
@@ -212,6 +218,8 @@ class CpuTraceSession(
         val net: Long,
         val iface: Long,
         val tun: TunCounters?,
+        /** T-039: только у базы и у отметки `tick` (экран выключен). */
+        val counters: TickProbe.Counters?,
     )
 
     private var base: Snapshot? = null
@@ -238,7 +246,9 @@ class CpuTraceSession(
     /** Экран выключился (или служба поднялась при выключенном экране): снимаем базу. Повторное событие базу не сдвигает. */
     @Synchronized
     fun screenOff() {
-        if (base == null) base = snapshot()
+        if (base != null) return
+        base = snapshot(probed = true)
+        probe?.prime()
     }
 
     /** Экран включился: закрываем период и запоминаем время. */
@@ -252,7 +262,7 @@ class CpuTraceSession(
     @Synchronized
     fun tick(): Boolean {
         val b = base ?: return false
-        val now = snapshot()
+        val now = snapshot(probed = true)
         write("tick", b, now)
         base = now
         return true
@@ -260,14 +270,16 @@ class CpuTraceSession(
 
     private fun closePeriod(kind: String) {
         val b = base ?: return
-        write(kind, b, snapshot())
+        write(kind, b, snapshot(probed = false))
         base = null
     }
 
-    private fun snapshot(): Snapshot {
+    private fun snapshot(probed: Boolean): Snapshot {
         // байты туннеля — тем же ходом, что и потоки, и так же редко (раз в 5 минут при выключенном экране); сбой чтения — «нет данных»
         val tun = try { readTun() } catch (e: Exception) { null }
-        return Snapshot(elapsedMs(), processCpuMs(), readThreads(), netEvents(), ifaceUpdates(), tun)
+        val threads = readThreads()
+        val counters = if (probed) probe?.counters(threads.keys) else null
+        return Snapshot(elapsedMs(), processCpuMs(), threads, netEvents(), ifaceUpdates(), tun, counters)
     }
 
     /** Процессор главного потока за период, мс; `null` — главный поток не известен или не виден в одном из снимков. */
@@ -279,13 +291,14 @@ class CpuTraceSession(
     }
 
     private fun write(kind: String, from: Snapshot, to: Snapshot) {
+        val hot = HotThreads.top(from.threads, to.threads)
         val line = TraceFormat.sample(
             kind = kind,
             wallMs = wallMs(),
             dtMs = to.elapsedMs - from.elapsedMs,
             cpuMs = to.cpuMs - from.cpuMs,
             threadCount = to.threads.size,
-            hot = HotThreads.top(from.threads, to.threads),
+            hot = hot,
             msPerTick = 1000L / ticksPerSecond.coerceAtLeast(1),
             net = to.net - from.net,
             iface = to.iface - from.iface,
@@ -298,6 +311,10 @@ class CpuTraceSession(
             mainTid = mainTid,
             mainCpuMs = mainCpuMs(from, to),
         )
-        sink(line)
+        // T-039: хвост — только у `tick` (снимок без счётчиков — это `end`, экран уже включён); сбой добавки строку не отменяет
+        val tail = to.counters?.let { counters ->
+            try { probe?.tail(hot, from.threads, to.threads, from.counters, counters) } catch (e: Exception) { null }
+        }
+        sink(if (tail == null) line else "$line $tail")
     }
 }

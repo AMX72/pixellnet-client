@@ -19,9 +19,11 @@ import com.hiddify.hiddify.bg.policy.CpuTraceSession
 import com.hiddify.hiddify.bg.policy.ProcStat
 import com.hiddify.hiddify.bg.policy.RingLog
 import com.hiddify.hiddify.bg.policy.ThreadSample
+import com.hiddify.hiddify.bg.policy.TickProbe
 import com.hiddify.hiddify.bg.policy.TraceCounters
 import com.hiddify.hiddify.bg.policy.TunCounters
 import com.hiddify.hiddify.bg.policy.TunTraffic
+import com.hiddify.core.mobile.Mobile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -33,7 +35,7 @@ import java.io.File
 
 /**
  * T-027, шаг 7б, (0): прибор «куда уходит процессор при выключенном экране» — платформенная склейка.
- * Логика (разбор `/proc`, горячие потоки, строка, кольцо 200 КБ) — чистый Kotlin в `bg/policy/CpuTrace.kt`, её гоняют тесты.
+ * Логика (разбор `/proc`, горячие потоки, строка, кольцо) — чистый Kotlin в `bg/policy/CpuTrace.kt`, её гоняют тесты.
  *
  * Живёт, пока служба работает. Пока экран включён — не делает ничего (приёмник `SCREEN_ON/OFF` зарегистрирован, таймера
  * нет). Экран выключился — база и раз в 5 минут строка в `cpu-trace.log`; включился — закрывающая строка.
@@ -42,7 +44,8 @@ import java.io.File
  * внутренней `filesDir`. Снять без root: `adb pull /sdcard/Android/data/<пакет>/files/cpu-trace.log`. Внутренняя папка
  * приложения для `adb shell run-as` годится, только если сборка отлаживаемая; выпускная (`flutter build apk --release`,
  * как β `com.pxllnet.app.mig`) — нет («package not debuggable»).
- * В файле нет ничего личного: времена, процессорное время, имена потоков (`Thread-5`, `DefaultDispatch`).
+ * В файле нет ничего личного: времена, процессорное время, имена потоков (`Thread-5`, `DefaultDispatch`), счётчики пакетов и
+ * сокетов (T-039: без адресов).
  */
 class CpuTraceRunner(
     private val service: Service,
@@ -58,7 +61,11 @@ class CpuTraceRunner(
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var tickJob: Job? = null
+    @Volatile
     private var started = false
+
+    /** T-039: вызов ядра и [stop] — по очереди, чтобы `runtimeStats` не пришёлся на время после `Mobile.close`. */
+    private val coreLock = Any()
     @Volatile
     private var session: CpuTraceSession? = null
 
@@ -102,7 +109,7 @@ class CpuTraceRunner(
     fun stop() {
         synchronized(this) {
             if (!started) return
-            started = false
+            synchronized(coreLock) { started = false } // после выхода отсюда ядро прибор больше не зовёт
         }
         runCatching { service.unregisterReceiver(receiver) }
         tickJob?.cancel()
@@ -115,7 +122,7 @@ class CpuTraceRunner(
     private fun createSession(): CpuTraceSession {
         val dir = service.getExternalFilesDir(null) ?: service.filesDir
         val file = File(dir, FILE_NAME)
-        val ring = RingLog(file)
+        val ring = RingLog(file, TickProbe.RING_MAX_BYTES, TickProbe.RING_KEEP_BYTES)
         Log.i(TAG, "trace file: ${file.path}")
         return CpuTraceSession(
             wallMs = { System.currentTimeMillis() },
@@ -130,7 +137,33 @@ class CpuTraceRunner(
             ticksPerSecond = clockTicksPerSecond(),
             readTun = ::readTun,
             mainTid = Process.myPid(), // у главного потока процесса tid == pid
+            probe = createProbe(),
         )
+    }
+
+    /** T-039: хвост строки `tick` (см. `bg/policy/TickProbe.kt`). Пауза между чтениями `wchan` идёт на потоке IO. */
+    private fun createProbe(): TickProbe {
+        val uid = Process.myUid()
+        return TickProbe(
+            readText = ::readTextOrNull,
+            readPackets = { TrafficStats.getUidRxPackets(uid) to TrafficStats.getUidTxPackets(uid) },
+            uid = uid,
+            sleepMs = { Thread.sleep(it) },
+            runtimeStats = ::readRuntimeStats,
+        )
+    }
+
+    /**
+     * `Mobile.runtimeStats()` есть только в libcore с веткой T-039, поэтому зовём по имени: со старым aar сборка собирается,
+     * а в строке будет `rt=?`.
+     */
+    private fun readRuntimeStats(): String? = synchronized(coreLock) {
+        if (!started) return null // служба останавливается: идущий `tick` доходит до конца уже без ядра
+        try {
+            Mobile::class.java.getMethod("runtimeStats").invoke(null) as? String
+        } catch (e: Throwable) {
+            null // NoSuchMethodException, UnsatisfiedLinkError и прочее: прибор не роняет службу
+        }
     }
 
     /**
@@ -158,6 +191,7 @@ class CpuTraceRunner(
     }
 
     private fun onScreenOff() {
+        if (!started) return // остановка пришла раньше, чем поднялся прибор: таймер не заводим
         val s = session ?: return
         s.screenOff()
         tickJob?.cancel()
