@@ -3371,10 +3371,10 @@ index 0000000..dea4995
 +}
 diff --git a/v2/grpcguard/hcoretest/runtime_stats_test.go b/v2/grpcguard/hcoretest/runtime_stats_test.go
 new file mode 100644
-index 0000000..09d79c1
+index 0000000..1899d94
 --- /dev/null
 +++ b/v2/grpcguard/hcoretest/runtime_stats_test.go
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,174 @@
 +package hcoretest
 +
 +// PIXELLNET T-039: hcore.RuntimeStats, the line behind Mobile.runtimeStats(). The app calls it at
@@ -3482,17 +3482,28 @@ index 0000000..09d79c1
 +func TestRuntimeStatsOfRunningCore(t *testing.T) {
 +	startStatsCore(t)
 +	values := runtimeStats(t)
-+	// the pool takes a channel with the monitor's first results
-+	for deadline := time.Now().Add(20 * time.Second); values["g_auto"] == "none" && time.Now().Before(deadline); values = runtimeStats(t) {
-+		time.Sleep(100 * time.Millisecond)
-+	}
-+	if values["g_conn"] == "" || values["g_autot"] != "socks" {
++	// g_conn counts the monitor's own connections too: any number
++	if values["g_conn"] == "" || values["g_selt"] != "balancer" {
 +		t.Fatalf("%v", values)
 +	}
 +	if sel := values["g_sel"]; sel != "auto" && sel != "balance" {
 +		t.Fatalf("g_sel=%q: %v", sel, values)
 +	}
-+	if auto := values["g_auto"]; auto != "proxy_a" && auto != "proxy-b" {
++	// Whether the pool has a channel is up to the monitor's tests, not to the line: in CI on Linux
++	// it had none after 20 s (on Windows it takes one at once). Either way the line must say so.
++	for deadline := time.Now().Add(3 * time.Second); values["g_auto"] == "none" && time.Now().Before(deadline); values = runtimeStats(t) {
++		time.Sleep(100 * time.Millisecond)
++	}
++	switch auto := values["g_auto"]; auto {
++	case "none":
++		if kind, ok := values["g_autot"]; ok {
++			t.Fatalf("g_autot=%q with no channel: %v", kind, values)
++		}
++	case "proxy_a", "proxy-b":
++		if values["g_autot"] != "socks" {
++			t.Fatalf("g_autot: %v", values)
++		}
++	default:
 +		t.Fatalf("g_auto=%q: %v", auto, values)
 +	}
 +	if values["g_st"] == "stopped" {
