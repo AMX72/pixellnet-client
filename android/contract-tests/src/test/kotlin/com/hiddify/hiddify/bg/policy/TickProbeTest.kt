@@ -21,6 +21,8 @@ class TickProbeTest {
         var rtCalls = 0
         var elapsed = 0L
         var reads = 0
+        var locked: () -> String? = { null }
+        var ignoring: () -> Boolean? = { null }
         var threads = mapOf(10 to ThreadSample(10, "a", 0, 2), 20 to ThreadSample(20, "b", 0, 7))
         val lines = mutableListOf<String>()
 
@@ -33,6 +35,10 @@ class TickProbeTest {
             uid = 10555,
             sleepMs = { sleeps++ },
             runtimeStats = { rtCalls++; rt() },
+            readLockedApps = { locked() },
+            packageName = "com.pxllnet.app",
+            userId = 0,
+            ignoringBattery = { ignoring() },
         )
 
         fun status(tid: Int, vol: Long, invol: Long) {
@@ -66,6 +72,9 @@ class TickProbeTest {
         files["/proc/net/tcp"] = head + row("2DFEECB2:20FB", "01", 10555) + row("0100007F:42B8", "01", 10555) +
             row("00000000:0000", "0A", 10555) + row("2DFEECB2:0805", "01", 10001)
         files["/proc/net/udp"] = head + row("00000000:0000", "07", 10555)
+        files["/dev/cpuset/background/cpus"] = "0-3\n"
+        locked = { """[{"u":-100,"pkgs":["com.android.x"]},{"u":0,"pkgs":["a.b","com.pxllnet.app"]}]""" }
+        ignoring = { true }
         wchans.addAll(List(14) { "hrtimer_nanosleep" } + List(6) { "do_sys_poll" })
     }
 
@@ -83,7 +92,7 @@ class TickProbeTest {
         assertTrue(
             line.endsWith(
                 " tun_src=none pk_rx=120 pk_tx=110 csw=10:61000/12,20:900/3 wchan=10:hrtimer_nanosleep*14+do_sys_poll*6" +
-                    " core=10:2,20:7 cg=/background slack=50000 freq=1401600/2000000 sk=t1u1 rt=[g=34 heap=12]",
+                    " core=10:2,20:7 cg=/background slack=50000 freq=1401600/2000000 sk=t1u1 bgcpus=0-3 locked=locked ign=1 rt=[g=34 heap=12] cum=3000",
             ),
             line,
         )
@@ -99,7 +108,7 @@ class TickProbeTest {
         p.period(s)
         assertTrue(
             p.lines.single().endsWith(
-                " pk_rx=? pk_tx=? csw=10:?/?,20:?/? wchan=10:? core=10:?,20:? cg=? slack=? freq=?/? sk=? rt=?",
+                " pk_rx=? pk_tx=? csw=10:?/?,20:?/? wchan=10:? core=10:?,20:? cg=? slack=? freq=?/? sk=? bgcpus=? locked=? ign=? rt=? cum=3000",
             ),
             p.lines.single(),
         )
@@ -113,7 +122,7 @@ class TickProbeTest {
         s.screenOff()
         p.period(s)
         assertTrue(p.lines.single().contains(" wchan=10:0*20 "), p.lines.single())
-        assertTrue(p.lines.single().endsWith(" rt=?"), p.lines.single())
+        assertTrue(p.lines.single().endsWith(" rt=? cum=3000"), p.lines.single())
     }
 
     @Test
@@ -136,7 +145,7 @@ class TickProbeTest {
         val rtCalls = p.rtCalls
         p.elapsed += 10_000
         s.screenOn()
-        assertTrue(p.lines.single().endsWith(" tun_src=none"), p.lines.single())
+        assertTrue(p.lines.single().endsWith(" tun_src=none cum=100"), p.lines.single())
         assertFalse("pk_rx" in p.lines.single())
         assertEquals(reads, p.reads)
         assertEquals(rtCalls, p.rtCalls)
@@ -151,7 +160,7 @@ class TickProbeTest {
         p.period(s)
         val line = p.lines.single()
         assertFalse('\n' in line)
-        assertTrue(line.endsWith("]"))
+        assertTrue(line.endsWith("] cum=3000"), line)
         assertTrue(line.toByteArray(Charsets.UTF_8).size < RingLog.MAX_LINE_BYTES, "${line.length}")
     }
 
@@ -210,14 +219,16 @@ class TickProbeTest {
         s.tick()
         val line = p.lines.single()
         assertTrue(line.toByteArray(Charsets.UTF_8).size < RingLog.MAX_LINE_BYTES)
-        // в жизни числа длиннее и есть поля туннеля — берём верхнюю оценку ревью, 1600 байт
-        val worst = line.padEnd(1600, 'x')
+        // в жизни числа длиннее и есть поля туннеля — берём верхнюю оценку, 1700 байт
+        val worst = line.padEnd(1700, 'x')
         val file = File(tmp, "cpu-trace.log")
         val ring = RingLog(file, TickProbe.RING_MAX_BYTES, TickProbe.RING_KEEP_BYTES)
         var fewest = Int.MAX_VALUE
         repeat(1000) { i ->
+            ring.append("2026-12-24T17:28:42+0500 scr_on cum=123456789")
+            ring.append("2026-12-24T17:28:52+0500 scr_off cum=123456789")
             ring.append(worst)
-            if (i >= 400) fewest = minOf(fewest, (file.length() / (worst.length + 1)).toInt())
+            if (i >= 400) fewest = minOf(fewest, file.readLines().count { it.length == worst.length })
         }
         assertTrue(fewest >= 20 * 12, "строк в файле после обрезки: $fewest")
     }
@@ -229,6 +240,48 @@ class TickProbeTest {
         assertTrue(stats.indexOf("synchronized(coreLock)") in 0 until stats.indexOf("if (!started) return null"), stats)
         assertTrue(stats.indexOf("if (!started) return null") < stats.indexOf("invoke(null)"), stats)
         assertTrue(runner.contains("synchronized(coreLock) { started = false }"))
+    }
+
+    @Test
+    fun `locked - own package of this user or of everybody, otherwise no, and a question mark for anything unreadable`() {
+        fun locked(value: () -> String?): String {
+            val p = full().apply { this.locked = value }
+            val s = p.session(utc)
+            s.screenOff()
+            p.period(s)
+            return p.lines.single().substringAfter(" locked=").substringBefore(' ')
+        }
+        assertEquals("locked", locked { """[{"u":-100,"pkgs":["com.pxllnet.app"]}]""" })
+        assertEquals("no", locked { """[{"u":10,"pkgs":["com.pxllnet.app"]},{"u":0,"pkgs":["com.pxllnet.app.mig"]}]""" })
+        assertEquals("no", locked { "[]" })
+        assertEquals("?", locked { null })
+        assertEquals("?", locked { "not json" })
+        assertEquals("?", locked { """[{"pkgs":1}]""" })
+        assertEquals("?", locked { throw SecurityException("targetSdk") })
+    }
+
+    @Test
+    fun `screen events are lines of their own with the cpu time, and the end line carries it too`() {
+        val p = full()
+        val s = p.session(utc)
+        s.screenEvent(on = false)
+        s.screenOff()
+        p.elapsed += 10_000
+        s.screenEvent(on = true)
+        s.screenOn()
+        assertTrue(p.lines[0].endsWith(" scr_off cum=0"), p.lines[0])
+        assertTrue(p.lines[1].endsWith(" scr_on cum=100"), p.lines[1])
+        assertTrue(" end dt=10s " in p.lines[2] && p.lines[2].endsWith(" cum=100"), p.lines[2])
+    }
+
+    @Test
+    fun `runner - screen events come from the receiver only, the lock list and the battery flag from the system`() {
+        val runner = Src.code("bg/CpuTraceRunner.kt")
+        val receiver = runner.substringAfter("override fun onReceive(").substringBefore("fun start()")
+        assertTrue("screenEvent(on = true)" in receiver && "screenEvent(on = false)" in receiver, receiver)
+        assertEquals(2, Regex("screenEvent\\(").findAll(runner).count(), "запуск службы — не событие экрана")
+        assertTrue(runner.contains("""android.provider.Settings.System.getString(service.contentResolver, "locked_apps")"""))
+        assertTrue(runner.contains("isIgnoringBatteryOptimizations(service.packageName)"))
     }
 
     @Test

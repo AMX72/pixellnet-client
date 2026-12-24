@@ -72,8 +72,14 @@ class CpuTraceRunner(
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                Intent.ACTION_SCREEN_ON -> scope.launch { onScreenOn() }
-                Intent.ACTION_SCREEN_OFF -> scope.launch { onScreenOff() }
+                Intent.ACTION_SCREEN_ON -> scope.launch {
+                    runCatching { session?.screenEvent(on = true) }
+                    onScreenOn()
+                }
+                Intent.ACTION_SCREEN_OFF -> scope.launch {
+                    runCatching { session?.screenEvent(on = false) }
+                    onScreenOff()
+                }
             }
         }
     }
@@ -150,6 +156,11 @@ class CpuTraceRunner(
             uid = uid,
             sleepMs = { Thread.sleep(it) },
             runtimeStats = ::readRuntimeStats,
+            // не `Settings` приложения, а системные: MIUI держит здесь список закреплённых в недавних
+            readLockedApps = { android.provider.Settings.System.getString(service.contentResolver, "locked_apps") },
+            packageName = service.packageName,
+            userId = uid / 100_000,
+            ignoringBattery = { Application.powerManager.isIgnoringBatteryOptimizations(service.packageName) },
         )
     }
 
