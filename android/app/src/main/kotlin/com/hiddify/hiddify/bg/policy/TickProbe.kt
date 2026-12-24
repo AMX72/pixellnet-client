@@ -1,6 +1,7 @@
 package com.hiddify.hiddify.bg.policy
 
 import com.google.gson.JsonParser
+import java.security.MessageDigest
 
 /**
  * T-039: вторая часть строки `tick` — почему растёт процессор на ровном трафике
@@ -19,7 +20,8 @@ import com.google.gson.JsonParser
  *  - `bgcpus` — ядра процессора, отданные фоновым приложениям (`/dev/cpuset/background/cpus`);
  *  - `locked` — закреплено ли приложение в недавних MIUI (`locked`, `no`; T-039_miui.md §5);
  *  - `ign` — `1`, если для приложения снята экономия заряда;
- *  - `rt` — строка ядра (`Mobile.runtimeStats()`) в квадратных скобках: внутри неё бывают пробелы.
+ *  - `rt` — строка ядра (`Mobile.runtimeStats()`) в квадратных скобках: внутри неё бывают пробелы. Имена каналов из
+ *    подписки (`g_sel`, `g_auto`) в журнал не пишутся: вместо имени — `h:` и 6 знаков SHA-256 ([maskNames]).
  *
  * Всё, что прочитать не удалось, — `?`; исключения наружу не выходят. Чистый Kotlin, без android.*.
  */
@@ -54,6 +56,26 @@ class TickProbe(
         private const val MAX_CG_CHARS = 80
         private const val TCP_LISTEN = "0A"
         private val SPACES = Regex("\\s+")
+
+        /** Ключи строки ядра, значение которых — имя канала; `g_selt`/`g_autot` — типы, не имена. */
+        private val NAME_FIELD = Regex("(?<![^ ])(g_sel|g_auto)=(.*?)(?= g_[a-z0-9_]+=|\\z)", RegexOption.DOT_MATCHES_ALL)
+
+        /** Служебные значения ядра (и пусто): это не чужие имена. */
+        private val SERVICE_VALUES = setOf("auto", "balance", "none", "", "?")
+
+        /**
+         * Имя канала берётся из подписки, а подписка бывает чужой: в журнал идёт только `h:` + первые 6 hex SHA-256.
+         * Одно имя — один вид, смена канала между строками видна. Ядро обрезает имя до 20 байт, хэш — от обрезанного.
+         */
+        fun maskNames(line: String): String = NAME_FIELD.replace(line) { m ->
+            val (key, value) = m.destructured
+            "$key=${if (value in SERVICE_VALUES) value else nameHash(value)}"
+        }
+
+        private fun nameHash(name: String): String = MessageDigest.getInstance("SHA-256")
+            .digest(name.toByteArray(Charsets.UTF_8))
+            .take(3)
+            .joinToString("", prefix = "h:") { "%02x".format(it.toInt() and 0xff) }
     }
 
     data class Switches(val voluntary: Long, val involuntary: Long)
@@ -196,7 +218,8 @@ class TickProbe(
     private fun ignoring(): String = guard { ignoringBattery() }?.let { if (it) "1" else "0" } ?: "?"
 
     private fun runtime(): String {
-        val s = guard { runtimeStats() }?.replace('\n', ' ')?.replace('\r', ' ')?.trim()
+        // имена прячем ДО обрезки; не вышло — «?», сырая строка в журнал не попадает
+        val s = guard { runtimeStats()?.replace('\n', ' ')?.replace('\r', ' ')?.trim()?.let(::maskNames) }
         return if (s.isNullOrEmpty()) "?" else "[${s.take(MAX_RT_CHARS)}]"
     }
 }

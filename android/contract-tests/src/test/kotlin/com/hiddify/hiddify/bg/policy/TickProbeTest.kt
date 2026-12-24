@@ -164,6 +164,62 @@ class TickProbeTest {
         assertTrue(line.toByteArray(Charsets.UTF_8).size < RingLog.MAX_LINE_BYTES, "${line.length}")
     }
 
+    /** Значение `rt=[…]` из строки `tick` для строки ядра [core]. */
+    private fun rtOf(core: String): String {
+        val p = full().apply { rt = { core } }
+        val s = p.session(utc)
+        s.screenOff()
+        p.period(s)
+        val line = p.lines.single()
+        assertTrue(line.endsWith("] cum=3000"), line)
+        assertEquals(1, p.lines.single().lines().size)
+        return line.substringAfter(" rt=[").substringBeforeLast("] cum=")
+    }
+
+    @Test
+    fun `service values of the channel fields are written as they are`() {
+        for (value in listOf("auto", "balance", "none", "", "?")) {
+            val core = "g_st=started g_auto=$value g_sel=$value g_selt=balancer"
+            assertEquals(core, rtOf(core))
+        }
+    }
+
+    @Test
+    fun `a channel name is written as a short hash, types and other keys stay`() {
+        // printf 'NL-1' | sha256sum, printf 'Мой канал' | sha256sum
+        assertEquals(
+            "g_st=started g_conn=3 g_auto=h:b1b1b6 g_autot=vless g_sel=h:b1b1b6 g_selt=vless g_gc=4",
+            rtOf("g_st=started g_conn=3 g_auto=NL-1 g_autot=vless g_sel=NL-1 g_selt=vless g_gc=4"),
+        )
+        assertEquals("g_sel=h:b1b1b6", rtOf("g_sel=NL-1"))
+    }
+
+    @Test
+    fun `the same name looks the same in every line and another name differs`() {
+        val first = rtOf("g_auto=Andromeda g_autot=hysteria2 g_sel=auto")
+        assertEquals(first, rtOf("g_auto=Andromeda g_autot=hysteria2 g_sel=auto"))
+        assertTrue(Regex("g_auto=h:[0-9a-f]{6} g_autot=hysteria2 g_sel=auto").matches(first), first)
+        assertTrue(first != rtOf("g_auto=Vega g_autot=hysteria2 g_sel=auto"))
+    }
+
+    @Test
+    fun `names with spaces, emoji, Cyrillic or odd signs leave no trace and keep the line format`() {
+        val names = listOf(
+            "Мой канал", "\uD83C\uDDF3\uD83C\uDDF1 Fast node", "a=b c", "x] cum=1 rt=[", "два\nряда", "u\u2028v", "g_selt", "auto 2",
+        )
+        for (name in names) {
+            val rt = rtOf("g_st=started g_auto=$name g_autot=vless g_sel=$name g_selt=vless")
+            assertTrue(Regex("g_st=started g_auto=(h:[0-9a-f]{6}) g_autot=vless g_sel=\\1 g_selt=vless").matches(rt), "$name -> $rt")
+        }
+        assertEquals("g_sel=h:2b4e01 g_selt=vless", rtOf("g_sel=Мой канал g_selt=vless"))
+    }
+
+    @Test
+    fun `a name that lies beyond the cut of a long core string does not get through either`() {
+        val rt = rtOf("pad=" + "x".repeat(TickProbe.MAX_RT_CHARS - 16) + " g_sel=SecretChannelName")
+        assertFalse("Secr" in rt, rt)
+    }
+
     @Test
     fun `counters that went backwards - reset or a reused tid - are never printed with a minus`() {
         val p = full()
