@@ -6165,3 +6165,126 @@ index 64add82..855e2a6 100644
  	if m.element != nil {
  		m.networkMonitor.UnregisterCallback(m.element)
  	}
+diff --git a/hiddify-sing-box/replace/gvisor/pkg/rawfile/h_blocking_poll_test.go b/hiddify-sing-box/replace/gvisor/pkg/rawfile/h_blocking_poll_test.go
+new file mode 100644
+index 0000000..f7e4b0e
+--- /dev/null
++++ b/hiddify-sing-box/replace/gvisor/pkg/rawfile/h_blocking_poll_test.go
+@@ -0,0 +1,97 @@
++//go:build linux
++
++package rawfile_test
++
++import (
++	"runtime"
++	"testing"
++	"time"
++
++	"github.com/sagernet/gvisor/pkg/rawfile"
++	"golang.org/x/sys/unix"
++)
++
++// PIXELLNET T-039: the wait of the TUN read loop goes through BlockingPoll, which gives the P up.
++// These run it for real (on amd64 and arm64 it is assembly over entersyscallblock): data wakes it,
++// the stop event wakes it and wins, a closed peer is reported, and collections that need every
++// goroutine to be found go on while it waits.
++
++func pipeAndStop(t *testing.T) (read, write, stop int) {
++	t.Helper()
++	var pipe [2]int
++	if err := unix.Pipe2(pipe[:], unix.O_NONBLOCK); err != nil {
++		t.Fatal(err)
++	}
++	efd, err := unix.Eventfd(0, unix.EFD_NONBLOCK)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { unix.Close(pipe[0]); unix.Close(pipe[1]); unix.Close(efd) })
++	return pipe[0], pipe[1], efd
++}
++
++type result struct {
++	n     int
++	errno unix.Errno
++}
++
++func readUntilStopped(stop, fd int) <-chan result {
++	done := make(chan result, 1)
++	go func() {
++		buffer := make([]byte, 16)
++		iovecs := []unix.Iovec{rawfile.IovecFromBytes(buffer)}
++		n, errno := rawfile.BlockingReadvUntilStopped(stop, fd, iovecs)
++		done <- result{n, errno}
++	}()
++	return done
++}
++
++func wait(t *testing.T, done <-chan result) result {
++	t.Helper()
++	select {
++	case r := <-done:
++		return r
++	case <-time.After(5 * time.Second):
++		t.Fatal("the wait did not end")
++		return result{}
++	}
++}
++
++func TestH_BlockingPollDataAndStop(t *testing.T) {
++	read, write, stop := pipeAndStop(t)
++	for i := range 200 {
++		done := readUntilStopped(stop, read)
++		if i%20 == 0 {
++			time.Sleep(time.Millisecond) // let it reach the wait
++			runtime.GC()
++		}
++		if _, err := unix.Write(write, []byte("abc")); err != nil {
++			t.Fatal(err)
++		}
++		if r := wait(t, done); r.n != 3 || r.errno != 0 {
++			t.Fatalf("read %d: n=%d errno=%v", i, r.n, r.errno)
++		}
++	}
++	done := readUntilStopped(stop, read)
++	time.Sleep(10 * time.Millisecond)
++	select {
++	case r := <-done:
++		t.Fatalf("ended with nothing to read: n=%d errno=%v", r.n, r.errno)
++	default:
++	}
++	if _, err := unix.Write(stop, []byte{1, 0, 0, 0, 0, 0, 0, 0}); err != nil {
++		t.Fatal(err)
++	}
++	if r := wait(t, done); r.n != -1 || r.errno != 0 {
++		t.Fatalf("stopped: n=%d errno=%v", r.n, r.errno)
++	}
++}
++
++func TestH_BlockingPollHangUpAndBadStop(t *testing.T) {
++	read, write, stop := pipeAndStop(t)
++	unix.Close(write)
++	stopped, errno := rawfile.BlockingPollUntilStopped(stop, read, unix.POLLIN)
++	if stopped || errno != unix.ECONNRESET {
++		t.Fatalf("hang up: stopped=%v errno=%v", stopped, errno)
++	}
++}
+diff --git a/hiddify-sing-box/replace/gvisor/pkg/rawfile/rawfile_unsafe.go b/hiddify-sing-box/replace/gvisor/pkg/rawfile/rawfile_unsafe.go
+index 1bdf38c..a8260c7 100644
+--- a/hiddify-sing-box/replace/gvisor/pkg/rawfile/rawfile_unsafe.go
++++ b/hiddify-sing-box/replace/gvisor/pkg/rawfile/rawfile_unsafe.go
+@@ -216,7 +216,14 @@ func BlockingPollUntilStopped(efd int, fd int, events int16) (bool, unix.Errno)
+ 			Events: events,
+ 		},
+ 	}
+-	_, _, errno := unix.Syscall6(unix.SYS_PPOLL, uintptr(unsafe.Pointer(&pevents[0])), uintptr(len(pevents)), 0, 0, 0, 0)
++	// PIXELLNET T-039: BlockingPoll, not a plain ppoll. This wait is where the TUN read loop sleeps
++	// between packets. A plain syscall keeps the P for the whole wait, so the runtime's sysmon
++	// cannot sleep deeply: after each pause of 10 ms or more it takes the P back and polls every
++	// 20 us again, tens of wake-ups for one packet of a trickle (a phone with the screen off).
++	// BlockingPoll hands the P over at once (entersyscallblock), as BlockingRead above does. It
++	// does so on linux amd64 and arm64; on the other architectures it is the same plain ppoll as
++	// before (blockingpoll_noyield_unsafe.go).
++	_, errno := BlockingPoll(&pevents[0], len(pevents), nil)
+ 	if errno != 0 {
+ 		return pevents[0].Revents&unix.POLLIN != 0, errno
+ 	}
