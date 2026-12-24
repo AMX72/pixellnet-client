@@ -299,8 +299,8 @@ class CpuTraceTest {
         r.clock.advance(300_000, 100)
         r.tun = TunCounters(1_000 + 4_096 + 10, 500 + 1_024 + 20, "proc")
         r.session.tick()
-        assertTrue(r.lines[0].endsWith(" tun_rx=4096 tun_tx=1024 tun_src=proc"), r.lines[0])
-        assertTrue(r.lines[1].endsWith(" tun_rx=10 tun_tx=20 tun_src=proc"), r.lines[1])
+        assertTrue(r.lines[0].substringBefore(" cum=").endsWith(" tun_rx=4096 tun_tx=1024 tun_src=proc"), r.lines[0])
+        assertTrue(r.lines[1].substringBefore(" cum=").endsWith(" tun_rx=10 tun_tx=20 tun_src=proc"), r.lines[1])
     }
 
     @Test
@@ -309,7 +309,7 @@ class CpuTraceTest {
         r.session.screenOff()
         r.clock.advance(300_000, 100)
         assertTrue(r.session.tick())
-        assertTrue(r.lines[0].endsWith(" tun_rx=? tun_tx=? tun_src=none"), r.lines[0])
+        assertTrue(r.lines[0].substringBefore(" cum=").endsWith(" tun_rx=? tun_tx=? tun_src=none"), r.lines[0])
     }
 
     @Test
@@ -320,7 +320,7 @@ class CpuTraceTest {
         r.clock.advance(300_000, 100)
         assertTrue(r.session.tick())
         assertEquals(1, r.lines.size)
-        assertTrue(r.lines[0].endsWith(" tun_rx=? tun_tx=? tun_src=none"), r.lines[0])
+        assertTrue(r.lines[0].substringBefore(" cum=").endsWith(" tun_rx=? tun_tx=? tun_src=none"), r.lines[0])
     }
 
     @Test
@@ -331,12 +331,12 @@ class CpuTraceTest {
         r.clock.advance(300_000, 100)
         r.tun = TunCounters(9_000_000, 9_000_000, "uid") // /proc/net/dev закрылся, взяли байты своего uid
         r.session.tick()
-        assertTrue(r.lines[0].endsWith(" tun_rx=? tun_tx=? tun_src=uid"), r.lines[0])
+        assertTrue(r.lines[0].substringBefore(" cum=").endsWith(" tun_rx=? tun_tx=? tun_src=uid"), r.lines[0])
         // следующий период — оба отсчёта уже из одного источника
         r.clock.advance(300_000, 100)
         r.tun = TunCounters(9_000_100, 9_000_200, "uid")
         r.session.tick()
-        assertTrue(r.lines[1].endsWith(" tun_rx=100 tun_tx=200 tun_src=uid"), r.lines[1])
+        assertTrue(r.lines[1].substringBefore(" cum=").endsWith(" tun_rx=100 tun_tx=200 tun_src=uid"), r.lines[1])
     }
 
     @Test

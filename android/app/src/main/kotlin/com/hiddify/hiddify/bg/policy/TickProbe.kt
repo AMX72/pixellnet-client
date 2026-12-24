@@ -1,11 +1,13 @@
 package com.hiddify.hiddify.bg.policy
 
+import com.google.gson.JsonParser
+
 /**
  * T-039: вторая часть строки `tick` — почему растёт процессор на ровном трафике
  * (`docs/app2/dokazatelstva/T-039_cpu-rost.md`, §5.1–5.2). Дописывается В КОНЕЦ строки, только у `tick`:
  *
  * `pk_rx=120 pk_tx=110 csw=15603:61000/12,15610:900/3 wchan=15603:hrtimer_nanosleep*14+do_sys_poll*6 core=15603:2,15610:7
- * cg=/background slack=50000 freq=1401600/2000000 sk=t2u1 rt=[g=34 ...]`
+ * cg=/background slack=50000 freq=1401600/2000000 sk=t2u1 bgcpus=0-3 locked=no ign=1 rt=[g=34 ...]` (после хвоста сессия дописывает `cum=`)
  *
  *  - `pk_rx`, `pk_tx` — пакеты своего uid за период;
  *  - `csw` — добровольные/принудительные переключения трёх самых горячих потоков за период;
@@ -14,7 +16,10 @@ package com.hiddify.hiddify.bg.policy
  *  - `cg` — cpuset (или cgroup) процесса, `slack` — запас таймера, нс;
  *  - `freq` — частота cpu0/cpu6, кГц;
  *  - `sk` — свои сокеты TCP (без слушающих и локальных) и UDP из `/proc/net`;
- *  - `rt` — строка ядра (`Mobile.runtimeStats()`), всегда последняя: внутри неё бывают пробелы.
+ *  - `bgcpus` — ядра процессора, отданные фоновым приложениям (`/dev/cpuset/background/cpus`);
+ *  - `locked` — закреплено ли приложение в недавних MIUI (`locked`, `no`; T-039_miui.md §5);
+ *  - `ign` — `1`, если для приложения снята экономия заряда;
+ *  - `rt` — строка ядра (`Mobile.runtimeStats()`) в квадратных скобках: внутри неё бывают пробелы.
  *
  * Всё, что прочитать не удалось, — `?`; исключения наружу не выходят. Чистый Kotlin, без android.*.
  */
@@ -26,6 +31,11 @@ class TickProbe(
     private val sleepMs: (Long) -> Unit,
     /** Строка ядра; `null` — функции нет (старый libcore) или она не ответила. */
     private val runtimeStats: () -> String?,
+    /** `Settings.System` "locked_apps" (MIUI); `null` — ключа нет или не читается. */
+    private val readLockedApps: () -> String? = { null },
+    private val packageName: String = "",
+    private val userId: Int = 0,
+    private val ignoringBattery: () -> Boolean? = { null },
 ) {
     companion object {
         const val WCHAN_SAMPLES = 20
@@ -33,11 +43,11 @@ class TickProbe(
         const val HOT_COUNT = 3
 
         /**
-         * Кольцо файла прибора. Строка `tick` с хвостом — до ~1600 байт, отметок 12 в час: после обрезки остаётся
-         * [RING_KEEP_BYTES], это не меньше 20 часов погашенного экрана.
+         * Кольцо файла прибора. Строка `tick` с хвостом — до ~1700 байт, отметок 12 в час (20 часов — ~410 КБ), плюс строки
+         * `scr_off`/`scr_on` (~65 байт): после обрезки остаётся [RING_KEEP_BYTES], это не меньше 20 часов.
          */
-        const val RING_MAX_BYTES = 600L * 1024
-        const val RING_KEEP_BYTES = 400L * 1024
+        const val RING_MAX_BYTES = 800L * 1024
+        const val RING_KEEP_BYTES = 500L * 1024
 
         /** Строка ядра длиннее обрезается: вся строка прибора должна уместиться в [RingLog.MAX_LINE_BYTES]. */
         const val MAX_RT_CHARS = 900
@@ -101,7 +111,8 @@ class TickProbe(
         return "pk_rx=${packetDelta(from?.packets?.first, to.packets?.first)} " +
             "pk_tx=${packetDelta(from?.packets?.second, to.packets?.second)} " +
             "csw=$csw wchan=$wchan core=$core cg=${cgroup()} slack=${number("/proc/self/timerslack_ns")} " +
-            "freq=${frequency(0)}/${frequency(6)} sk=${sockets()} rt=${runtime()}"
+            "freq=${frequency(0)}/${frequency(6)} sk=${sockets()} " +
+            "bgcpus=${backgroundCpus()} locked=${locked()} ign=${ignoring()} rt=${runtime()}"
     }
 
     private fun packetDelta(a: Long?, b: Long?): String =
@@ -167,6 +178,22 @@ class TickProbe(
             else -> false
         }
     }
+
+    private fun backgroundCpus(): String =
+        text("/dev/cpuset/background/cpus")?.replace(SPACES, ";")?.take(MAX_CG_CHARS) ?: "?"
+
+    /** `[{"u":<userId>,"pkgs":[...]}]`; `u=-100` — для всех пользователей. Нет ключа или не тот вид — `?`. */
+    private fun locked(): String = guard {
+        val raw = readLockedApps() ?: return@guard null
+        val found = JsonParser.parseString(raw).asJsonArray.any { element ->
+            val entry = element.asJsonObject
+            val u = entry.get("u").asInt
+            (u == userId || u == -100) && entry.getAsJsonArray("pkgs").any { it.asString == packageName }
+        }
+        if (found) "locked" else "no"
+    } ?: "?"
+
+    private fun ignoring(): String = guard { ignoringBattery() }?.let { if (it) "1" else "0" } ?: "?"
 
     private fun runtime(): String {
         val s = guard { runtimeStats() }?.replace('\n', ' ')?.replace('\r', ' ')?.trim()

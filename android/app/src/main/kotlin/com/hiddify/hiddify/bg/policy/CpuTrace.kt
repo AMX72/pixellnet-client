@@ -23,6 +23,8 @@ import java.util.TimeZone
  *
  * T-039: у строки `tick` (и только у неё) есть ещё хвост — пакеты, переключения потоков, `wchan`, ядро и частота, сокеты,
  * строка ядра; он дописан после `tun_src`, см. [TickProbe].
+ * Последним в каждой строке `tick` и `end` идёт `cum=` — процессорное время процесса с его запуска, мс; в момент события экрана
+ * пишутся строки `scr_off` / `scr_on` с тем же `cum=` (чтобы сверить расчёт MIUI с `exit-info`).
  *
  * Чистый Kotlin, без android.*: часы, чтение `/proc` и файл подставляются. Склейка — `bg/CpuTraceRunner.kt`.
  */
@@ -258,6 +260,12 @@ class CpuTraceSession(
         closePeriod("end")
     }
 
+    /** Событие экрана (не запуск службы): строка с процессорным временем на этот момент. */
+    @Synchronized
+    fun screenEvent(on: Boolean) {
+        sink(TraceFormat.event(if (on) "scr_on" else "scr_off", wallMs(), "cum=${processCpuMs()}", timeZone))
+    }
+
     /** Раз в 5 минут при выключенном экране. `true` — строка записана. При включённом экране не делает ничего. */
     @Synchronized
     fun tick(): Boolean {
@@ -315,6 +323,6 @@ class CpuTraceSession(
         val tail = to.counters?.let { counters ->
             try { probe?.tail(hot, from.threads, to.threads, from.counters, counters) } catch (e: Exception) { null }
         }
-        sink(if (tail == null) line else "$line $tail")
+        sink(listOfNotNull(line, tail, "cum=${to.cpuMs}").joinToString(" "))
     }
 }
