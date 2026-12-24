@@ -15,6 +15,23 @@ index 8d16bf6..6298ccc 100644
  
  ios-full: lib_install
  	gomobile bind -v  -target ios,iossimulator,tvos,tvossimulator,macos -libname=hiddify-core -tags=$(TAGS),$(IOS_ADD_TAGS) -trimpath -ldflags="$(LDFLAGS)" -o $(BINDIR)/$(PRODUCT_NAME).xcframework github.com/sagernet/sing-box/experimental/libbox ./platform/mobile 
+diff --git a/platform/mobile/mobile.go b/platform/mobile/mobile.go
+index a41ae8e..ce80709 100644
+--- a/platform/mobile/mobile.go
++++ b/platform/mobile/mobile.go
+@@ -78,6 +78,12 @@ func Test() string {
+ 	return "Hello from mobile"
+ }
+ 
++// RuntimeStats is one line of "key=value" pairs about the Go runtime and the running core, for the
++// app's CPU trace (PIXELLNET T-039). Safe to call at any time, also with no core running.
++func RuntimeStats() string {
++	return hcore.RuntimeStats()
++}
++
+ func Pause() {
+ 	hcore.Pause()
+ }
 diff --git a/v2/config/builder.go b/v2/config/builder.go
 index 0c76f1e..27c7b00 100644
 --- a/v2/config/builder.go
@@ -3352,6 +3369,175 @@ index 0000000..dea4995
 +		t.Fatalf("Close with no platform left one: %v", got)
 +	}
 +}
+diff --git a/v2/grpcguard/hcoretest/runtime_stats_test.go b/v2/grpcguard/hcoretest/runtime_stats_test.go
+new file mode 100644
+index 0000000..09d79c1
+--- /dev/null
++++ b/v2/grpcguard/hcoretest/runtime_stats_test.go
+@@ -0,0 +1,163 @@
++package hcoretest
++
++// PIXELLNET T-039: hcore.RuntimeStats, the line behind Mobile.runtimeStats(). The app calls it at
++// any moment, also before the core's first start and during and after its close, and a Go panic in
++// it would end the app.
++
++import (
++	"fmt"
++	"net"
++	"regexp"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/hiddify/hiddify-core/v2/hcore"
++	"github.com/sagernet/sing-box/experimental/libbox"
++)
++
++var statsFormat = regexp.MustCompile(`^g_[a-z0-9]+=[^ =]+( g_[a-z0-9]+=[^ =]+)*$`)
++
++func runtimeStats(t *testing.T) map[string]string {
++	t.Helper()
++	line := hcore.RuntimeStats()
++	if !statsFormat.MatchString(line) || len(line) > 300 {
++		t.Fatalf("line of %d bytes: %q", len(line), line)
++	}
++	values := map[string]string{}
++	for _, pair := range strings.Split(line, " ") {
++		key, value, _ := strings.Cut(pair, "=")
++		if _, twice := values[key]; twice || key == "g_err" {
++			t.Fatalf("key %s: %q", key, line)
++		}
++		values[key] = value
++	}
++	return values
++}
++
++func absent(t *testing.T, values map[string]string, when string) {
++	t.Helper()
++	for _, key := range []string{"g_conn", "g_auto", "g_autot", "g_sel", "g_selt"} {
++		if value, ok := values[key]; ok {
++			t.Fatalf("%s: %s=%s with no core", when, key, value)
++		}
++	}
++}
++
++// answeringSocks is a SOCKS5 server that accepts every connection asked of it and answers any
++// request with 204, so that a channel through it passes the core's ping.
++func answeringSocks(t *testing.T) int {
++	t.Helper()
++	listener, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { listener.Close() })
++	go func() {
++		for {
++			conn, err := listener.Accept()
++			if err != nil {
++				return
++			}
++			go func() {
++				defer conn.Close()
++				buffer := make([]byte, 4096)
++				for _, reply := range [][]byte{{5, 0}, {5, 0, 0, 1, 127, 0, 0, 1, 0, 80}, []byte("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")} {
++					if _, err := conn.Read(buffer); err != nil {
++						return
++					}
++					conn.Write(reply)
++				}
++			}()
++		}
++	}()
++	return listener.Addr().(*net.TCPAddr).Port
++}
++
++func startStatsCore(t *testing.T) {
++	t.Helper()
++	dir := snapshotWorkingDir(t)
++	if err := hcore.Setup(&hcore.SetupRequest{BasePath: dir, WorkingDir: dir, TempDir: dir, Mode: hcore.SetupMode_OLD}, nil); err != nil {
++		t.Fatal(err)
++	}
++	_, port, _ := strings.Cut(freeAddress(t), ":")
++	settings := fmt.Sprintf(`{"mixed-port":%s,"tproxy-port":0,"redirect-port":0,"direct-port":0,"enable-clash-api":false}`, port)
++	if _, err := hcore.ChangeHiddifySettings(&hcore.ChangeHiddifySettingsRequest{HiddifySettingsJson: settings}, false); err != nil {
++		t.Fatal(err)
++	}
++	socks := `{"type":"socks","tag":%q,"server":"127.0.0.1","server_port":%d}`
++	profile := `{"outbounds":[` + fmt.Sprintf(socks, "proxy a", answeringSocks(t)) + "," + fmt.Sprintf(socks, "proxy-b", answeringSocks(t)) + `]}`
++	t.Cleanup(func() { hcore.Stop() })
++	if _, err := hcore.StartService(libbox.BaseContext(nil), &hcore.StartRequest{ConfigContent: profile}); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestRuntimeStatsWithoutService(t *testing.T) {
++	values := runtimeStats(t)
++	if values["g_st"] != "stopped" || values["g_gor"] == "" {
++		t.Fatalf("%v", values)
++	}
++	absent(t, values, "before a start")
++}
++
++func TestRuntimeStatsOfRunningCore(t *testing.T) {
++	startStatsCore(t)
++	values := runtimeStats(t)
++	// the pool takes a channel with the monitor's first results
++	for deadline := time.Now().Add(20 * time.Second); values["g_auto"] == "none" && time.Now().Before(deadline); values = runtimeStats(t) {
++		time.Sleep(100 * time.Millisecond)
++	}
++	if values["g_conn"] == "" || values["g_autot"] != "socks" {
++		t.Fatalf("%v", values)
++	}
++	if sel := values["g_sel"]; sel != "auto" && sel != "balance" {
++		t.Fatalf("g_sel=%q: %v", sel, values)
++	}
++	if auto := values["g_auto"]; auto != "proxy_a" && auto != "proxy-b" {
++		t.Fatalf("g_auto=%q: %v", auto, values)
++	}
++	if values["g_st"] == "stopped" {
++		t.Fatalf("%v", values)
++	}
++	if _, err := hcore.Stop(); err != nil {
++		t.Fatal(err)
++	}
++	absent(t, runtimeStats(t), "after the close")
++}
++
++// Calls while the core starts and stops neither panic nor fail.
++func TestRuntimeStatsWhileCoreStartsAndStops(t *testing.T) {
++	done := make(chan struct{})
++	var readers sync.WaitGroup
++	var bad sync.Map
++	for range 4 {
++		readers.Add(1)
++		go func() {
++			defer readers.Done()
++			for {
++				select {
++				case <-done:
++					return
++				default:
++				}
++				if line := hcore.RuntimeStats(); !statsFormat.MatchString(line) || strings.Contains(line, "g_err") {
++					bad.Store(line, true)
++				}
++			}
++		}()
++	}
++	for range 3 {
++		startStatsCore(t)
++		if _, err := hcore.Stop(); err != nil {
++			t.Fatal(err)
++		}
++	}
++	close(done)
++	readers.Wait()
++	bad.Range(func(line, _ any) bool {
++		t.Errorf("bad line %q", line)
++		return true
++	})
++}
 diff --git a/v2/hcore/custom.go b/v2/hcore/custom.go
 index 1371fb3..cceaf3f 100644
 --- a/v2/hcore/custom.go
@@ -3692,6 +3878,357 @@ index debdb89..a2f65d0 100644
  				out.GroupSelectedTagDisplay = &stg
  			}
  		}
+diff --git a/v2/hcore/runtime_stats.go b/v2/hcore/runtime_stats.go
+new file mode 100644
+index 0000000..7e6fcab
+--- /dev/null
++++ b/v2/hcore/runtime_stats.go
+@@ -0,0 +1,104 @@
++package hcore
++
++import (
++	"strings"
++
++	"github.com/hiddify/hiddify-core/v2/config"
++	"github.com/hiddify/hiddify-core/v2/hcore/runtimestats"
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing/service"
++)
++
++// PIXELLNET T-039: what the app's CPU trace asks the core for, once in five minutes with the screen
++// off: one line of "key=value" pairs separated by spaces. Every key starts with "g_", so that none
++// meets a key of the trace's own line. Counters are absolute since the start of the process (the
++// app takes the differences); the p99 of a histogram is of what was added since the previous call,
++// which the app could not work out from two absolute values.
++//
++//	g_st     state of the core: stopped, starting, waiting, started, ...
++//	g_gor    goroutines                  g_nigo  goroutines in system calls and cgo
++//	g_new    goroutines ever created     g_thr   threads of the runtime
++//	g_heapk  live heap, KiB              g_memk  memory of the runtime, KiB
++//	g_allock allocated in all, KiB       g_gc    GC cycles
++//	g_cgc, g_cus, g_csc  CPU seconds of the GC, of Go code, of the scavenger
++//	g_pn     GC pauses                   g_p99us their p99, microseconds
++//	g_ln     goroutine waits for a P     g_l99us their p99, microseconds
++//	g_cgo    cgo calls
++//	g_conn   connections routed now
++//	g_auto, g_autot  the channel of the auto group (none: no one answers) and its type
++//	g_sel, g_selt    what is picked in "select" and its type (auto: the auto group, no type)
++//
++// It must be cheap (no stop of the world, so no ReadMemStats) and safe at any moment, before the
++// first start of the core and during and after its close: a Go panic here would end the app.
++
++// RuntimeStats returns the line described above.
++func RuntimeStats() string {
++	line := &runtimestats.Line{}
++	line.Section(writeCoreState)
++	line.Section(runtimestats.WriteRuntime)
++	line.Section(writeServiceStats)
++	return line.String()
++}
++
++func writeCoreState(line *runtimestats.Line) {
++	line.Add("g_st", strings.ToLower(currentCoreState().String()))
++}
++
++// writeServiceStats writes what only a running core has; nothing otherwise. It does not wait: while
++// a start, a stop or a reload holds the core, the call leaves these keys out.
++func writeServiceStats(line *runtimestats.Line) {
++	if !static.lock.TryLock() {
++		return
++	}
++	defer static.lock.Unlock()
++	instance := static.Instance()
++	if instance == nil {
++		return
++	}
++	ctx := instance.Context()
++	if ctx == nil {
++		return
++	}
++	if counter, ok := service.FromContext[adapter.ConnectionManager](ctx).(interface{ Count() int }); ok {
++		line.AddUint("g_conn", uint64(counter.Count()))
++	}
++	box := instance.Box()
++	if box == nil {
++		return
++	}
++	outbounds := box.Outbound()
++	outboundType := func(tag string) string {
++		if outbound, loaded := outbounds.Outbound(tag); loaded {
++			return outbound.Type()
++		}
++		return ""
++	}
++	add := func(key, typeKey, tag string) {
++		if tag == "" {
++			return
++		}
++		name := tag
++		if tag == config.OutboundURLTestTag {
++			name = "auto"
++		}
++		line.Add(key, runtimestats.Value(name))
++		// the auto group's type says nothing its name does not: not worth the bytes
++		if kind := outboundType(tag); kind != "" && name != "auto" {
++			line.Add(typeKey, runtimestats.Value(kind))
++		}
++	}
++	if auto, loaded := outbounds.Outbound(config.OutboundURLTestTag); loaded {
++		if group, ok := auto.(interface{ Now() string }); ok {
++			if now := group.Now(); now != "" {
++				add("g_auto", "g_autot", now)
++			} else {
++				line.Add("g_auto", "none") // no channel of the group answers
++			}
++		}
++	}
++	if selector, loaded := outbounds.Outbound(config.OutboundSelectTag); loaded {
++		if group, ok := selector.(adapter.OutboundGroup); ok {
++			add("g_sel", "g_selt", groupNow(group))
++		}
++	}
++}
+diff --git a/v2/hcore/runtimestats/runtimestats.go b/v2/hcore/runtimestats/runtimestats.go
+new file mode 100644
+index 0000000..8a6beb0
+--- /dev/null
++++ b/v2/hcore/runtimestats/runtimestats.go
+@@ -0,0 +1,179 @@
++// Package runtimestats writes the line of hcore.RuntimeStats (PIXELLNET T-039): "key=value" pairs
++// separated by spaces, and in it the numbers of the Go runtime. It is apart from hcore, whose own
++// test files do not build, so that it has tests.
++package runtimestats
++
++import (
++	"math"
++	"runtime"
++	"runtime/metrics"
++	"strconv"
++	"strings"
++	"sync"
++	"unicode"
++	"unicode/utf8"
++)
++
++// ValueLimit is the longest name in the line, in bytes.
++const ValueLimit = 20
++
++type runtimeMetric struct {
++	key  string
++	name string
++	// divisor turns bytes into KiB; 0 for a value printed as it is
++	divisor uint64
++}
++
++var runtimeMetrics = []runtimeMetric{
++	{key: "g_gor", name: "/sched/goroutines:goroutines"},
++	{key: "g_nigo", name: "/sched/goroutines/not-in-go:goroutines"},
++	{key: "g_new", name: "/sched/goroutines-created:goroutines"},
++	{key: "g_thr", name: "/sched/threads/total:threads"},
++	{key: "g_heapk", name: "/gc/heap/live:bytes", divisor: 1024},
++	{key: "g_memk", name: "/memory/classes/total:bytes", divisor: 1024},
++	{key: "g_allock", name: "/gc/heap/allocs:bytes", divisor: 1024},
++	{key: "g_gc", name: "/gc/cycles/total:gc-cycles"},
++	{key: "g_cgc", name: "/cpu/classes/gc/total:cpu-seconds"},
++	{key: "g_cus", name: "/cpu/classes/user:cpu-seconds"},
++	{key: "g_csc", name: "/cpu/classes/scavenge/total:cpu-seconds"},
++}
++
++var runtimeHistograms = []struct {
++	countKey string
++	p99Key   string
++	name     string
++}{
++	{"g_pn", "g_p99us", "/sched/pauses/total/gc:seconds"},
++	{"g_ln", "g_l99us", "/sched/latencies:seconds"},
++}
++
++// runtimeSamples are made once; the mutex guards them and the histograms of the previous call.
++var runtimeSamples struct {
++	sync.Mutex
++	samples  []metrics.Sample
++	previous [][]uint64
++}
++
++// Line is the line being written.
++type Line struct{ strings.Builder }
++
++func (l *Line) Add(key, value string) {
++	if l.Len() > 0 {
++		l.WriteByte(' ')
++	}
++	l.WriteString(key)
++	l.WriteByte('=')
++	l.WriteString(value)
++}
++
++func (l *Line) AddUint(key string, value uint64) {
++	l.Add(key, strconv.FormatUint(value, 10))
++}
++
++// Section runs one part of the line: a panic in it (a core that is closing under our feet) leaves
++// the parts already written and marks the line, it does not reach the caller.
++func (l *Line) Section(write func(*Line)) {
++	defer func() {
++		if recover() != nil {
++			l.Add("g_err", "panic")
++		}
++	}()
++	write(l)
++}
++
++// WriteRuntime adds the numbers of the Go runtime.
++func WriteRuntime(line *Line) {
++	runtimeSamples.Lock()
++	defer runtimeSamples.Unlock()
++	if runtimeSamples.samples == nil {
++		for _, metric := range runtimeMetrics {
++			runtimeSamples.samples = append(runtimeSamples.samples, metrics.Sample{Name: metric.name})
++		}
++		for _, histogram := range runtimeHistograms {
++			runtimeSamples.samples = append(runtimeSamples.samples, metrics.Sample{Name: histogram.name})
++		}
++		runtimeSamples.previous = make([][]uint64, len(runtimeHistograms))
++	}
++	metrics.Read(runtimeSamples.samples)
++	// a metric this version of Go does not have comes back as KindBad and is left out
++	for i, metric := range runtimeMetrics {
++		switch value := runtimeSamples.samples[i].Value; value.Kind() {
++		case metrics.KindUint64:
++			number := value.Uint64()
++			if metric.divisor > 0 {
++				number /= metric.divisor
++			}
++			line.AddUint(metric.key, number)
++		case metrics.KindFloat64:
++			line.Add(metric.key, strconv.FormatFloat(value.Float64(), 'f', 1, 64))
++		}
++	}
++	for i, histogram := range runtimeHistograms {
++		value := runtimeSamples.samples[len(runtimeMetrics)+i].Value
++		if value.Kind() != metrics.KindFloat64Histogram {
++			continue
++		}
++		current := value.Float64Histogram()
++		count, p99 := histogramStats(current.Counts, runtimeSamples.previous[i], current.Buckets)
++		// a copy: the next Read writes into the same memory
++		runtimeSamples.previous[i] = append(runtimeSamples.previous[i][:0], current.Counts...)
++		line.AddUint(histogram.countKey, count)
++		line.AddUint(histogram.p99Key, uint64(math.Round(p99*1e6)))
++	}
++	line.AddUint("g_cgo", uint64(runtime.NumCgoCall()))
++}
++
++// histogramStats is the number of all events of a runtime histogram and the p99 of those added
++// since previous (of all of them when there is none), as the upper edge of its bucket; 0 when
++// nothing was added. counts[i] is of the bucket from buckets[i] to buckets[i+1].
++func histogramStats(counts, previous []uint64, buckets []float64) (total uint64, p99 float64) {
++	added := make([]uint64, len(counts))
++	var fresh uint64
++	for i, count := range counts {
++		total += count
++		added[i] = count
++		if i < len(previous) {
++			added[i] -= min(previous[i], count)
++		}
++		fresh += added[i]
++	}
++	if fresh == 0 {
++		return total, 0
++	}
++	rank := fresh - fresh/100
++	var seen uint64
++	for i, count := range added {
++		seen += count
++		if seen < rank {
++			continue
++		}
++		edge := buckets[i+1]
++		if math.IsInf(edge, 1) {
++			edge = buckets[i]
++		}
++		return total, edge
++	}
++	return total, 0
++}
++
++// Value is a name as a value of the line: no spaces, no "=", no control characters, without
++// the «§...§» marks of the config, and at most ValueLimit bytes of whole characters.
++func Value(name string) string {
++	if mark := strings.IndexRune(name, '§'); mark > 0 {
++		name = name[:mark]
++	}
++	name = strings.Map(func(r rune) rune {
++		if r == '=' || unicode.IsSpace(r) || unicode.IsControl(r) {
++			return '_'
++		}
++		return r
++	}, strings.TrimSpace(name))
++	if len(name) > ValueLimit {
++		cut := ValueLimit
++		for cut > 0 && !utf8.RuneStart(name[cut]) {
++			cut--
++		}
++		name = name[:cut]
++	}
++	return name
++}
+diff --git a/v2/hcore/runtimestats/runtimestats_test.go b/v2/hcore/runtimestats/runtimestats_test.go
+new file mode 100644
+index 0000000..303da71
+--- /dev/null
++++ b/v2/hcore/runtimestats/runtimestats_test.go
+@@ -0,0 +1,50 @@
++package runtimestats
++
++import (
++	"math"
++	"runtime"
++	"strings"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestRuntimeStatsMetrics(t *testing.T) {
++	runtime.GC()
++	line := &Line{}
++	WriteRuntime(line)
++	for _, key := range []string{"g_gor", "g_nigo", "g_new", "g_thr", "g_heapk", "g_memk", "g_allock", "g_gc",
++		"g_cgc", "g_cus", "g_csc", "g_pn", "g_p99us", "g_ln", "g_l99us", "g_cgo"} {
++		require.Contains(t, " "+line.String(), " "+key+"=", "every metric exists in the Go this is built with")
++	}
++	require.NotContains(t, line.String(), "  ")
++	// room for the core's own keys under 300 bytes
++	require.Less(t, len(line.String()), 210, line.String())
++}
++
++func TestRuntimeStatsKeepsWhatWasWrittenBeforeAPanic(t *testing.T) {
++	line := &Line{}
++	line.Add("g_st", "started")
++	line.Section(func(*Line) { panic("closed under our feet") })
++	require.Equal(t, "g_st=started g_err=panic", line.String())
++}
++
++func TestRuntimeStatsNames(t *testing.T) {
++	require.Equal(t, "Andromeda_2", Value("Andromeda 2 § 1"))
++	require.Equal(t, "a_b_c", Value("a=b\tc"))
++	require.Equal(t, strings.Repeat("я", ValueLimit/2), Value(strings.Repeat("я", 40)))
++}
++
++func TestRuntimeStatsHistogram(t *testing.T) {
++	buckets := []float64{math.Inf(-1), 1, 2, 3, math.Inf(1)}
++	total, p99 := histogramStats([]uint64{0, 99, 1, 0}, nil, buckets)
++	require.EqualValues(t, 100, total)
++	require.EqualValues(t, 2, p99)
++	// only what was added since the previous call counts for p99
++	total, p99 = histogramStats([]uint64{0, 99, 1, 5}, []uint64{0, 99, 1, 0}, buckets)
++	require.EqualValues(t, 105, total)
++	require.EqualValues(t, 3, p99, "the last bucket has no upper edge: its lower one")
++	total, p99 = histogramStats([]uint64{0, 99, 1, 0}, []uint64{0, 99, 1, 0}, buckets)
++	require.EqualValues(t, 100, total)
++	require.Zero(t, p99)
++}
 diff --git a/hiddify-sing-box/common/monitoring/h_link_index_test.go b/hiddify-sing-box/common/monitoring/h_link_index_test.go
 new file mode 100644
 index 000000000..763665f5c

@@ -276,7 +276,7 @@ class CoreFlagsAndPprofWorkflowTests(unittest.TestCase):
     def test_the_core_patch_removes_the_flags_and_adds_none(self):
         patch = self._read("hiddify-core-pixellnet.patch")
         self.assertTrue(patch.startswith("diff --git a/Makefile b/Makefile\n"), "часть для Makefile")
-        part = patch.split("diff --git a/v2/", 1)[0]
+        part = patch.split("\ndiff --git ", 1)[0]
         removed = [l for l in part.split("\n") if l.startswith("-") and not l.startswith("---")]
         added = [l for l in part.split("\n") if l.startswith("+") and not l.startswith("+++")]
         self.assertEqual(len(removed), 1)
