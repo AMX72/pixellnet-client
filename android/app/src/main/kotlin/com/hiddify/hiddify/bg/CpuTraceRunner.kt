@@ -19,9 +19,11 @@ import com.hiddify.hiddify.bg.policy.CpuTraceSession
 import com.hiddify.hiddify.bg.policy.ProcStat
 import com.hiddify.hiddify.bg.policy.RingLog
 import com.hiddify.hiddify.bg.policy.ThreadSample
+import com.hiddify.hiddify.bg.policy.TickProbe
 import com.hiddify.hiddify.bg.policy.TraceCounters
 import com.hiddify.hiddify.bg.policy.TunCounters
 import com.hiddify.hiddify.bg.policy.TunTraffic
+import com.hiddify.core.mobile.Mobile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -42,7 +44,8 @@ import java.io.File
  * внутренней `filesDir`. Снять без root: `adb pull /sdcard/Android/data/<пакет>/files/cpu-trace.log`. Внутренняя папка
  * приложения для `adb shell run-as` годится, только если сборка отлаживаемая; выпускная (`flutter build apk --release`,
  * как β `com.pxllnet.app.mig`) — нет («package not debuggable»).
- * В файле нет ничего личного: времена, процессорное время, имена потоков (`Thread-5`, `DefaultDispatch`).
+ * В файле нет ничего личного: времена, процессорное время, имена потоков (`Thread-5`, `DefaultDispatch`), счётчики пакетов и
+ * сокетов (T-039: без адресов).
  */
 class CpuTraceRunner(
     private val service: Service,
@@ -130,7 +133,30 @@ class CpuTraceRunner(
             ticksPerSecond = clockTicksPerSecond(),
             readTun = ::readTun,
             mainTid = Process.myPid(), // у главного потока процесса tid == pid
+            probe = createProbe(),
         )
+    }
+
+    /** T-039: хвост строки `tick` (см. `bg/policy/TickProbe.kt`). Пауза между чтениями `wchan` идёт на потоке IO. */
+    private fun createProbe(): TickProbe {
+        val uid = Process.myUid()
+        return TickProbe(
+            readText = ::readTextOrNull,
+            readPackets = { TrafficStats.getUidRxPackets(uid) to TrafficStats.getUidTxPackets(uid) },
+            uid = uid,
+            sleepMs = { Thread.sleep(it) },
+            runtimeStats = ::readRuntimeStats,
+        )
+    }
+
+    /**
+     * `Mobile.runtimeStats()` есть только в libcore с веткой T-039, поэтому зовём по имени: со старым aar сборка собирается,
+     * а в строке будет `rt=?`.
+     */
+    private fun readRuntimeStats(): String? = try {
+        Mobile::class.java.getMethod("runtimeStats").invoke(null) as? String
+    } catch (e: Throwable) {
+        null // NoSuchMethodException, UnsatisfiedLinkError и прочее: прибор не роняет службу
     }
 
     /**
