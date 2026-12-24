@@ -3371,10 +3371,10 @@ index 0000000..dea4995
 +}
 diff --git a/v2/grpcguard/hcoretest/runtime_stats_test.go b/v2/grpcguard/hcoretest/runtime_stats_test.go
 new file mode 100644
-index 0000000..1899d94
+index 0000000..39e5511
 --- /dev/null
 +++ b/v2/grpcguard/hcoretest/runtime_stats_test.go
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,171 @@
 +package hcoretest
 +
 +// PIXELLNET T-039: hcore.RuntimeStats, the line behind Mobile.runtimeStats(). The app calls it at
@@ -3424,6 +3424,10 @@ index 0000000..1899d94
 +
 +// answeringSocks is a SOCKS5 server that accepts every connection asked of it and answers any
 +// request with 204, so that a channel through it passes the core's ping.
++//
++// The 204 waits a few milliseconds: the core counts a ping in whole milliseconds and reads a delay
++// of 0 as "not tested", so an answer within 1 ms (usual on the Linux loopback) leaves the pool with
++// no channel. See docs/app2/dokazatelstva/T-039_monitor-linux.md.
 +func answeringSocks(t *testing.T) int {
 +	t.Helper()
 +	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -3440,9 +3444,12 @@ index 0000000..1899d94
 +			go func() {
 +				defer conn.Close()
 +				buffer := make([]byte, 4096)
-+				for _, reply := range [][]byte{{5, 0}, {5, 0, 0, 1, 127, 0, 0, 1, 0, 80}, []byte("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")} {
++				for step, reply := range [][]byte{{5, 0}, {5, 0, 0, 1, 127, 0, 0, 1, 0, 80}, []byte("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")} {
 +					if _, err := conn.Read(buffer); err != nil {
 +						return
++					}
++					if step == 2 { // the HTTP answer, after the two of the SOCKS handshake
++						time.Sleep(4 * time.Millisecond)
 +					}
 +					conn.Write(reply)
 +				}
@@ -3482,28 +3489,18 @@ index 0000000..1899d94
 +func TestRuntimeStatsOfRunningCore(t *testing.T) {
 +	startStatsCore(t)
 +	values := runtimeStats(t)
++	// the pool takes a channel with the monitor's first results
++	for deadline := time.Now().Add(20 * time.Second); values["g_auto"] == "none" && time.Now().Before(deadline); values = runtimeStats(t) {
++		time.Sleep(100 * time.Millisecond)
++	}
 +	// g_conn counts the monitor's own connections too: any number
-+	if values["g_conn"] == "" || values["g_selt"] != "balancer" {
++	if values["g_conn"] == "" || values["g_selt"] != "balancer" || values["g_autot"] != "socks" {
 +		t.Fatalf("%v", values)
 +	}
 +	if sel := values["g_sel"]; sel != "auto" && sel != "balance" {
 +		t.Fatalf("g_sel=%q: %v", sel, values)
 +	}
-+	// Whether the pool has a channel is up to the monitor's tests, not to the line: in CI on Linux
-+	// it had none after 20 s (on Windows it takes one at once). Either way the line must say so.
-+	for deadline := time.Now().Add(3 * time.Second); values["g_auto"] == "none" && time.Now().Before(deadline); values = runtimeStats(t) {
-+		time.Sleep(100 * time.Millisecond)
-+	}
-+	switch auto := values["g_auto"]; auto {
-+	case "none":
-+		if kind, ok := values["g_autot"]; ok {
-+			t.Fatalf("g_autot=%q with no channel: %v", kind, values)
-+		}
-+	case "proxy_a", "proxy-b":
-+		if values["g_autot"] != "socks" {
-+			t.Fatalf("g_autot: %v", values)
-+		}
-+	default:
++	if auto := values["g_auto"]; auto != "proxy_a" && auto != "proxy-b" {
 +		t.Fatalf("g_auto=%q: %v", auto, values)
 +	}
 +	if values["g_st"] == "stopped" {
