@@ -299,6 +299,20 @@ jobs:
           go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestH_Pool' github.com/sagernet/sing-box/protocol/group/balancer
           go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestURLs|TestAutoGroup|TestHostsDNS' ./v2/config/pixellnettest/
 
+      # T-039 (24.12): less CPU with the screen off. The wait of the TUN read loop (gVisor, in the patch under
+      # hiddify-sing-box/replace/gvisor) gives its P up; Mobile.runtimeStats() is safe with and without a running core.
+      # The first line runs that wait for real (linux/amd64 assembly over runtime.entersyscallblock).
+      - name: Core CPU in background tests (T-039) - gate
+        working-directory: hiddify-core
+        run: |
+          set -e
+          TAGS="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_grpc,with_awg,tfogo_checklinkname0,with_conntrack"
+          # the tests also pass on the old ppoll wait, so check that the change itself is in the tree
+          grep -qF 'BlockingPoll(&pevents[0], len(pevents), nil)' hiddify-sing-box/replace/gvisor/pkg/rawfile/rawfile_unsafe.go
+          go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestH_BlockingPoll' github.com/sagernet/gvisor/pkg/rawfile
+          go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" ./v2/hcore/runtimestats/
+          go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestRuntimeStats' ./v2/grpcguard/hcoretest/
+
       - name: Build hiddify-core Android AAR (from source with PIXELLNET patches)
         working-directory: hiddify-core
         run: |

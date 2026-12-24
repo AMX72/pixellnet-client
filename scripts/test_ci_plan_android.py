@@ -276,7 +276,7 @@ class CoreFlagsAndPprofWorkflowTests(unittest.TestCase):
     def test_the_core_patch_removes_the_flags_and_adds_none(self):
         patch = self._read("hiddify-core-pixellnet.patch")
         self.assertTrue(patch.startswith("diff --git a/Makefile b/Makefile\n"), "часть для Makefile")
-        part = patch.split("diff --git a/v2/", 1)[0]
+        part = patch.split("\ndiff --git ", 1)[0]
         removed = [l for l in part.split("\n") if l.startswith("-") and not l.startswith("---")]
         added = [l for l in part.split("\n") if l.startswith("+") and not l.startswith("+++")]
         self.assertEqual(len(removed), 1)
@@ -395,6 +395,37 @@ class CoreFlagsAndPprofWorkflowTests(unittest.TestCase):
             "var noRouteRetryDelays = []time.Duration{time.Second, 2 * time.Second, 5 * time.Second, 10 * time.Second, 30 * time.Second}",
             patch,
         )
+
+    def test_both_core_builds_gate_the_background_cpu_changes(self):
+        # T-039 (24.12): ожидание TUN в gVisor без удержания P и Mobile.runtimeStats() — тесты идут до сборки ядра;
+        # само ожидание (сборка только под Linux) запускается в сборке Android на ubuntu
+        windows = self._read(".github", "workflows", "build-windows.yml")
+        for name, wf, build in (("android", self.wf, "make android TAGS="), ("windows", windows, "make windows-amd64")):
+            gate = wf.index("Core CPU in background tests (T-039) - gate")
+            self.assertLess(wf.index("git apply ../hiddify-core-pixellnet.patch"), gate, name)
+            self.assertLess(gate, wf.index(build), name)
+            step = wf[gate:wf.index(build)]
+            self.assertIn("set -e", step, name)
+            for package in ("./v2/hcore/runtimestats/", "./v2/grpcguard/hcoretest/"):
+                self.assertIn(package, step, name)
+        self.assertIn("github.com/sagernet/gvisor/pkg/rawfile", self.wf)
+
+    def test_the_core_patch_carries_the_background_cpu_changes_and_their_tests(self):
+        patch = self._read("hiddify-core-pixellnet.patch")
+        for path in (
+            "hiddify-sing-box/replace/gvisor/pkg/rawfile/rawfile_unsafe.go",
+            "hiddify-sing-box/replace/gvisor/pkg/rawfile/h_blocking_poll_test.go",
+            "platform/mobile/mobile.go",  # Mobile.runtimeStats()
+            "v2/hcore/runtime_stats.go",
+            "v2/hcore/runtimestats/runtimestats.go",
+            "v2/hcore/runtimestats/runtimestats_test.go",
+            "v2/grpcguard/hcoretest/runtime_stats_test.go",
+        ):
+            self.assertIn("diff --git a/%s b/%s\n" % (path, path), patch, path)
+        # ожидание TUN идёт через BlockingPoll, прямого ppoll в нём нет
+        self.assertIn("+\t_, errno := BlockingPoll(&pevents[0], len(pevents), nil)\n", patch)
+        self.assertIn("-\t_, _, errno := unix.Syscall6(unix.SYS_PPOLL,", patch)
+        self.assertIn("+func RuntimeStats() string {\n", patch)
 
 
 class EntrypointTests(unittest.TestCase):
