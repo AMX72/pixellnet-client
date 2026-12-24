@@ -4,6 +4,8 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
 import java.util.TimeZone
 
 /** T-039: хвост строки `tick` — пакеты, переключения, `wchan`, ядро и частота, сокеты, строка ядра. */
@@ -81,7 +83,7 @@ class TickProbeTest {
         assertTrue(
             line.endsWith(
                 " tun_src=none pk_rx=120 pk_tx=110 csw=10:61000/12,20:900/3 wchan=10:hrtimer_nanosleep*14+do_sys_poll*6" +
-                    " cpu=10:2,20:7 cg=/background slack=50000 freq=1401600/2000000 sk=t1u1 rt=[g=34 heap=12]",
+                    " core=10:2,20:7 cg=/background slack=50000 freq=1401600/2000000 sk=t1u1 rt=[g=34 heap=12]",
             ),
             line,
         )
@@ -97,7 +99,7 @@ class TickProbeTest {
         p.period(s)
         assertTrue(
             p.lines.single().endsWith(
-                " pk_rx=? pk_tx=? csw=10:?/?,20:?/? wchan=10:? cpu=10:?,20:? cg=? slack=? freq=?/? sk=? rt=?",
+                " pk_rx=? pk_tx=? csw=10:?/?,20:?/? wchan=10:? core=10:?,20:? cg=? slack=? freq=?/? sk=? rt=?",
             ),
             p.lines.single(),
         )
@@ -151,6 +153,82 @@ class TickProbeTest {
         assertFalse('\n' in line)
         assertTrue(line.endsWith("]"))
         assertTrue(line.toByteArray(Charsets.UTF_8).size < RingLog.MAX_LINE_BYTES, "${line.length}")
+    }
+
+    @Test
+    fun `counters that went backwards - reset or a reused tid - are never printed with a minus`() {
+        val p = full()
+        val s = p.session(utc)
+        s.screenOff()
+        p.packets = 10L to 5L // сброс счётчиков
+        p.status(10, 7, 0) // тот же номер у нового потока: переключений меньше, чем было
+        p.status(20, 60, 0) // добровольных больше, принудительных меньше
+        p.period(s)
+        val line = p.lines.single()
+        assertTrue(line.contains(" pk_rx=? pk_tx=? csw=10:?/?,20:?/? "), line)
+        assertFalse(Regex("""(pk_rx|pk_tx|csw)=\S*-\d""").containsMatchIn(line), line)
+    }
+
+    @Test
+    fun `a reused tid with less cpu than before is not among the hot threads`() {
+        val before = mapOf(10 to ThreadSample(10, "old", 500))
+        assertTrue(HotThreads.top(before, mapOf(10 to ThreadSample(10, "new", 3))).isEmpty())
+    }
+
+    @Test
+    fun `IPv6 loopback and mapped IPv4 loopback are not counted, a real IPv6 peer is`() {
+        val p = full()
+        val head = "  sl  local_address remote_address st tx:rx tr:when retrnsmt uid timeout inode\n"
+        fun row(rem: String) = "   0: 00000000000000000000000000000000:1F90 $rem 01 00000000:00000000 00:00000000 00000000 10555 0 1\n"
+        p.files.remove("/proc/net/tcp")
+        p.files["/proc/net/tcp6"] = head +
+            row("00000000000000000000000001000000:42B8") + // ::1
+            row("0000000000000000FFFF00000100007F:42B8") + // ::ffff:127.0.0.1
+            row("0000000000000000FFFF00002DFEECB2:20FB") + // ::ffff:178.236.254.45
+            row("B80D0120000000000000000001000000:01BB") // 2001:db8::1
+        val s = p.session(utc)
+        s.screenOff()
+        p.period(s)
+        assertTrue(p.lines.single().contains(" sk=t2u1 "), p.lines.single())
+    }
+
+    @TempDir
+    lateinit var tmp: File
+
+    @Test
+    fun `the ring keeps at least 20 hours of lines with a realistic core string`() {
+        val rt = "g=34 gnotingo=3 gnew=120 thr=18 heaplive=9437184 memtotal=31457280 allocs=52428800 gc=4 " +
+            "cpugc=0.12 cpuuser=3.40 cpuscav=0.01 gcpause=4/0.000210 schedlat=0.000180 cgo=1520 conns=12 " +
+            "out=hysteria2/Andromeda-long-channel-name outtype=hysteria2 pad=0123456789012345678901234567890123456789"
+        assertTrue(rt.length in 280..340, "${rt.length}")
+        val p = full().apply { this.rt = { rt } }
+        p.threads = (1..5).associate { 15600 + it to ThreadSample(15600 + it, "DefaultDispatch", 0, it) }
+        val s = p.session(utc)
+        s.screenOff()
+        p.elapsed += 300_000
+        p.threads = p.threads.mapValues { (tid, t) -> t.copy(ticks = 600L + tid % 10) }
+        s.tick()
+        val line = p.lines.single()
+        assertTrue(line.toByteArray(Charsets.UTF_8).size < RingLog.MAX_LINE_BYTES)
+        // в жизни числа длиннее и есть поля туннеля — берём верхнюю оценку ревью, 1600 байт
+        val worst = line.padEnd(1600, 'x')
+        val file = File(tmp, "cpu-trace.log")
+        val ring = RingLog(file, TickProbe.RING_MAX_BYTES, TickProbe.RING_KEEP_BYTES)
+        var fewest = Int.MAX_VALUE
+        repeat(1000) { i ->
+            ring.append(worst)
+            if (i >= 400) fewest = minOf(fewest, (file.length() / (worst.length + 1)).toInt())
+        }
+        assertTrue(fewest >= 20 * 12, "строк в файле после обрезки: $fewest")
+    }
+
+    @Test
+    fun `runner - no core call after stop`() {
+        val runner = Src.code("bg/CpuTraceRunner.kt")
+        val stats = runner.substringAfter("private fun readRuntimeStats()").substringBefore("private fun readTun")
+        assertTrue(stats.indexOf("synchronized(coreLock)") in 0 until stats.indexOf("if (!started) return null"), stats)
+        assertTrue(stats.indexOf("if (!started) return null") < stats.indexOf("invoke(null)"), stats)
+        assertTrue(runner.contains("synchronized(coreLock) { started = false }"))
     }
 
     @Test

@@ -4,13 +4,13 @@ package com.hiddify.hiddify.bg.policy
  * T-039: вторая часть строки `tick` — почему растёт процессор на ровном трафике
  * (`docs/app2/dokazatelstva/T-039_cpu-rost.md`, §5.1–5.2). Дописывается В КОНЕЦ строки, только у `tick`:
  *
- * `pk_rx=120 pk_tx=110 csw=15603:61000/12,15610:900/3 wchan=15603:hrtimer_nanosleep*14+do_sys_poll*6 cpu=15603:2,15610:7
+ * `pk_rx=120 pk_tx=110 csw=15603:61000/12,15610:900/3 wchan=15603:hrtimer_nanosleep*14+do_sys_poll*6 core=15603:2,15610:7
  * cg=/background slack=50000 freq=1401600/2000000 sk=t2u1 rt=[g=34 ...]`
  *
  *  - `pk_rx`, `pk_tx` — пакеты своего uid за период;
  *  - `csw` — добровольные/принудительные переключения трёх самых горячих потоков за период;
  *  - `wchan` — где спит самый горячий поток: [WCHAN_SAMPLES] чтений, `имя*число` (`0` — ядро имя не отдаёт);
- *  - `cpu` — номер ядра процессора, на котором поток выполнялся в последний раз (на момент отметки);
+ *  - `core` — номер ядра процессора, на котором поток выполнялся в последний раз (на момент отметки);
  *  - `cg` — cpuset (или cgroup) процесса, `slack` — запас таймера, нс;
  *  - `freq` — частота cpu0/cpu6, кГц;
  *  - `sk` — свои сокеты TCP (без слушающих и локальных) и UDP из `/proc/net`;
@@ -31,6 +31,13 @@ class TickProbe(
         const val WCHAN_SAMPLES = 20
         const val WCHAN_STEP_MS = 50L
         const val HOT_COUNT = 3
+
+        /**
+         * Кольцо файла прибора. Строка `tick` с хвостом — до ~1600 байт, отметок 12 в час: после обрезки остаётся
+         * [RING_KEEP_BYTES], это не меньше 20 часов погашенного экрана.
+         */
+        const val RING_MAX_BYTES = 600L * 1024
+        const val RING_KEEP_BYTES = 400L * 1024
 
         /** Строка ядра длиннее обрезается: вся строка прибора должна уместиться в [RingLog.MAX_LINE_BYTES]. */
         const val MAX_RT_CHARS = 900
@@ -87,13 +94,13 @@ class TickProbe(
     ): String {
         val top = hot.take(HOT_COUNT)
         val csw = if (top.isEmpty()) "-" else top.joinToString(",") { "${it.tid}:${switchDelta(it.tid, before, from, to)}" }
-        val cpu = if (top.isEmpty()) "-" else top.joinToString(",") {
+        val core = if (top.isEmpty()) "-" else top.joinToString(",") {
             "${it.tid}:${after[it.tid]?.cpu?.takeIf { n -> n >= 0 } ?: "?"}"
         }
         val wchan = if (top.isEmpty()) "-" else "${top[0].tid}:${wchan(top[0].tid)}"
         return "pk_rx=${packetDelta(from?.packets?.first, to.packets?.first)} " +
             "pk_tx=${packetDelta(from?.packets?.second, to.packets?.second)} " +
-            "csw=$csw wchan=$wchan cpu=$cpu cg=${cgroup()} slack=${number("/proc/self/timerslack_ns")} " +
+            "csw=$csw wchan=$wchan core=$core cg=${cgroup()} slack=${number("/proc/self/timerslack_ns")} " +
             "freq=${frequency(0)}/${frequency(6)} sk=${sockets()} rt=${runtime()}"
     }
 

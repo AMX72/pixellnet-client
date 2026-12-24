@@ -35,7 +35,7 @@ import java.io.File
 
 /**
  * T-027, шаг 7б, (0): прибор «куда уходит процессор при выключенном экране» — платформенная склейка.
- * Логика (разбор `/proc`, горячие потоки, строка, кольцо 200 КБ) — чистый Kotlin в `bg/policy/CpuTrace.kt`, её гоняют тесты.
+ * Логика (разбор `/proc`, горячие потоки, строка, кольцо) — чистый Kotlin в `bg/policy/CpuTrace.kt`, её гоняют тесты.
  *
  * Живёт, пока служба работает. Пока экран включён — не делает ничего (приёмник `SCREEN_ON/OFF` зарегистрирован, таймера
  * нет). Экран выключился — база и раз в 5 минут строка в `cpu-trace.log`; включился — закрывающая строка.
@@ -61,7 +61,11 @@ class CpuTraceRunner(
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var tickJob: Job? = null
+    @Volatile
     private var started = false
+
+    /** T-039: вызов ядра и [stop] — по очереди, чтобы `runtimeStats` не пришёлся на время после `Mobile.close`. */
+    private val coreLock = Any()
     @Volatile
     private var session: CpuTraceSession? = null
 
@@ -105,7 +109,7 @@ class CpuTraceRunner(
     fun stop() {
         synchronized(this) {
             if (!started) return
-            started = false
+            synchronized(coreLock) { started = false } // после выхода отсюда ядро прибор больше не зовёт
         }
         runCatching { service.unregisterReceiver(receiver) }
         tickJob?.cancel()
@@ -118,7 +122,7 @@ class CpuTraceRunner(
     private fun createSession(): CpuTraceSession {
         val dir = service.getExternalFilesDir(null) ?: service.filesDir
         val file = File(dir, FILE_NAME)
-        val ring = RingLog(file)
+        val ring = RingLog(file, TickProbe.RING_MAX_BYTES, TickProbe.RING_KEEP_BYTES)
         Log.i(TAG, "trace file: ${file.path}")
         return CpuTraceSession(
             wallMs = { System.currentTimeMillis() },
@@ -153,10 +157,13 @@ class CpuTraceRunner(
      * `Mobile.runtimeStats()` есть только в libcore с веткой T-039, поэтому зовём по имени: со старым aar сборка собирается,
      * а в строке будет `rt=?`.
      */
-    private fun readRuntimeStats(): String? = try {
-        Mobile::class.java.getMethod("runtimeStats").invoke(null) as? String
-    } catch (e: Throwable) {
-        null // NoSuchMethodException, UnsatisfiedLinkError и прочее: прибор не роняет службу
+    private fun readRuntimeStats(): String? = synchronized(coreLock) {
+        if (!started) return null // служба останавливается: идущий `tick` доходит до конца уже без ядра
+        try {
+            Mobile::class.java.getMethod("runtimeStats").invoke(null) as? String
+        } catch (e: Throwable) {
+            null // NoSuchMethodException, UnsatisfiedLinkError и прочее: прибор не роняет службу
+        }
     }
 
     /**
@@ -184,6 +191,7 @@ class CpuTraceRunner(
     }
 
     private fun onScreenOff() {
+        if (!started) return // остановка пришла раньше, чем поднялся прибор: таймер не заводим
         val s = session ?: return
         s.screenOff()
         tickJob?.cancel()

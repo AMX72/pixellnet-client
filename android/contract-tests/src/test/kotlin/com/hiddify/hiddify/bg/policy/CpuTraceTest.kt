@@ -491,7 +491,7 @@ class CpuTraceTest {
     @Test
     fun `runner - the file is where adb can take it without root, with the internal folder as a fallback`() {
         assertTrue(runner.contains("service.getExternalFilesDir(null) ?: service.filesDir"), "release-сборка не debuggable: run-as не сработает")
-        assertTrue(runner.contains("RingLog(file)"), "кольцо по умолчанию: 200 КБ")
+        assertTrue(runner.contains("RingLog(file, TickProbe.RING_MAX_BYTES, TickProbe.RING_KEEP_BYTES)"), "кольцо: не меньше 20 часов")
     }
 
     @Test
