@@ -14,6 +14,7 @@ on:
     paths:
       - 'android/**'
       - 'scripts/**'
+      - 'hiddify-core-pixellnet.patch'
       - '.github/workflows/android-gradle-smoke.yml'
       - '.github/workflows/build-android.yml'
       - '.github/workflows/upload-to-server.yml'
