@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:ffi/ffi.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:grpc/grpc.dart';
 import 'package:hiddify/core/model/directories.dart';
 import 'package:hiddify/gen/hiddify_core_generated_bindings.dart';
@@ -23,6 +24,25 @@ typedef StopFunc = Pointer<Utf8> Function();
 typedef StopFuncDart = Pointer<Utf8> Function();
 
 class CoreInterfaceDesktop extends CoreInterface with InfraLogger {
+  /// [port], [nativeSetup] — только для тестов (test/hiddifycore/core_desktop_channel_test.dart): свой порт и подмена вызова DLL.
+  CoreInterfaceDesktop({
+    this.port = 17078,
+    @visibleForTesting String Function(Directories directories, bool debug)? nativeSetup,
+    @visibleForTesting ChannelOptions options = channelOptions,
+  }) : _nativeSetup = nativeSetup,
+       _options = options;
+
+  /// Настройки канала к ядру. `connectionTimeout` (по умолчанию 50 мин) отодвинут: grpc 4.3.1 по его истечении открывает новое
+  /// соединение, а позднее закрытие старого сокета (на нём ещё идут потоки) «бросает» уже новое открытым — соединения снова копятся.
+  /// Связь внутри одного процесса, обновлять её незачем.
+  static const channelOptions = ChannelOptions(
+    credentials: ChannelCredentials.insecure(),
+    connectionTimeout: Duration(days: 365),
+  );
+  final ChannelOptions _options;
+
+  final String Function(Directories directories, bool debug)? _nativeSetup;
+
   static final HiddifyCoreNativeLibrary _box = _gen();
 
   static HiddifyCoreNativeLibrary _gen() {
@@ -56,7 +76,13 @@ class CoreInterfaceDesktop extends CoreInterface with InfraLogger {
     }
   }
 
-  final port = 17078;
+  final int port;
+
+  /// T-040: один канал на всё время работы приложения. `setup()` зовётся на каждый возврат фокуса окна, а раньше каждый раз создавал два
+  /// новых `ClientChannel` и старые не закрывал — соединения к ядру копились (29 за 10 ч). Канал gRPC сам переподключается, если соединение
+  /// оборвалось (сон, перезапуск сервера ядра), поэтому не пересоздаётся и не закрывается: на нём живут потоки статистики и каналов.
+  late final ClientChannel _channel = ClientChannel('127.0.0.1', port: port, options: _options);
+  late final CoreClient _client = CoreClient(_channel);
   static String generateRandomPassword(int length) {
     const characters = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
     final random = Random();
@@ -71,14 +97,7 @@ class CoreInterfaceDesktop extends CoreInterface with InfraLogger {
     // final errPtr2 = _box.stop();
     // final err = errPtr2.cast<Utf8>().toDartString();
     // throw Exception('stop: $err');
-    const channelOption = ChannelCredentials.insecure();
-    final helloClient = HelloClient(
-      ClientChannel(
-        '127.0.0.1',
-        port: port,
-        options: const ChannelOptions(credentials: channelOption),
-      ),
-    );
+    final helloClient = HelloClient(_channel);
 
     try {
       await helloClient.sayHello(HelloRequest(name: "test"));
@@ -86,17 +105,7 @@ class CoreInterfaceDesktop extends CoreInterface with InfraLogger {
     } catch (e) {
       //core is not started yet
 
-      final errPtr = _box.setup(
-        directories.baseDir.path.toNativeUtf8().cast(),
-        directories.workingDir.path.toNativeUtf8().cast(),
-        directories.tempDir.path.toNativeUtf8().cast(),
-        SetupMode.GRPC_NORMAL_INSECURE.value,
-        "127.0.0.1:$port".toNativeUtf8().cast(),
-        secret.toNativeUtf8().cast(),
-        0,
-        debug ? 1 : 0,
-      );
-      final err = errPtr.cast<Utf8>().toDartString();
+      final err = (_nativeSetup ?? _setupNative)(directories, debug);
 
       if (err.isNotEmpty) {
         return err;
@@ -104,21 +113,23 @@ class CoreInterfaceDesktop extends CoreInterface with InfraLogger {
       final res = await helloClient.sayHello(HelloRequest(name: "test"));
       loggy.info(res.toString());
     }
-    bgClient = fgClient = CoreClient(
-      ClientChannel(
-        'localhost',
-        port: port,
-        options: const ChannelOptions(
-          credentials: ChannelCredentials.insecure(),
-          // credentials: ChannelCredentials.secure(
-          //   password: secret,
-          //   onBadCertificate: (certificate, host) => true,
-          // ),
-        ),
-      ),
-    );
+    bgClient = fgClient = _client;
 
     return "";
+  }
+
+  String _setupNative(Directories directories, bool debug) {
+    final errPtr = _box.setup(
+      directories.baseDir.path.toNativeUtf8().cast(),
+      directories.workingDir.path.toNativeUtf8().cast(),
+      directories.tempDir.path.toNativeUtf8().cast(),
+      SetupMode.GRPC_NORMAL_INSECURE.value,
+      "127.0.0.1:$port".toNativeUtf8().cast(),
+      secret.toNativeUtf8().cast(),
+      0,
+      debug ? 1 : 0,
+    );
+    return errPtr.cast<Utf8>().toDartString();
   }
 
   @override

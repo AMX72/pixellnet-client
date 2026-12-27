@@ -9,8 +9,8 @@
 // Серверы в правиле — публичные (77.88.8.8, 8.8.8.8), а не адрес TUN: пока VPN включён, пакеты
 // к ним идут в tun0 и их перехватывает ядро (hijack-dns) — отвечает наш DNS с правилами .ru и т. д.
 // Если приложение упало и правило осталось, эти серверы отвечают сами — интернет без VPN работает.
-// Правило снимаем при отключении, при выходе, при старте (хвост прошлого запуска) и в деинсталляторе
-// (installer/pixellnet.iss, [UninstallRun]).
+// Правило снимаем при отключении, при выходе, после старта (хвост прошлого запуска; T-040: через 25 с и только если к этому
+// времени подключение не поставило новое) и в деинсталляторе (installer/pixellnet.iss, [UninstallRun]).
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
@@ -19,6 +19,7 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
 import 'package:hiddify/features/settings/data/config_option_repository.dart';
@@ -36,9 +37,25 @@ final windowsDnsGuardProvider = Provider<WindowsDnsGuard?>((ref) {
 });
 
 class WindowsDnsGuard with AppLogger {
-  WindowsDnsGuard._(this.ref);
+  WindowsDnsGuard._(this.ref, [this._run]);
+
+  /// Только для тестов: вместо PowerShell — [run] (получает сценарий, отдаёт код выхода).
+  @visibleForTesting
+  factory WindowsDnsGuard.forTest(Ref ref, Future<int?> Function(String script) run) {
+    final guard = WindowsDnsGuard._(ref, run);
+    ref.onDispose(guard._dispose);
+    return guard.._start();
+  }
 
   final Ref ref;
+  final Future<int?> Function(String script)? _run;
+
+  /// T-040: уборка старого правила — не в самый занятый момент запуска (на слабом ПК PowerShell идёт секунды).
+  static const startupCleanupDelay = Duration(seconds: 25);
+  Timer? _startupTimer;
+
+  /// В этом запуске правило уже просили поставить или снять — значит, хвост прошлого запуска разобран.
+  bool _requested = false;
 
   // Comment правила — «PIXELLNET», DisplayName — «PIXELLNET DNS» (до 0.1.105 название было длиннее).
   // Снимаем всё, у чего Comment ИЛИ DisplayName начинается с «PIXELLNET» (и ручное «PIXELLNET-test»):
@@ -71,7 +88,7 @@ try {
   bool _shutdown = false;
 
   void _start() {
-    _enqueue(false, 'startup cleanup');
+    _startupTimer = Timer(startupCleanupDelay, () => _enqueue(false, 'startup cleanup', startup: true));
     ref.listen<AsyncValue<ConnectionStatus>>(
       connectionNotifierProvider,
       (_, next) => _onStatus(next.valueOrNull),
@@ -91,7 +108,8 @@ try {
         // снимаем, только если через 3 с VPN так и не вернулся.
         _offTimer?.cancel();
         _offTimer = Timer(const Duration(seconds: 3), () {
-          if (ref.read(connectionNotifierProvider).valueOrNull is! Connected) {
+          // Пока в этом запуске правило не трогали, «не подключено» — это просто старт: хвост снимет отложенная уборка.
+          if (_requested && ref.read(connectionNotifierProvider).valueOrNull is! Connected) {
             _enqueue(false, 'disconnected');
           }
         });
@@ -103,21 +121,30 @@ try {
   Future<void> shutdown() {
     _shutdown = true;
     _offTimer?.cancel();
+    _startupTimer?.cancel();
     _enqueue(false, 'exit', force: true);
     return _queue;
   }
 
   void _dispose() {
     _offTimer?.cancel();
+    _startupTimer?.cancel();
   }
 
-  void _enqueue(bool on, String reason, {bool force = false}) {
+  /// [startup] — отложенная уборка: нужна, только пока ни одна постановка или снятие не удались. Проверяется в очереди, то есть после
+  /// идущей постановки: удалась — уборки нет, не удалась — хвост прошлого запуска всё равно снимаем.
+  void _enqueue(bool on, String reason, {bool force = false, bool startup = false}) {
+    if (!startup) _requested = true;
     _queue = _queue.then((_) async {
+      if (startup && _applied != null) return;
       if (!force && _applied == on) return;
       final sw = Stopwatch()..start();
-      final code = await _runPowerShell(on ? _applyScript : _removeScript);
+      final code = await (_run ?? _runPowerShell)(on ? _applyScript : _removeScript);
       final ok = code != null && code >= 10;
-      if (ok) _applied = on;
+      if (ok) {
+        _applied = on;
+        _startupTimer?.cancel();
+      }
       final state = on ? 'ON' : 'OFF';
       if (ok) {
         final removed = on ? '' : ', removed ${code - 10}';

@@ -101,13 +101,6 @@ Future<void> lazyBootstrap(WidgetsBinding widgetsBinding, Environment env, {List
   await _init("logs repository", () => container.read(logRepositoryProvider.future));
   await _init("logger controller", () => LoggerController.postInit(debug));
 
-  if (PlatformUtils.isDesktop) {
-    // v0.1.100: необязательный сервис не должен ронять запуск (v0.1.99 падал на свежем
-    // профиле Windows без StartupApproved\Run — CHANGELOG 2026-11-17 part 34).
-    // После logs repository: тот обнуляет app.log, и строки миграции автозапуска терялись.
-    await _safeInit("auto start service", () => container.read(autoStartNotifierProvider.future));
-  }
-
   Logger.bootstrap.info(appInfo.format());
   if (Environment.pprof) {
     // Журнал такой сборки не пересылать: при отладке ядро пишет в него весь собранный конфиг каналов (start.go:202-208).
@@ -216,6 +209,13 @@ Future<void> lazyBootstrap(WidgetsBinding widgetsBinding, Environment env, {List
 
   if (!kIsWeb) {
     FlutterNativeSplash.remove();
+  }
+
+  // T-040: проверка автозапуска (несколько запусков reg и schtasks) — после показа окна и без ожидания: на слабом ПК она задерживала
+  // первый экран. v0.1.100: необязательный сервис не должен ронять запуск (v0.1.99 падал на свежем профиле Windows без
+  // StartupApproved\Run — CHANGELOG 2026-11-17 part 34). Порядок с журналом прежний: после logs repository, тот обнуляет app.log.
+  if (PlatformUtils.isDesktop) {
+    unawaited(_safeInit("auto start service", () => container.read(autoStartNotifierProvider.future)));
   }
   // SentryFlutter.s(DateTime.now().toUtc());
 }
