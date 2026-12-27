@@ -190,6 +190,43 @@ void main() {
     await client.getSystemInfo(Empty());
   });
 
+  /// Как в приложении: на соединении всё время висит поток, его переподписывают, между делом идут вызовы — дольше, чем живёт соединение.
+  Future<void> cycles(CoreInterfaceDesktop desktop) async {
+    await desktop.setup(_dirs, false, 3);
+    StreamSubscription<CoreInfoResponse>? status;
+    for (var i = 0; i < 6; i++) {
+      final next = desktop.bgClient.coreInfoListener(Empty()).listen((_) {}, onError: (_) {});
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      await desktop.setup(_dirs, false, 3);
+      await status?.cancel();
+      status = next;
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      await desktop.setup(_dirs, false, 3);
+    }
+    await status?.cancel();
+    await _settle();
+  }
+
+  test('долгая работа: соединения не копятся (обновление соединения по времени отодвинуто)', () async {
+    expect(CoreInterfaceDesktop.channelOptions.connectionTimeout, greaterThan(const Duration(days: 30)));
+    await rig.start();
+    await cycles(CoreInterfaceDesktop(port: rig.port, nativeSetup: (_, _) => ''));
+    expect(rig.accepted, 1);
+    expect(rig.open, 1);
+  });
+
+  test('зачем это: с коротким connectionTimeout grpc 4.3.1 копит соединения (перестало - обход можно убрать)', () async {
+    await rig.start();
+    await cycles(
+      CoreInterfaceDesktop(
+        port: rig.port,
+        nativeSetup: (_, _) => '',
+        options: const ChannelOptions(credentials: ChannelCredentials.insecure(), connectionTimeout: Duration(seconds: 1)),
+      ),
+    );
+    expect(rig.open, greaterThan(2));
+  });
+
   test('переподписка на состояние не рвёт соединение и не пишет ошибку «status Canceld»', () async {
     final records = _Records();
     Loggy.initLoggy(logPrinter: records);

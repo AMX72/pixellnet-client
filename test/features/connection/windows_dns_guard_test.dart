@@ -24,6 +24,10 @@ class _FakeConnection extends ConnectionNotifier {
 class _Rig {
   final events = StreamController<ConnectionStatus>();
   final runs = <String>[]; // 'on' / 'off'
+
+  /// Код выхода постановки правила: 10 — поставлено, 1 — ошибка. [onGate] — постановка «идёт», пока его не завершат.
+  int onCode = 10;
+  Completer<void>? onGate;
   late final ProviderContainer container;
   late final WindowsDnsGuard guard;
 
@@ -34,8 +38,11 @@ class _Rig {
     expect(container.read(ConfigOptions.serviceMode), ServiceMode.tun);
     final provider = Provider(
       (ref) => WindowsDnsGuard.forTest(ref, (script) async {
-        runs.add(script.contains('Add-DnsClientNrptRule') ? 'on' : 'off');
-        return 10;
+        final on = script.contains('Add-DnsClientNrptRule');
+        runs.add(on ? 'on' : 'off');
+        if (!on) return 10;
+        await onGate?.future;
+        return onCode;
       }),
     );
     guard = container.read(provider);
@@ -75,6 +82,30 @@ void main() {
     await rig.status(tester, const Connected());
     expect(rig.runs, ['on']);
     await tester.pump(const Duration(seconds: 40));
+    expect(rig.runs, ['on']);
+    await close(tester, rig);
+  });
+
+  testWidgets('правило поставить не удалось: уборка при старте не отменяется', (tester) async {
+    final rig = _Rig()..onCode = 1;
+    await rig.open(tester);
+    await rig.status(tester, const Connected());
+    expect(rig.runs, ['on']);
+    await tester.pump(const Duration(seconds: 30));
+    expect(rig.runs, ['on', 'off']);
+    await close(tester, rig);
+  });
+
+  testWidgets('постановка ещё идёт, когда подошёл срок уборки: удалась - правило не снимается', (tester) async {
+    final gate = Completer<void>();
+    final rig = _Rig()..onGate = gate;
+    await rig.open(tester);
+    await rig.status(tester, const Connected());
+    await tester.pump(const Duration(seconds: 30));
+    expect(rig.runs, ['on']);
+    gate.complete();
+    await tester.pump(const Duration(milliseconds: 5));
+    await tester.pump(const Duration(seconds: 30));
     expect(rig.runs, ['on']);
     await close(tester, rig);
   });

@@ -25,8 +25,21 @@ typedef StopFuncDart = Pointer<Utf8> Function();
 
 class CoreInterfaceDesktop extends CoreInterface with InfraLogger {
   /// [port], [nativeSetup] — только для тестов (test/hiddifycore/core_desktop_channel_test.dart): свой порт и подмена вызова DLL.
-  CoreInterfaceDesktop({this.port = 17078, @visibleForTesting String Function(Directories directories, bool debug)? nativeSetup})
-    : _nativeSetup = nativeSetup;
+  CoreInterfaceDesktop({
+    this.port = 17078,
+    @visibleForTesting String Function(Directories directories, bool debug)? nativeSetup,
+    @visibleForTesting ChannelOptions options = channelOptions,
+  }) : _nativeSetup = nativeSetup,
+       _options = options;
+
+  /// Настройки канала к ядру. `connectionTimeout` (по умолчанию 50 мин) отодвинут: grpc 4.3.1 по его истечении открывает новое
+  /// соединение, а позднее закрытие старого сокета (на нём ещё идут потоки) «бросает» уже новое открытым — соединения снова копятся.
+  /// Связь внутри одного процесса, обновлять её незачем.
+  static const channelOptions = ChannelOptions(
+    credentials: ChannelCredentials.insecure(),
+    connectionTimeout: Duration(days: 365),
+  );
+  final ChannelOptions _options;
 
   final String Function(Directories directories, bool debug)? _nativeSetup;
 
@@ -68,11 +81,7 @@ class CoreInterfaceDesktop extends CoreInterface with InfraLogger {
   /// T-040: один канал на всё время работы приложения. `setup()` зовётся на каждый возврат фокуса окна, а раньше каждый раз создавал два
   /// новых `ClientChannel` и старые не закрывал — соединения к ядру копились (29 за 10 ч). Канал gRPC сам переподключается, если соединение
   /// оборвалось (сон, перезапуск сервера ядра), поэтому не пересоздаётся и не закрывается: на нём живут потоки статистики и каналов.
-  late final ClientChannel _channel = ClientChannel(
-    '127.0.0.1',
-    port: port,
-    options: const ChannelOptions(credentials: ChannelCredentials.insecure()),
-  );
+  late final ClientChannel _channel = ClientChannel('127.0.0.1', port: port, options: _options);
   late final CoreClient _client = CoreClient(_channel);
   static String generateRandomPassword(int length) {
     const characters = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';

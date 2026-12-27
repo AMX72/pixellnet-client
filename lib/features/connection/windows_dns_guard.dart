@@ -54,7 +54,7 @@ class WindowsDnsGuard with AppLogger {
   static const startupCleanupDelay = Duration(seconds: 25);
   Timer? _startupTimer;
 
-  /// В этом запуске правило уже ставили или снимали — значит, хвост прошлого запуска разобран.
+  /// В этом запуске правило уже просили поставить или снять — значит, хвост прошлого запуска разобран.
   bool _requested = false;
 
   // Comment правила — «PIXELLNET», DisplayName — «PIXELLNET DNS» (до 0.1.105 название было длиннее).
@@ -88,7 +88,7 @@ try {
   bool _shutdown = false;
 
   void _start() {
-    _startupTimer = Timer(startupCleanupDelay, () => _enqueue(false, 'startup cleanup'));
+    _startupTimer = Timer(startupCleanupDelay, () => _enqueue(false, 'startup cleanup', startup: true));
     ref.listen<AsyncValue<ConnectionStatus>>(
       connectionNotifierProvider,
       (_, next) => _onStatus(next.valueOrNull),
@@ -121,6 +121,7 @@ try {
   Future<void> shutdown() {
     _shutdown = true;
     _offTimer?.cancel();
+    _startupTimer?.cancel();
     _enqueue(false, 'exit', force: true);
     return _queue;
   }
@@ -130,15 +131,20 @@ try {
     _startupTimer?.cancel();
   }
 
-  void _enqueue(bool on, String reason, {bool force = false}) {
-    _requested = true;
-    _startupTimer?.cancel();
+  /// [startup] — отложенная уборка: нужна, только пока ни одна постановка или снятие не удались. Проверяется в очереди, то есть после
+  /// идущей постановки: удалась — уборки нет, не удалась — хвост прошлого запуска всё равно снимаем.
+  void _enqueue(bool on, String reason, {bool force = false, bool startup = false}) {
+    if (!startup) _requested = true;
     _queue = _queue.then((_) async {
+      if (startup && _applied != null) return;
       if (!force && _applied == on) return;
       final sw = Stopwatch()..start();
       final code = await (_run ?? _runPowerShell)(on ? _applyScript : _removeScript);
       final ok = code != null && code >= 10;
-      if (ok) _applied = on;
+      if (ok) {
+        _applied = on;
+        _startupTimer?.cancel();
+      }
       final state = on ? 'ON' : 'OFF';
       if (ok) {
         final removed = on ? '' : ', removed ${code - 10}';
