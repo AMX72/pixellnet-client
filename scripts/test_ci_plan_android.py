@@ -462,6 +462,29 @@ class CoreFlagsAndPprofWorkflowTests(unittest.TestCase):
         for path in ("v2/config/hostip/hostip.go", "v2/config/hostip/hostip_test.go", "v2/config/ipv6_only.go"):
             self.assertIn("diff --git a/%s b/%s\n" % (path, path), patch, path)
 
+    def test_both_core_builds_gate_the_weak_pc_changes(self):
+        # T-040 (27.12): слабый ПК — DNS, частные адреса напрямую, предел box.log: ворота идут до сборки ядра
+        windows = self._read(".github", "workflows", "build-windows.yml")
+        for name, wf, build in (("android", self.wf, "make android TAGS="), ("windows", windows, "make windows-amd64")):
+            gate = wf.index("Core weak PC (T-040) - gate")
+            self.assertLess(wf.index("git apply ../hiddify-core-pixellnet.patch"), gate, name)
+            self.assertLess(gate, wf.index(build), name)
+            step = wf[gate:wf.index(build)]
+            self.assertIn("set -e", step, name)
+            for run in ("-run 'TestWeakPC|TestDNSCache'", "-run 'TestH_FileLog'", "-run 'TestH_GroupSequentialLastServer|TestH_GroupSequentialBounds|TestH_GroupSequentialShares'"):
+                self.assertIn(run, step, name)
+        patch = self._read("hiddify-core-pixellnet.patch")
+        for path in (
+            "v2/config/pixellnettest/weak_pc_test.go",
+            "v2/hcore/diagnostics.go",
+            "hiddify-sing-box/dns/transport/h_group_sequential.go",
+            "hiddify-sing-box/dns/transport/h_group_sequential_last_test.go",
+            "hiddify-sing-box/log/h_file_log.go",
+            "hiddify-sing-box/log/h_file_log_test.go",
+            "hiddify-sing-box/log/observable.go",
+        ):
+            self.assertIn("diff --git a/%s b/%s\n" % (path, path), patch, path)
+
 class EntrypointTests(unittest.TestCase):
     def test_every_flutter_build_uses_main_prod(self):
         # Выпуск — из lib/main_prod.dart (Environment.prod): в lib/main.dart (dev) ядро открывает pprof на 127.0.0.1:6060,
