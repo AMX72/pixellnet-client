@@ -5046,18 +5046,10 @@ index 000000000..763665f5c
 +	require.EqualValues(t, 0, rig.index())
 +}
 diff --git a/hiddify-sing-box/common/monitoring/h_monitoring_test.go b/hiddify-sing-box/common/monitoring/h_monitoring_test.go
-index 024deaefb..df3b78d26 100644
+index 024deaefb..b90f6afcc 100644
 --- a/hiddify-sing-box/common/monitoring/h_monitoring_test.go
 +++ b/hiddify-sing-box/common/monitoring/h_monitoring_test.go
-@@ -523,6 +523,7 @@ func TestH_MonitoringRetestsEverythingAfterNetworkChange(t *testing.T) {
- 	require.Eventually(t, func() bool {
- 		return aDials.Load() >= 1 && bDials.Load() >= 1 && !m.cycleRunning.Load()
- 	}, 3*time.Second, 10*time.Millisecond, "the first cycle ends")
-+	quietSinceStart(m)
- 	aBefore, bBefore := aDials.Load(), bDials.Load()
- 	cyclesBefore := m.cycleSeq.Load()
- 
-@@ -533,7 +534,7 @@ func TestH_MonitoringRetestsEverythingAfterNetworkChange(t *testing.T) {
+@@ -533,7 +533,7 @@ func TestH_MonitoringRetestsEverythingAfterNetworkChange(t *testing.T) {
  	require.Never(t, func() bool { return aDials.Load() > aBefore }, networkRetestDelay-500*time.Millisecond, 20*time.Millisecond, "it waits for the network to settle")
  	require.Eventually(t, func() bool {
  		return aDials.Load() > aBefore && bDials.Load() > bBefore && !m.cycleRunning.Load()
@@ -5068,10 +5060,10 @@ index 024deaefb..df3b78d26 100644
  	require.EqualValues(t, cyclesBefore+1, m.cycleSeq.Load(), "a burst of changes is one retest")
 diff --git a/hiddify-sing-box/common/monitoring/h_network_changed_test.go b/hiddify-sing-box/common/monitoring/h_network_changed_test.go
 new file mode 100644
-index 000000000..abcb664a2
+index 000000000..7e7204b9f
 --- /dev/null
 +++ b/hiddify-sing-box/common/monitoring/h_network_changed_test.go
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,114 @@
 +package monitoring
 +
 +import (
@@ -5115,15 +5107,7 @@ index 000000000..abcb664a2
 +	require.NoError(t, htest.Start(m, adapter.StartStateInitialize))
 +	require.NoError(t, htest.Start(m, adapter.StartStatePostStart))
 +	require.Eventually(t, func() bool { return m.cycleSeq.Load() >= 1 && !m.cycleRunning.Load() }, 5*time.Second, 5*time.Millisecond, "the first cycle ends")
-+	quietSinceStart(m)
 +	return m
-+}
-+
-+// quietSinceStart forgets that the start's cycle was a round (T-039, P8): as if long ago.
-+func quietSinceStart(m *OutboundMonitoring) {
-+	m.access.Lock()
-+	defer m.access.Unlock()
-+	m.lastRetest = time.Time{}
 +}
 +
 +const (
@@ -5213,10 +5197,10 @@ index 000000000..2990cc1f0
 +}
 diff --git a/hiddify-sing-box/common/monitoring/h_rounds_test.go b/hiddify-sing-box/common/monitoring/h_rounds_test.go
 new file mode 100644
-index 000000000..23276debb
+index 000000000..d3a3662f4
 --- /dev/null
 +++ b/hiddify-sing-box/common/monitoring/h_rounds_test.go
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,88 @@
 +package monitoring
 +
 +import (
@@ -5257,7 +5241,6 @@ index 000000000..23276debb
 +// P3: two reports of a network 3 s apart (the second DNS or address of a Wi-Fi) are one round.
 +func TestH_RoundsReportsThreeSecondsApartAreOneRound(t *testing.T) {
 +	m, _ := freshMonitor(t, false)
-+	quietSinceStart(m)
 +	rounds := m.cycleSeq.Load()
 +
 +	m.NetworkChanged()
@@ -5270,34 +5253,29 @@ index 000000000..23276debb
 +	require.Equal(t, 5*time.Second, networkRetestDelay)
 +}
 +
-+// P8: the start's cycle is a round: a change right after the start waits for the interval.
-+func TestH_RoundsTheStartIsARound(t *testing.T) {
-+	scaledRetest(t, scaledDelay, scaledInterval)
-+	started := time.Now()
++// P8: the start's cycle does not put off the round of a change that comes right after it: with the
++// real times, a change 3 s after the start is tested 5 s later, not at the 30th second. The limit
++// holds from that round on.
++func TestH_RoundsAChangeRightAfterTheStartIsTestedAfterTheSettle(t *testing.T) {
 +	m, _ := freshMonitor(t, false)
 +	rounds := m.cycleSeq.Load()
++	time.Sleep(3 * time.Second)
 +
++	changed := time.Now()
 +	m.NetworkChanged()
-+	require.Eventually(t, func() bool { return m.cycleSeq.Load() > rounds }, 3*time.Second, 5*time.Millisecond)
-+	require.GreaterOrEqual(t, time.Since(started), scaledInterval-30*time.Millisecond, "a round right after the start's one")
-+}
++	require.Eventually(t, func() bool { return m.cycleSeq.Load() > rounds }, 8*time.Second, 20*time.Millisecond, "the round waits for the start's interval")
++	require.GreaterOrEqual(t, time.Since(changed), networkRetestDelay-100*time.Millisecond, "a round before the network settled")
 +
-+// P8: a start with no network tested nothing: the round of the network that comes is not put off.
-+func TestH_RoundsAStartWithNoNetworkIsNoRound(t *testing.T) {
-+	scaledRetest(t, scaledDelay, 3*time.Second)
-+	m, manager := freshMonitor(t, true)
-+	rounds := m.cycleSeq.Load()
-+
-+	manager.NetworkWake()
++	// the next one is minNetworkRetestInterval after this one
++	rounds = m.cycleSeq.Load()
 +	m.NetworkChanged()
-+	require.Eventually(t, func() bool { return m.cycleSeq.Load() > rounds }, time.Second, 5*time.Millisecond, "the round was put off")
++	require.Never(t, func() bool { return m.cycleSeq.Load() > rounds }, networkRetestDelay+2*time.Second, 50*time.Millisecond, "two rounds within 30 s")
 +}
 +
 +// P2: a round that was put off does not run with no network, and does not count as one.
 +func TestH_RoundsAPendingRoundWaitsForTheNetwork(t *testing.T) {
 +	scaledRetest(t, 100*time.Millisecond, 3*time.Second)
 +	m, manager := freshMonitor(t, false)
-+	quietSinceStart(m)
 +	rounds := m.cycleSeq.Load()
 +
 +	m.NetworkChanged()
@@ -5350,7 +5328,7 @@ index 6c061c5d6..b3a50b604 100644
  	start = time.Now()
  	require.NoError(t, m.TestNow("slow"))
 diff --git a/hiddify-sing-box/common/monitoring/outbound_monitoring.go b/hiddify-sing-box/common/monitoring/outbound_monitoring.go
-index 6d5035ea8..ce9a8b031 100644
+index 6d5035ea8..f97c7525f 100644
 --- a/hiddify-sing-box/common/monitoring/outbound_monitoring.go
 +++ b/hiddify-sing-box/common/monitoring/outbound_monitoring.go
 @@ -45,8 +45,18 @@ const (
@@ -5434,22 +5412,18 @@ index 6d5035ea8..ce9a8b031 100644
  	m.logger.Info("network changed, testing every outbound again")
  	for _, state := range m.reg().outbounds {
  		state.mu.Lock()
-@@ -387,6 +414,14 @@ func (m *OutboundMonitoring) Start(stage adapter.StartStage, scope *adapter.Scop
+@@ -387,6 +414,10 @@ func (m *OutboundMonitoring) Start(stage adapter.StartStage, scope *adapter.Scop
  		m.started = true
  		m.keepTopEvaluate() // H: the selectors have their selection now
  		m.testSelections()  // H: the selected proxies first, before the cycle Touch starts
-+		// PIXELLNET T-039 (P8): the start's cycle is a round like the ones a network change calls for,
-+		// so the next one is minNetworkRetestInterval away. With no network at start (the network
-+		// manager starts first and has paused it) the cycle reaches nothing and counts for none.
-+		if !m.networkDown() {
-+			m.access.Lock()
-+			m.lastRetest = time.Now()
-+			m.access.Unlock()
-+		}
++		// PIXELLNET T-039 (P8): the start's cycle does not count for minNetworkRetestInterval: a
++		// change of network right after "Connect" is tested once it has settled, or the connection
++		// stays down for the rest of the 30 s (measured 27.12: 28-35 s). That the interface the core
++		// starts on calls for no second round is the network manager's part (route/network.go).
  		m.Touch()
  	}
  
-@@ -810,21 +845,44 @@ func (m *OutboundMonitoring) runCycle() {
+@@ -810,21 +841,44 @@ func (m *OutboundMonitoring) runCycle() {
  		}
  	}()
  

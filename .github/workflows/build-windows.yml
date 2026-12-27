@@ -104,7 +104,7 @@ jobs:
 
       # T-039 (25.12): fewer connections to the entry server at a change of network. One change of network is one round of
       # tests of every channel: a change of the DNS servers alone is none (P1), with no network there is none (P2, and the core
-      # says "no network" by itself), reports 5 s apart are one (P3), the start and its interface are one (P8).
+      # says "no network" by itself), reports 5 s apart are one (P3), the start and its interface are one, and the start's round puts off no other (P8).
       - name: Core channel-check rounds (T-039) - gate
         working-directory: hiddify-core
         run: |
@@ -118,7 +118,6 @@ jobs:
           grep -qF 'const noNetworkGrace = 3 * time.Second' v2/hcore/network_down.go
           grep -qF 'keepsIPv4(oldInterface.Addresses, newInterface.Addresses)' hiddify-sing-box/experimental/libbox/monitor.go
           grep -qF 'var networkRetestDelay = 5 * time.Second' hiddify-sing-box/common/monitoring/outbound_monitoring.go
-          grep -qF 'if !m.networkDown() {' hiddify-sing-box/common/monitoring/outbound_monitoring.go
           grep -qF 'if !atStart {' hiddify-sing-box/route/network.go
           go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestH_Rounds' github.com/sagernet/sing-box/common/monitoring github.com/sagernet/sing-box/route github.com/sagernet/sing-box/experimental/libbox ./v2/grpcguard/hcoretest/
 
