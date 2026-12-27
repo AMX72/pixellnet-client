@@ -8539,6 +8539,1430 @@ index 3ed78c899..c5cfddd8b 100644
  func (r *NetworkManager) cancelPowerUpdate() {
  	r.powerUpdateAccess.Lock()
  	previousCancel := r.powerUpdateCancel
+diff --git a/hiddify-sing-box/transport/v2rayxhttp/client.go b/hiddify-sing-box/transport/v2rayxhttp/client.go
+index 92a9d1305..5756acdb6 100644
+--- a/hiddify-sing-box/transport/v2rayxhttp/client.go
++++ b/hiddify-sing-box/transport/v2rayxhttp/client.go
+@@ -9,7 +9,6 @@ import (
+ 	"net/url"
+ 	"strconv"
+ 	"strings"
+-	"sync"
+ 	"sync/atomic"
+ 	"time"
+ 
+@@ -22,6 +21,7 @@ import (
+ 	"github.com/sagernet/sing-box/common/xray/pipe"
+ 	"github.com/sagernet/sing-box/common/xray/signal/done"
+ 	"github.com/sagernet/sing-box/common/xray/uuid"
++	C "github.com/sagernet/sing-box/constant"
+ 	"github.com/sagernet/sing-box/option"
+ 	qtls "github.com/sagernet/sing-quic"
+ 	"github.com/sagernet/sing/common"
+@@ -41,6 +41,7 @@ type Client struct {
+ 	baseRequestURL2 url.URL
+ 	getHTTPClient   func() (DialerClient, *XmuxClient)
+ 	getHTTPClient2  func() (DialerClient, *XmuxClient)
++	uploadPool      *hUploadPool //H: the HTTP/1.1 upload connections, shared by all XMUX clients
+ }
+ 
+ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, options option.V2RayXHTTPOptions, tlsConfig tls.Config) (adapter.V2RayClientTransport, error) {
+@@ -57,8 +58,9 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
+ 	if options.Xmux != nil {
+ 		xmuxOptions = *options.Xmux
+ 	}
++	uploadPool := newHUploadPool(hDialFunc(dest, dialer, tlsConfig)) //H
+ 	xmuxManager := NewXmuxManager(xmuxOptions, func() XmuxConn {
+-		return createHTTPClient(dest, dialer, &options.V2RayXHTTPBaseOptions, tlsConfig)
++		return createHTTPClient(dest, dialer, &options.V2RayXHTTPBaseOptions, tlsConfig, uploadPool) //H
+ 	})
+ 	getHTTPClient := func() (DialerClient, *XmuxClient) {
+ 		xmuxClient := xmuxManager.GetXmuxClient(ctx)
+@@ -93,8 +95,9 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
+ 		if options2.Xmux != nil {
+ 			xmuxOptions2 = *options2.Xmux
+ 		}
++		uploadPool2 := newHUploadPool(hDialFunc(dest2, dialer2, tlsConfig2)) //H: unused, the download side does not post
+ 		xmuxManager2 := NewXmuxManager(xmuxOptions2, func() XmuxConn {
+-			return createHTTPClient(dest2, dialer2, &options2.V2RayXHTTPBaseOptions, tlsConfig2)
++			return createHTTPClient(dest2, dialer2, &options2.V2RayXHTTPBaseOptions, tlsConfig2, uploadPool2) //H
+ 		})
+ 		getHTTPClient2 = func() (DialerClient, *XmuxClient) {
+ 			xmuxClient2 := xmuxManager2.GetXmuxClient(ctx)
+@@ -108,6 +111,7 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
+ 		getHTTPClient2:  getHTTPClient2,
+ 		baseRequestURL:  baseRequestURL,
+ 		baseRequestURL2: baseRequestURL2,
++		uploadPool:      uploadPool, //H
+ 	}, nil
+ }
+ 
+@@ -233,6 +237,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
+ 					seqStr,
+ 					&buf.MultiBufferContainer{MultiBuffer: chunk},
+ 					int64(chunk.Len()),
++					func(error) { uploadPipeReader.Interrupt() }, //H: the request was rejected or lost later
+ 				)
+ 				wroteRequest.Close()
+ 				if err != nil {
+@@ -252,6 +257,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
+ }
+ 
+ func (c *Client) Close() error {
++	c.uploadPool.reset() //H
+ 	return nil
+ }
+ 
+@@ -291,18 +297,32 @@ func getBaseRequestURL(options *option.V2RayXHTTPBaseOptions, dest M.Socksaddr,
+ 	return requestURL, nil
+ }
+ 
+-func createHTTPClient(dest M.Socksaddr, dialer N.Dialer, options *option.V2RayXHTTPBaseOptions, tlsConfig tls.Config) DialerClient {
++// hDialFunc dials the TCP (and TLS) connections of the HTTP/1.1 and HTTP/2 clients. PIXELLNET
++// T-040: with a time limit, and a connection whose handshake failed is closed, not left behind.
++func hDialFunc(dest M.Socksaddr, dialer N.Dialer, tlsConfig tls.Config) func(context.Context) (net.Conn, error) {
+ 	httpVersion := decideHTTPVersion(tlsConfig)
+-	dialContext := func(ctxInner context.Context) (net.Conn, error) {
++	return func(ctxInner context.Context) (net.Conn, error) {
++		ctxInner, cancel := context.WithTimeout(ctxInner, C.TCPTimeout)
++		defer cancel()
+ 		conn, err := dialer.DialContext(ctxInner, "tcp", dest)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+ 		if httpVersion != "3" && tlsConfig != nil {
+-			return tls.ClientHandshake(ctxInner, conn, tlsConfig)
++			tlsConn, err := tls.ClientHandshake(ctxInner, conn, tlsConfig)
++			if err != nil {
++				conn.Close()
++				return nil, err
++			}
++			return tlsConn, nil
+ 		}
+ 		return conn, nil
+ 	}
++}
++
++func createHTTPClient(dest M.Socksaddr, dialer N.Dialer, options *option.V2RayXHTTPBaseOptions, tlsConfig tls.Config, uploadPool *hUploadPool) DialerClient {
++	httpVersion := decideHTTPVersion(tlsConfig)
++	dialContext := hDialFunc(dest, dialer, tlsConfig) //H
+ 	var keepAlivePeriod time.Duration
+ 	if options.Xmux != nil {
+ 		keepAlivePeriod = time.Duration(options.Xmux.HKeepAlivePeriod) * time.Second
+@@ -345,7 +365,7 @@ func createHTTPClient(dest M.Socksaddr, dialer N.Dialer, options *option.V2RayXH
+ 			DialTLSContext: func(ctxInner context.Context, network string, addr string, cfg *gotls.Config) (net.Conn, error) {
+ 				return dialContext(ctxInner)
+ 			},
+-			IdleConnTimeout: net.ConnIdleTimeout,
++			IdleConnTimeout: hUploadIdleTimeout, //H: as the HTTP/1.1 upload connections
+ 			ReadIdleTimeout: keepAlivePeriod,
+ 		}
+ 	default:
+@@ -355,7 +375,7 @@ func createHTTPClient(dest M.Socksaddr, dialer N.Dialer, options *option.V2RayXH
+ 		transport = &http.Transport{
+ 			DialTLSContext:  httpDialContext,
+ 			DialContext:     httpDialContext,
+-			IdleConnTimeout: net.ConnIdleTimeout,
++			IdleConnTimeout: hUploadIdleTimeout, //H
+ 			// chunked transfer download with KeepAlives is buggy with
+ 			// http.Client and our custom dial context.
+ 			DisableKeepAlives: true,
+@@ -366,9 +386,8 @@ func createHTTPClient(dest M.Socksaddr, dialer N.Dialer, options *option.V2RayXH
+ 		client: &http.Client{
+ 			Transport: transport,
+ 		},
+-		httpVersion:    httpVersion,
+-		uploadRawPool:  &sync.Pool{},
+-		dialUploadConn: dialContext,
++		httpVersion: httpVersion,
++		uploadPool:  uploadPool, //H
+ 	}
+ 	return client
+ }
+diff --git a/hiddify-sing-box/transport/v2rayxhttp/conn.go b/hiddify-sing-box/transport/v2rayxhttp/conn.go
+index eb92266ad..927f8a293 100644
+--- a/hiddify-sing-box/transport/v2rayxhttp/conn.go
++++ b/hiddify-sing-box/transport/v2rayxhttp/conn.go
+@@ -1,7 +1,6 @@
+ package xhttp
+ 
+ import (
+-	"bufio"
+ 	"io"
+ 	"net"
+ 	"net/http"
+@@ -74,19 +73,6 @@ func (c *splitConn) NeedAdditionalReadDeadline() bool {
+ 	return true
+ }
+ 
+-type H1Conn struct {
+-	UnreadedResponsesCount int
+-	RespBufReader          *bufio.Reader
+-	net.Conn
+-}
+-
+-func NewH1Conn(conn net.Conn) *H1Conn {
+-	return &H1Conn{
+-		RespBufReader: bufio.NewReader(conn),
+-		Conn:          conn,
+-	}
+-}
+-
+ type httpServerConn struct {
+ 	sync.Mutex
+ 	*done.Instance
+diff --git a/hiddify-sing-box/transport/v2rayxhttp/dialer.go b/hiddify-sing-box/transport/v2rayxhttp/dialer.go
+index ae9cfc055..cb9e7d1ee 100644
+--- a/hiddify-sing-box/transport/v2rayxhttp/dialer.go
++++ b/hiddify-sing-box/transport/v2rayxhttp/dialer.go
+@@ -27,7 +27,8 @@ type DialerClient interface {
+ 	OpenStream(context.Context, string, string, io.Reader, bool) (io.ReadCloser, net.Addr, net.Addr, error)
+ 
+ 	// ctx, url, sessionId, seqStr, body, contentLength
+-	PostPacket(context.Context, string, string, string, io.Reader, int64) error
++	// onFailure reports a request that was written but rejected or lost later (HTTP/1.1)
++	PostPacket(context.Context, string, string, string, io.Reader, int64, func(error)) error
+ }
+ 
+ // implements xhttp.DialerClient in terms of direct network connections
+@@ -36,9 +37,7 @@ type DefaultDialerClient struct {
+ 	client      *http.Client
+ 	closed      atomic.Bool //H: set by stream goroutines, read by IsClosed
+ 	httpVersion string
+-	// pool of net.Conn, created using dialUploadConn
+-	uploadRawPool  *sync.Pool
+-	dialUploadConn func(ctxInner context.Context) (net.Conn, error)
++	uploadPool  *hUploadPool //H: HTTP/1.1 upload connections
+ }
+ 
+ func (c *DefaultDialerClient) IsClosed() bool {
+@@ -127,7 +126,7 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
+ 	return
+ }
+ 
+-func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessionId string, seqStr string, body io.Reader, contentLength int64) error {
++func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessionId string, seqStr string, body io.Reader, contentLength int64, onFailure func(error)) error {
+ 	var encodedData string
+ 	dataPlacement := c.options.GetNormalizedUplinkDataPlacement()
+ 	if dataPlacement != option.PlacementBody {
+@@ -215,48 +214,7 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
+ 		// request
+ 		requestBuff := new(bytes.Buffer)
+ 		common.Must(req.Write(requestBuff))
+-		var uploadConn any
+-		var h1UploadConn *H1Conn
+-		for {
+-			uploadConn = c.uploadRawPool.Get()
+-			newConnection := uploadConn == nil
+-			if newConnection {
+-				newConn, err := c.dialUploadConn(context.WithoutCancel(ctx))
+-				if err != nil {
+-					return err
+-				}
+-				h1UploadConn = NewH1Conn(newConn)
+-				uploadConn = h1UploadConn
+-			} else {
+-				h1UploadConn = uploadConn.(*H1Conn)
+-
+-				// TODO: Replace 0 here with a config value later
+-				// Or add some other condition for optimization purposes
+-				if h1UploadConn.UnreadedResponsesCount > 0 {
+-					resp, err := http.ReadResponse(h1UploadConn.RespBufReader, req)
+-					if err != nil {
+-						c.closed.Store(true) //H
+-						return fmt.Errorf("error while reading response: %s", err.Error())
+-					}
+-					io.Copy(io.Discard, resp.Body)
+-					defer resp.Body.Close()
+-					if resp.StatusCode != 200 {
+-						return fmt.Errorf("got non-200 error response code: %d", resp.StatusCode)
+-					}
+-				}
+-			}
+-			_, err := h1UploadConn.Write(requestBuff.Bytes())
+-			// if the write failed, we try another connection from
+-			// the pool, until the write on a new connection fails.
+-			// failed writes to a pooled connection are normal when
+-			// the connection has been closed in the meantime.
+-			if err == nil {
+-				break
+-			} else if newConnection {
+-				return err
+-			}
+-		}
+-		c.uploadRawPool.Put(uploadConn)
++		return c.uploadPool.send(ctx, requestBuff.Bytes(), onFailure) //H
+ 	}
+ 	return nil
+ }
+diff --git a/hiddify-sing-box/transport/v2rayxhttp/h_dialer_error_test.go b/hiddify-sing-box/transport/v2rayxhttp/h_dialer_error_test.go
+index 461785ae4..421cb7959 100644
+--- a/hiddify-sing-box/transport/v2rayxhttp/h_dialer_error_test.go
++++ b/hiddify-sing-box/transport/v2rayxhttp/h_dialer_error_test.go
+@@ -20,10 +20,10 @@ func hDialerClient(t *testing.T, httpVersion string) *DefaultDialerClient {
+ 	t.Helper()
+ 	options := hOptions(t, `{"mode":"packet-up","path":"/xh"}`)
+ 	return &DefaultDialerClient{
+-		options:       &options.V2RayXHTTPBaseOptions,
+-		client:        &http.Client{Timeout: 5 * time.Second},
+-		httpVersion:   httpVersion,
+-		uploadRawPool: &sync.Pool{},
++		options:     &options.V2RayXHTTPBaseOptions,
++		client:      &http.Client{Timeout: 5 * time.Second},
++		httpVersion: httpVersion,
++		uploadPool:  newHUploadPool(nil),
+ 	}
+ }
+ 
+@@ -58,7 +58,7 @@ func TestH_XHTTPPostPacketReportsBadStatus(t *testing.T) {
+ 	}))
+ 	defer server.Close()
+ 	client := hDialerClient(t, "2")
+-	err := client.PostPacket(context.Background(), server.URL+"/xh/session/0", "session", "0", strings.NewReader("data"), 4)
++	err := client.PostPacket(context.Background(), server.URL+"/xh/session/0", "session", "0", strings.NewReader("data"), 4, nil)
+ 	require.ErrorContains(t, err, "403")
+ }
+ 
+diff --git a/hiddify-sing-box/transport/v2rayxhttp/h_upload_pool.go b/hiddify-sing-box/transport/v2rayxhttp/h_upload_pool.go
+new file mode 100644
+index 000000000..51abd79dd
+--- /dev/null
++++ b/hiddify-sing-box/transport/v2rayxhttp/h_upload_pool.go
+@@ -0,0 +1,323 @@
++package xhttp
++
++import (
++	"bufio"
++	"context"
++	"io"
++	"net"
++	"net/http"
++	"slices"
++	"sync"
++	"time"
++
++	E "github.com/sagernet/sing/common/exceptions"
++)
++
++// PIXELLNET T-040: the HTTP/1.1 uploads used to keep their TCP connections in a sync.Pool.
++// A sync.Pool is not a connection pool: an item put on one P is not necessarily found from
++// another, so a new connection was dialed while an idle one existed, and a dropped item was
++// never closed (the connection manager holds every dialed socket until Close, so no finalizer
++// runs). The connections piled up without a limit.
++//
++// Here the idle connections are an explicit, bounded list, and every connection that leaves it
++// is closed. Nothing limits the busy ones: a request goes on an idle connection, or on a new one
++// when there is none. A connection carries one request at a time and is idle again when the
++// response has been read, so a request whose response the server holds back (its upload queue is
++// full) delays nobody else. The responses are read on a goroutine of the connection: send
++// returns as soon as the request is written.
++
++const (
++	hUploadMaxIdle         = 16              // idle upload connections kept for one server
++	hUploadResponseTimeout = 5 * time.Minute // a request not written or not answered: give the socket up
++	hUploadMaxRequests     = 600             // below nginx keepalive_requests (1000)
++)
++
++// hUploadIdleTimeout closes an idle connection, HTTP/1.1 uploads and HTTP/2 alike. A variable
++// for the tests.
++var hUploadIdleTimeout = 90 * time.Second
++
++var errHUploadClosed = E.New("xhttp: upload connection closed")
++
++type hUploadPool struct {
++	dial func(ctx context.Context) (net.Conn, error)
++
++	maxIdle         int
++	maxRequests     int
++	idleTimeout     time.Duration
++	responseTimeout time.Duration
++
++	access sync.Mutex
++	conns  map[*hUploadConn]struct{} // every open one, idle and busy
++	idle   []*hUploadConn            // the last used at the end
++	// the generation of the connections: reset cancels it and starts the next one
++	generation context.Context
++	cancel     context.CancelFunc
++}
++
++type hUploadConn struct {
++	conn      net.Conn
++	writing   bool
++	awaiting  bool        // a request is written (or being written) and has no response yet
++	onFailure func(error) // of that request
++	requests  int
++	timer     *time.Timer
++	timerID   uint64 // a timer that was replaced must not close the connection
++	closed    bool
++}
++
++func newHUploadPool(dial func(ctx context.Context) (net.Conn, error)) *hUploadPool {
++	pool := &hUploadPool{
++		dial:            dial,
++		maxIdle:         hUploadMaxIdle,
++		maxRequests:     hUploadMaxRequests,
++		idleTimeout:     hUploadIdleTimeout,
++		responseTimeout: hUploadResponseTimeout,
++		conns:           make(map[*hUploadConn]struct{}),
++	}
++	pool.generation, pool.cancel = context.WithCancel(context.Background())
++	return pool
++}
++
++// send writes one serialized HTTP/1.1 request and returns without waiting for the response.
++// onFailure is called at most once, if the request is rejected or lost after send returned nil.
++// A request whose connection died while it was written is sent again on another one (the server
++// drops a packet it has already got by its sequence number), until a new connection fails too.
++func (p *hUploadPool) send(ctx context.Context, request []byte, onFailure func(error)) error {
++	p.access.Lock()
++	generation := p.generation
++	p.access.Unlock()
++	for {
++		uploadConn, fresh, err := p.acquire(ctx, generation, onFailure)
++		if err != nil {
++			return err
++		}
++		_, err = uploadConn.conn.Write(request)
++
++		p.access.Lock()
++		uploadConn.writing = false
++		answered := !uploadConn.awaiting // the response may come before the write returns
++		if answered || err == nil && !uploadConn.closed {
++			var drop bool
++			if !uploadConn.closed {
++				switch {
++				case err != nil:
++					p.removeLocked(uploadConn)
++					drop = true
++				case answered:
++					drop = p.releaseLocked(uploadConn)
++				}
++			}
++			p.access.Unlock()
++			if drop {
++				uploadConn.conn.Close()
++			}
++			return nil
++		}
++		uploadConn.awaiting = false // returned or sent again, not reported
++		p.removeLocked(uploadConn)
++		p.access.Unlock()
++		uploadConn.conn.Close()
++		if err == nil {
++			err = errHUploadClosed
++		}
++		if fresh || generation.Err() != nil {
++			return E.Cause(err, "write request")
++		}
++	}
++}
++
++// acquire takes the last used idle connection, or dials one, and marks it busy with the request.
++func (p *hUploadPool) acquire(ctx context.Context, generation context.Context, onFailure func(error)) (*hUploadConn, bool, error) {
++	p.access.Lock()
++	if generation.Err() != nil {
++		p.access.Unlock()
++		return nil, false, errHUploadClosed
++	}
++	if count := len(p.idle); count > 0 {
++		uploadConn := p.idle[count-1]
++		p.idle = slices.Delete(p.idle, count-1, count)
++		p.useLocked(uploadConn, onFailure)
++		p.access.Unlock()
++		return uploadConn, false, nil
++	}
++	p.access.Unlock()
++
++	// reset ends a dial in progress
++	dialCtx, cancelDial := context.WithCancel(ctx)
++	defer cancelDial()
++	stop := context.AfterFunc(generation, cancelDial)
++	defer stop()
++	conn, err := p.dial(dialCtx)
++	if err != nil {
++		return nil, false, err
++	}
++	p.access.Lock()
++	if generation.Err() != nil {
++		p.access.Unlock()
++		conn.Close()
++		return nil, false, errHUploadClosed
++	}
++	uploadConn := &hUploadConn{conn: conn}
++	p.conns[uploadConn] = struct{}{}
++	p.useLocked(uploadConn, onFailure)
++	p.access.Unlock()
++	go p.readResponses(uploadConn)
++	return uploadConn, true, nil
++}
++
++func (p *hUploadPool) useLocked(uploadConn *hUploadConn, onFailure func(error)) {
++	uploadConn.writing = true
++	uploadConn.awaiting = true
++	uploadConn.onFailure = onFailure
++	uploadConn.requests++
++	// one deadline for the request, from before the write until the response
++	p.scheduleLocked(uploadConn, p.responseTimeout)
++}
++
++// releaseLocked puts a connection that is neither written nor awaiting a response back on the
++// idle list. It returns true when the connection was removed instead and has to be closed.
++func (p *hUploadPool) releaseLocked(uploadConn *hUploadConn) bool {
++	if uploadConn.requests >= p.maxRequests || len(p.idle) >= p.maxIdle {
++		p.removeLocked(uploadConn)
++		return true
++	}
++	p.idle = append(p.idle, uploadConn)
++	p.scheduleLocked(uploadConn, p.idleTimeout)
++	return false
++}
++
++// readResponses reads for the whole life of the connection, so a server that closes an idle
++// connection is seen at once and nothing is written into it any more.
++func (p *hUploadPool) readResponses(uploadConn *hUploadConn) {
++	reader := bufio.NewReader(uploadConn.conn)
++	for {
++		response, err := http.ReadResponse(reader, nil)
++		if err == nil {
++			_, err = io.Copy(io.Discard, response.Body)
++			response.Body.Close()
++		}
++		if err != nil {
++			p.fail(uploadConn, E.Cause(err, "read response"))
++			return
++		}
++		p.access.Lock()
++		if uploadConn.closed {
++			p.access.Unlock()
++			return
++		}
++		if !uploadConn.awaiting {
++			p.access.Unlock()
++			p.fail(uploadConn, E.New("unexpected response: ", response.Status))
++			return
++		}
++		uploadConn.awaiting = false
++		onFailure := uploadConn.onFailure
++		uploadConn.onFailure = nil
++		// a rejected request does not break the connection: the responses stay in order
++		var drop bool
++		if response.Close {
++			p.removeLocked(uploadConn)
++			drop = true
++		} else if !uploadConn.writing {
++			drop = p.releaseLocked(uploadConn)
++		} // else the writer releases it, and the deadline stays for the rest of the write
++		p.access.Unlock()
++		if response.StatusCode != http.StatusOK {
++			onFailure(E.New("bad status code: ", response.Status))
++		}
++		if drop {
++			uploadConn.conn.Close()
++			return
++		}
++	}
++}
++
++// fail closes a connection that broke, and reports the request it leaves without a response;
++// a request that is still being written is left to its writer.
++func (p *hUploadPool) fail(uploadConn *hUploadConn, cause error) {
++	p.access.Lock()
++	if uploadConn.closed {
++		p.access.Unlock()
++		return
++	}
++	onFailure := p.abandonLocked(uploadConn)
++	p.access.Unlock()
++	uploadConn.conn.Close()
++	if onFailure != nil {
++		onFailure(cause)
++	}
++}
++
++// abandonLocked removes the connection and returns the callback of its unanswered request,
++// unless its writer is still there to deal with it.
++func (p *hUploadPool) abandonLocked(uploadConn *hUploadConn) func(error) {
++	p.removeLocked(uploadConn)
++	if !uploadConn.awaiting || uploadConn.writing {
++		return nil
++	}
++	uploadConn.awaiting = false
++	return uploadConn.onFailure
++}
++
++// scheduleLocked replaces the one timer of the connection. A timer that fires closes the
++// connection without reporting: an idle one has nothing to report, and a request without a
++// response for that long was most likely taken by the server, which holds the response back
++// while its upload queue is full.
++func (p *hUploadPool) scheduleLocked(uploadConn *hUploadConn, timeout time.Duration) {
++	p.stopTimerLocked(uploadConn)
++	timerID := uploadConn.timerID
++	uploadConn.timer = time.AfterFunc(timeout, func() {
++		p.access.Lock()
++		if uploadConn.closed || uploadConn.timerID != timerID {
++			p.access.Unlock()
++			return
++		}
++		p.removeLocked(uploadConn)
++		if !uploadConn.writing {
++			uploadConn.awaiting = false
++		}
++		p.access.Unlock()
++		uploadConn.conn.Close()
++	})
++}
++
++func (p *hUploadPool) stopTimerLocked(uploadConn *hUploadConn) {
++	uploadConn.timerID++
++	if uploadConn.timer != nil {
++		uploadConn.timer.Stop()
++		uploadConn.timer = nil
++	}
++}
++
++// removeLocked forgets the connection. The caller closes the socket outside the lock.
++func (p *hUploadPool) removeLocked(uploadConn *hUploadConn) {
++	uploadConn.closed = true
++	p.stopTimerLocked(uploadConn)
++	delete(p.conns, uploadConn)
++	p.idle = slices.DeleteFunc(p.idle, func(it *hUploadConn) bool { return it == uploadConn })
++}
++
++// reset closes every connection and ends the dials in progress; the pool stays usable (the
++// outbound closes its transport on a change of network and keeps using it).
++func (p *hUploadPool) reset() {
++	p.access.Lock()
++	p.cancel()
++	p.generation, p.cancel = context.WithCancel(context.Background())
++	var (
++		conns []net.Conn
++		lost  []func(error)
++	)
++	for uploadConn := range p.conns {
++		conns = append(conns, uploadConn.conn)
++		if onFailure := p.abandonLocked(uploadConn); onFailure != nil {
++			lost = append(lost, onFailure)
++		}
++	}
++	p.access.Unlock()
++	for _, conn := range conns {
++		conn.Close()
++	}
++	for _, onFailure := range lost {
++		onFailure(errHUploadClosed)
++	}
++}
+diff --git a/hiddify-sing-box/transport/v2rayxhttp/h_upload_pool_test.go b/hiddify-sing-box/transport/v2rayxhttp/h_upload_pool_test.go
+new file mode 100644
+index 000000000..ca11aa04d
+--- /dev/null
++++ b/hiddify-sing-box/transport/v2rayxhttp/h_upload_pool_test.go
+@@ -0,0 +1,805 @@
++package xhttp
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/common/tls"
++	"github.com/sagernet/sing-box/route"
++	"github.com/sagernet/sing/common/logger"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++
++	"github.com/stretchr/testify/require"
++)
++
++// PIXELLNET T-040: how many TCP connections the client opens, reuses and leaves open. A socket
++// nobody closes stays in the connection manager of the engine until it stops, so "open" here is
++// every connection that was dialed and never closed.
++
++type hCountingDialer struct {
++	tracker *route.ConnectionManager // optional: the list of the engine, route/conn.go
++	dialed  atomic.Int32
++	open    atomic.Int32
++}
++
++type hCountedConn struct {
++	net.Conn
++	once   sync.Once
++	dialer *hCountingDialer
++}
++
++func (c *hCountedConn) Close() error {
++	c.once.Do(func() { c.dialer.open.Add(-1) })
++	return c.Conn.Close()
++}
++
++func (d *hCountingDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	conn, err := N.SystemDialer.DialContext(ctx, network, destination)
++	if err != nil {
++		return nil, err
++	}
++	d.dialed.Add(1)
++	d.open.Add(1)
++	conn = &hCountedConn{Conn: conn, dialer: d}
++	if d.tracker != nil {
++		conn = d.tracker.TrackConn(conn)
++	}
++	return conn, nil
++}
++
++func (d *hCountingDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
++	return N.SystemDialer.ListenPacket(ctx, destination)
++}
++
++func hShortIdle(t *testing.T, timeout time.Duration) {
++	t.Helper()
++	previous := hUploadIdleTimeout
++	hUploadIdleTimeout = timeout
++	t.Cleanup(func() { hUploadIdleTimeout = previous })
++}
++
++const hPoolOptions = `{"mode":"packet-up","path":"/xh","x_padding_bytes":"100-1000"}`
++
++func hCountedClient(t *testing.T, alpn []string, secure bool, clientContent string) (*Client, *hCountingDialer) {
++	t.Helper()
++	var serverTLS tls.ServerConfig
++	var clientTLS tls.Config
++	if secure {
++		serverTLS, clientTLS = hNewTLSPair(t, alpn)
++	}
++	addr := hStartServer(t, hOptions(t, hPoolOptions), serverTLS)
++	dialer := &hCountingDialer{tracker: route.NewConnectionManager(context.Background(), logger.NOP())}
++	transport, err := NewClient(context.Background(), dialer, addr, hOptions(t, clientContent), clientTLS)
++	require.NoError(t, err)
++	t.Cleanup(func() { transport.Close() })
++	return transport.(*Client), dialer
++}
++
++// hExchange sends a request and waits for its echo on an open connection.
++func hExchange(conn net.Conn, payload string) error {
++	if _, err := conn.Write([]byte(payload)); err != nil {
++		return err
++	}
++	received := make([]byte, len(payload))
++	done := make(chan error, 1)
++	go func() {
++		_, err := io.ReadFull(conn, received)
++		done <- err
++	}()
++	select {
++	case err := <-done:
++		if err == nil && string(received) != payload {
++			err = errors.New("echo mismatch: " + string(received))
++		}
++		return err
++	case <-time.After(5 * time.Second):
++		return errors.New("no echo")
++	}
++}
++
++// hBurst opens count connections at once, exchanges two messages on each and closes them all.
++func hBurst(t *testing.T, client *Client, count int, whileOpen func()) {
++	t.Helper()
++	conns := make([]net.Conn, count)
++	errs := make(chan error, count)
++	var wait sync.WaitGroup
++	for i := range conns {
++		wait.Add(1)
++		go func() {
++			defer wait.Done()
++			conn, err := client.DialContext(context.Background())
++			if err != nil {
++				errs <- err
++				return
++			}
++			conns[i] = conn
++			for _, payload := range []string{"first message", "second message"} {
++				if err = hExchange(conn, payload); err != nil {
++					errs <- err
++					return
++				}
++			}
++		}()
++	}
++	wait.Wait()
++	close(errs)
++	for err := range errs {
++		require.NoError(t, err)
++	}
++	if whileOpen != nil {
++		whileOpen()
++	}
++	for _, conn := range conns {
++		conn.Close()
++	}
++}
++
++func TestH_XHTTPUploadConnsBoundedThenClosed(t *testing.T) {
++	for name, secure := range map[string]bool{"plain": false, "tls http/1.1": true} {
++		t.Run(name, func(t *testing.T) {
++			hShortIdle(t, 700*time.Millisecond)
++			client, dialer := hCountedClient(t, []string{"http/1.1"}, secure, hPoolOptions)
++			hBurst(t, client, 30, nil)
++			require.Eventually(t, func() bool { return int(dialer.open.Load()) <= hUploadMaxIdle },
++				2*time.Second, 10*time.Millisecond, "more than the idle list holds is left open")
++			require.Eventually(t, func() bool { return dialer.open.Load() == 0 },
++				3*time.Second, 20*time.Millisecond, "idle upload connections stay open")
++			require.Zero(t, dialer.tracker.Count(), "the engine still holds sockets")
++			// and the client still works
++			hBurst(t, client, 3, nil)
++		})
++	}
++}
++
++func TestH_XHTTPUploadConnsReused(t *testing.T) {
++	client, dialer := hCountedClient(t, nil, false, hPoolOptions)
++	hBurst(t, client, 10, nil)
++	before := dialer.dialed.Load()
++	hBurst(t, client, 10, nil)
++	require.LessOrEqual(t, int(dialer.dialed.Load()-before), 10+4, "little but the downloads may dial")
++	before = dialer.dialed.Load()
++	for range 20 {
++		hBurst(t, client, 1, nil)
++	}
++	require.LessOrEqual(t, int(dialer.dialed.Load()-before), 20+2)
++}
++
++// A fast program and a slow uplink: the whole upload arrives, in order.
++func TestH_XHTTPBulkUploadSlowWrites(t *testing.T) {
++	options := `{"mode":"packet-up","path":"/xh","sc_max_each_post_bytes":100000}`
++	addr := hStartServer(t, hOptions(t, options), nil)
++	transport, err := NewClient(context.Background(), &hSlowDialer{delay: 100 * time.Millisecond}, addr, hOptions(t, options), nil)
++	require.NoError(t, err)
++	t.Cleanup(func() { transport.Close() })
++	conn, err := transport.DialContext(context.Background())
++	require.NoError(t, err)
++	defer conn.Close()
++	data := make([]byte, 6<<20)
++	for i := range data {
++		data[i] = byte(i / 7777)
++	}
++	go func() {
++		for offset := 0; offset < len(data); offset += 8192 {
++			if _, err := conn.Write(data[offset:min(offset+8192, len(data))]); err != nil {
++				return
++			}
++		}
++	}()
++	received := make([]byte, len(data))
++	done := make(chan error, 1)
++	go func() {
++		_, err := io.ReadFull(conn, received)
++		done <- err
++	}()
++	select {
++	case err = <-done:
++		require.NoError(t, err)
++		require.True(t, bytes.Equal(data, received), "data mismatch")
++	case <-time.After(60 * time.Second):
++		t.Fatal("the upload stalled")
++	}
++}
++
++// Connections whose program does not read the echo hold their uploads back; new ones are served.
++func TestH_XHTTPHeavyConnsDoNotDelayOthers(t *testing.T) {
++	options := `{"mode":"packet-up","path":"/xh","sc_max_each_post_bytes":100000}`
++	addr := hStartServer(t, hOptions(t, options), nil)
++	transport, err := NewClient(context.Background(), N.SystemDialer, addr, hOptions(t, options), nil)
++	require.NoError(t, err)
++	t.Cleanup(func() { transport.Close() })
++	for range 6 {
++		conn, err := transport.DialContext(context.Background())
++		require.NoError(t, err)
++		defer conn.Close()
++		go func() {
++			block := make([]byte, 32768)
++			for range 2000 {
++				if _, err := conn.Write(block); err != nil {
++					return
++				}
++			}
++		}()
++	}
++	time.Sleep(3 * time.Second)
++	for range 8 {
++		conn, err := transport.DialContext(context.Background())
++		require.NoError(t, err)
++		require.NoError(t, hExchange(conn, "hello"))
++		conn.Close()
++	}
++}
++
++// h2 with XMUX, as it may be after the server change: few connections, reused, closed when idle.
++func TestH_XHTTPH2XmuxReusedThenClosed(t *testing.T) {
++	hShortIdle(t, 700*time.Millisecond)
++	client, dialer := hCountedClient(t, []string{"h2"}, true,
++		`{"mode":"packet-up","path":"/xh","x_padding_bytes":"100-1000","xmux":{"max_concurrency":"16-32"}}`)
++	hBurst(t, client, 30, nil)
++	first := dialer.dialed.Load()
++	require.LessOrEqual(t, int(first), 4)
++	for range 20 {
++		hBurst(t, client, 1, nil)
++	}
++	require.Equal(t, first, dialer.dialed.Load(), "a quick repeat dials again")
++	require.Eventually(t, func() bool { return dialer.open.Load() == 0 },
++		3*time.Second, 20*time.Millisecond, "idle HTTP/2 connections stay open")
++	hBurst(t, client, 3, nil)
++}
++
++// The default XMUX (one stream per client) over h2: the connections are closed when idle too.
++func TestH_XHTTPH2DefaultXmuxClosedWhenIdle(t *testing.T) {
++	hShortIdle(t, 500*time.Millisecond)
++	client, dialer := hCountedClient(t, []string{"h2"}, true, hPoolOptions)
++	hBurst(t, client, 10, nil)
++	require.Eventually(t, func() bool { return dialer.open.Load() == 0 },
++		3*time.Second, 20*time.Millisecond)
++}
++
++func TestH_XHTTPCloseClosesUploadConns(t *testing.T) {
++	client, dialer := hCountedClient(t, nil, false, hPoolOptions)
++	hBurst(t, client, 5, nil)
++	require.NoError(t, client.Close())
++	require.Eventually(t, func() bool { return dialer.open.Load() == 0 }, 2*time.Second, 10*time.Millisecond)
++	// the outbound closes its transport on a change of network and keeps using it
++	hBurst(t, client, 2, nil)
++}
++
++func TestH_XHTTPHandshakeFailureClosesConn(t *testing.T) {
++	listener, err := net.Listen("tcp", "127.0.0.1:0")
++	require.NoError(t, err)
++	defer listener.Close()
++	go func() {
++		for {
++			conn, err := listener.Accept()
++			if err != nil {
++				return
++			}
++			conn.Write([]byte("HTTP/1.1 400 Bad Request\r\n\r\n"))
++			conn.Close()
++		}
++	}()
++	_, clientTLS := hNewTLSPair(t, nil)
++	dialer := &hCountingDialer{}
++	_, err = hDialFunc(M.SocksaddrFromNet(listener.Addr()), dialer, clientTLS)(context.Background())
++	require.Error(t, err)
++	require.Equal(t, int32(1), dialer.dialed.Load())
++	require.Equal(t, int32(0), dialer.open.Load())
++}
++
++// The pool itself against an ordinary HTTP/1.1 server.
++
++type hPoolServer struct {
++	server   *httptest.Server
++	accepted atomic.Int32
++	requests atomic.Int32
++}
++
++func hNewPoolServer(t *testing.T, idle time.Duration, handler func(w http.ResponseWriter, r *http.Request)) *hPoolServer {
++	t.Helper()
++	result := &hPoolServer{}
++	result.server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		io.Copy(io.Discard, r.Body)
++		result.requests.Add(1)
++		if handler != nil {
++			handler(w, r)
++		}
++	}))
++	result.server.Config.IdleTimeout = idle
++	result.server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
++		if state == http.StateNew {
++			result.accepted.Add(1)
++		}
++	}
++	result.server.Start()
++	t.Cleanup(result.server.Close)
++	return result
++}
++
++func (s *hPoolServer) pool(t *testing.T) (*hUploadPool, *hCountingDialer) {
++	t.Helper()
++	dialer := &hCountingDialer{}
++	addr := M.SocksaddrFromNet(s.server.Listener.Addr())
++	pool := newHUploadPool(func(ctx context.Context) (net.Conn, error) {
++		return dialer.DialContext(ctx, "tcp", addr)
++	})
++	t.Cleanup(pool.reset)
++	return pool, dialer
++}
++
++var hRequestBytes = []byte("POST /u HTTP/1.1\r\nHost: test\r\nContent-Length: 4\r\n\r\ndata")
++
++type hFailures struct {
++	access sync.Mutex
++	errors []error
++}
++
++func (f *hFailures) add(err error) {
++	f.access.Lock()
++	defer f.access.Unlock()
++	f.errors = append(f.errors, err)
++}
++
++func (f *hFailures) list() []error {
++	f.access.Lock()
++	defer f.access.Unlock()
++	return append([]error(nil), f.errors...)
++}
++
++func hPending(pool *hUploadPool) int {
++	pool.access.Lock()
++	defer pool.access.Unlock()
++	total := 0
++	for conn := range pool.conns {
++		if conn.awaiting {
++			total++
++		}
++	}
++	return total
++}
++
++func hSettle(t *testing.T, pool *hUploadPool) {
++	t.Helper()
++	require.Eventually(t, func() bool { return hPending(pool) == 0 }, 3*time.Second, 5*time.Millisecond)
++}
++
++// The server closes an idle connection: it is dropped at once and the next request goes on a new
++// one, instead of being written into a dead socket.
++func TestH_UploadPoolServerClosesIdle(t *testing.T) {
++	server := hNewPoolServer(t, 100*time.Millisecond, nil)
++	pool, dialer := server.pool(t)
++	failures := &hFailures{}
++	require.NoError(t, pool.send(context.Background(), hRequestBytes, failures.add))
++	require.Eventually(t, func() bool { return dialer.open.Load() == 0 }, 3*time.Second, 5*time.Millisecond)
++	require.NoError(t, pool.send(context.Background(), hRequestBytes, failures.add))
++	hSettle(t, pool)
++	require.Equal(t, int32(2), server.requests.Load())
++	require.Empty(t, failures.list())
++}
++
++// A rejected request is reported to its own sender; the connection stays in step.
++func TestH_UploadPoolRejectedRequest(t *testing.T) {
++	var count atomic.Int32
++	server := hNewPoolServer(t, 0, func(w http.ResponseWriter, _ *http.Request) {
++		if count.Add(1) == 2 {
++			w.WriteHeader(http.StatusInternalServerError)
++		}
++	})
++	pool, dialer := server.pool(t)
++	first, second, third := &hFailures{}, &hFailures{}, &hFailures{}
++	for _, failures := range []*hFailures{first, second, third} {
++		require.NoError(t, pool.send(context.Background(), hRequestBytes, failures.add))
++		hSettle(t, pool)
++	}
++	require.Empty(t, first.list())
++	require.Eventually(t, func() bool { return len(second.list()) == 1 }, time.Second, 5*time.Millisecond)
++	require.ErrorContains(t, second.list()[0], "500")
++	require.Empty(t, third.list())
++	require.Equal(t, int32(1), dialer.dialed.Load())
++}
++
++func TestH_UploadPoolConnectionClose(t *testing.T) {
++	server := hNewPoolServer(t, 0, func(w http.ResponseWriter, _ *http.Request) {
++		w.Header().Set("Connection", "close")
++	})
++	pool, dialer := server.pool(t)
++	failures := &hFailures{}
++	for range 3 {
++		require.NoError(t, pool.send(context.Background(), hRequestBytes, failures.add))
++		require.Eventually(t, func() bool { return dialer.open.Load() == 0 }, 3*time.Second, 5*time.Millisecond)
++	}
++	require.Equal(t, int32(3), dialer.dialed.Load())
++	require.Empty(t, failures.list())
++}
++
++func TestH_UploadPoolRetiresAfterMaxRequests(t *testing.T) {
++	server := hNewPoolServer(t, 0, nil)
++	pool, dialer := server.pool(t)
++	pool.maxRequests = 3
++	failures := &hFailures{}
++	for range 7 {
++		require.NoError(t, pool.send(context.Background(), hRequestBytes, failures.add))
++		hSettle(t, pool)
++	}
++	require.Eventually(t, func() bool { return dialer.open.Load() == 1 }, time.Second, 5*time.Millisecond)
++	require.Equal(t, int32(3), dialer.dialed.Load())
++	require.Empty(t, failures.list())
++}
++
++// The response comes before the write returns: the connection is not given to another request
++// until it does, and is then released, or closed when it has had its requests.
++func TestH_UploadPoolResponseDuringWrite(t *testing.T) {
++	for _, testCase := range []struct {
++		name        string
++		maxRequests int
++		closed      bool
++	}{{"released", 100, false}, {"retired", 1, true}} {
++		t.Run(testCase.name, func(t *testing.T) {
++			conn := hNewScriptedConn()
++			conn.block = make(chan struct{})
++			pool := newHUploadPool(func(context.Context) (net.Conn, error) { return conn, nil })
++			pool.maxRequests = testCase.maxRequests
++			t.Cleanup(pool.reset)
++			sent := make(chan error, 1)
++			go func() { sent <- pool.send(context.Background(), hRequestBytes, func(error) {}) }()
++			require.Eventually(t, func() bool { return hPending(pool) == 1 }, time.Second, 5*time.Millisecond)
++			_, err := conn.peer.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
++			require.NoError(t, err)
++			hSettle(t, pool)
++			require.Zero(t, hIdle(pool), "a connection still being written is offered to others")
++			close(conn.block)
++			require.NoError(t, <-sent)
++			require.Equal(t, testCase.closed, conn.closed.Load())
++			require.Equal(t, !testCase.closed, hIdle(pool) == 1)
++		})
++	}
++}
++
++// No limit on the busy connections, and no more idle ones than the list holds.
++func TestH_UploadPoolIdleLimit(t *testing.T) {
++	release := make(chan struct{})
++	server := hNewPoolServer(t, 0, func(http.ResponseWriter, *http.Request) { <-release })
++	pool, dialer := server.pool(t)
++	failures := &hFailures{}
++	for range 40 {
++		require.NoError(t, pool.send(context.Background(), hRequestBytes, failures.add))
++	}
++	require.Equal(t, int32(40), dialer.dialed.Load(), "a request was put behind an unanswered one")
++	close(release)
++	hSettle(t, pool)
++	require.Eventually(t, func() bool { return int(dialer.open.Load()) == hUploadMaxIdle }, time.Second, 5*time.Millisecond)
++	require.Equal(t, hUploadMaxIdle, hIdle(pool))
++	require.Empty(t, failures.list())
++}
++
++// A healthy connection used without a pause for longer than the response timeout stays.
++func TestH_UploadPoolBusyConnectionStays(t *testing.T) {
++	server := hNewPoolServer(t, 0, func(http.ResponseWriter, *http.Request) { time.Sleep(10 * time.Millisecond) })
++	pool, _ := server.pool(t)
++	dial := pool.dial
++	pool.dial = func(ctx context.Context) (net.Conn, error) {
++		conn, err := dial(ctx)
++		if err != nil {
++			return nil, err
++		}
++		return &hSlowConn{Conn: conn, delay: 20 * time.Millisecond}, nil
++	}
++	pool.responseTimeout = 500 * time.Millisecond
++	failures := &hFailures{}
++	var wait sync.WaitGroup
++	var sent atomic.Int32
++	stop := time.Now().Add(2 * time.Second)
++	for range 8 {
++		wait.Add(1)
++		go func() {
++			defer wait.Done()
++			for time.Now().Before(stop) {
++				if err := pool.send(context.Background(), hRequestBytes, failures.add); err != nil {
++					failures.add(err)
++					return
++				}
++				sent.Add(1)
++			}
++		}()
++	}
++	wait.Wait()
++	hSettle(t, pool)
++	require.Empty(t, failures.list())
++	require.Eventually(t, func() bool { return server.requests.Load() == sent.Load() }, time.Second, 5*time.Millisecond)
++}
++
++// The deadline of a request does not outlive it: a connection used one request at a time, for
++// longer than both timeouts, is still the first one.
++func TestH_UploadPoolDeadlineEndsWithResponse(t *testing.T) {
++	server := hNewPoolServer(t, 0, nil)
++	pool, dialer := server.pool(t)
++	pool.responseTimeout = 300 * time.Millisecond
++	for range 12 {
++		require.NoError(t, pool.send(context.Background(), hRequestBytes, func(error) {}))
++		hSettle(t, pool)
++		time.Sleep(60 * time.Millisecond)
++	}
++	require.Equal(t, int32(1), dialer.dialed.Load())
++	require.Equal(t, int32(1), dialer.open.Load())
++}
++
++// A response held back for longer than the timeout: the socket is given up, and the session,
++// whose request the server has, is not ended.
++func TestH_UploadPoolNoResponse(t *testing.T) {
++	release := make(chan struct{})
++	server := hNewPoolServer(t, 0, func(http.ResponseWriter, *http.Request) { <-release })
++	t.Cleanup(func() { close(release) }) // runs before the server is closed
++	pool, dialer := server.pool(t)
++	pool.responseTimeout = 200 * time.Millisecond
++	failures := &hFailures{}
++	require.NoError(t, pool.send(context.Background(), hRequestBytes, failures.add))
++	require.Eventually(t, func() bool { return dialer.open.Load() == 0 }, 3*time.Second, 5*time.Millisecond)
++	time.Sleep(100 * time.Millisecond)
++	require.Empty(t, failures.list())
++}
++
++// A connection that breaks before the response: the request may be lost, and is reported.
++func TestH_UploadPoolConnectionLost(t *testing.T) {
++	conn := hNewScriptedConn()
++	pool := newHUploadPool(func(context.Context) (net.Conn, error) { return conn, nil })
++	t.Cleanup(pool.reset)
++	failures := &hFailures{}
++	require.NoError(t, pool.send(context.Background(), hRequestBytes, failures.add))
++	conn.peer.Close()
++	require.Eventually(t, func() bool { return len(failures.list()) == 1 }, time.Second, 5*time.Millisecond)
++	require.True(t, conn.closed.Load())
++}
++
++// A write that hangs (a dead network) is ended by the same deadline.
++func TestH_UploadPoolHungWrite(t *testing.T) {
++	conn := hNewScriptedConn()
++	conn.block = make(chan struct{})
++	conn.broken.Store(true)
++	pool := newHUploadPool(func(context.Context) (net.Conn, error) { return conn, nil })
++	pool.responseTimeout = 200 * time.Millisecond
++	t.Cleanup(pool.reset)
++	sent := make(chan error, 1)
++	go func() { sent <- pool.send(context.Background(), hRequestBytes, func(error) {}) }()
++	require.Eventually(t, conn.closed.Load, 2*time.Second, 5*time.Millisecond, "the hung connection stays")
++	close(conn.block)        // as Close unblocks the write of a socket
++	require.Error(t, <-sent) // it was a new connection
++}
++
++// reset reports what it leaves unanswered, once, and ends a write in progress, on a reused
++// connection too, without sending the request again.
++func TestH_UploadPoolReset(t *testing.T) {
++	var access sync.Mutex
++	var conns []*hScriptedConn
++	pool := newHUploadPool(func(context.Context) (net.Conn, error) {
++		access.Lock()
++		defer access.Unlock()
++		conn := hNewScriptedConn()
++		conns = append(conns, conn)
++		return conn, nil
++	})
++	unanswered, answered, written := &hFailures{}, &hFailures{}, &hFailures{}
++	require.NoError(t, pool.send(context.Background(), hRequestBytes, unanswered.add))
++	require.NoError(t, pool.send(context.Background(), hRequestBytes, answered.add))
++	_, err := conns[1].peer.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
++	require.NoError(t, err)
++	require.Eventually(t, func() bool { return hIdle(pool) == 1 }, time.Second, 5*time.Millisecond)
++
++	conns[1].block = make(chan struct{})
++	sent := make(chan error, 1)
++	go func() { sent <- pool.send(context.Background(), hRequestBytes, written.add) }()
++	require.Eventually(t, func() bool { return hPending(pool) == 2 }, time.Second, 5*time.Millisecond)
++	pool.reset()
++	close(conns[1].block)
++	require.Error(t, <-sent)
++	time.Sleep(50 * time.Millisecond)
++	require.Len(t, unanswered.list(), 1)
++	require.Empty(t, answered.list())
++	require.Empty(t, written.list())
++	require.Len(t, conns, 2)
++	require.True(t, conns[0].closed.Load())
++	require.True(t, conns[1].closed.Load())
++}
++
++// A dial in progress ends with reset, and a connection it still returns is not kept.
++func TestH_UploadPoolResetDuringDial(t *testing.T) {
++	for _, heedsContext := range []bool{true, false} {
++		t.Run(fmt.Sprint("dialer heeds context=", heedsContext), func(t *testing.T) {
++			started, release := make(chan struct{}), make(chan struct{})
++			conn := hNewScriptedConn()
++			pool := newHUploadPool(func(ctx context.Context) (net.Conn, error) {
++				close(started)
++				if heedsContext {
++					<-ctx.Done()
++					return nil, ctx.Err()
++				}
++				<-release
++				return conn, nil
++			})
++			sent := make(chan error, 1)
++			go func() { sent <- pool.send(context.Background(), hRequestBytes, func(error) {}) }()
++			<-started
++			pool.reset()
++			close(release)
++			select {
++			case err := <-sent:
++				require.Error(t, err)
++			case <-time.After(2 * time.Second):
++				t.Fatal("the dial went on after reset")
++			}
++			require.Equal(t, !heedsContext, conn.closed.Load())
++			pool.access.Lock()
++			defer pool.access.Unlock()
++			require.Empty(t, pool.conns)
++		})
++	}
++}
++
++// The sender's context ends its dial.
++func TestH_UploadPoolSenderContext(t *testing.T) {
++	pool := newHUploadPool(func(ctx context.Context) (net.Conn, error) {
++		<-ctx.Done()
++		return nil, ctx.Err()
++	})
++	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
++	defer cancel()
++	require.ErrorIs(t, pool.send(ctx, hRequestBytes, func(error) {}), context.DeadlineExceeded)
++}
++
++// hScriptedConn is a connection whose Write can be made to fail or to wait.
++type hScriptedConn struct {
++	net.Conn
++	peer   net.Conn
++	broken atomic.Bool
++	block  chan struct{}
++	closed atomic.Bool
++}
++
++func hNewScriptedConn() *hScriptedConn {
++	conn, peer := net.Pipe()
++	return &hScriptedConn{Conn: conn, peer: peer}
++}
++
++func (c *hScriptedConn) Write(b []byte) (int, error) {
++	if c.block != nil {
++		<-c.block
++	}
++	if c.broken.Load() {
++		return 0, io.ErrClosedPipe
++	}
++	return len(b), nil
++}
++
++func (c *hScriptedConn) Close() error {
++	c.closed.Store(true)
++	return c.Conn.Close()
++}
++
++// A failed write on a reused connection is retried on a new one; on a new one it is returned.
++// Both connections are closed.
++func TestH_UploadPoolWriteFailure(t *testing.T) {
++	var conns []*hScriptedConn
++	var breakNew bool
++	pool := newHUploadPool(func(context.Context) (net.Conn, error) {
++		conn := hNewScriptedConn()
++		conn.broken.Store(breakNew)
++		conns = append(conns, conn)
++		return conn, nil
++	})
++	failures := &hFailures{}
++	require.NoError(t, pool.send(context.Background(), hRequestBytes, failures.add))
++	_, err := conns[0].peer.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
++	require.NoError(t, err)
++	hSettle(t, pool)
++
++	conns[0].broken.Store(true)
++	require.NoError(t, pool.send(context.Background(), hRequestBytes, failures.add))
++	require.Len(t, conns, 2)
++	require.True(t, conns[0].closed.Load())
++	require.Empty(t, failures.list())
++	require.Equal(t, 1, hPending(pool))
++
++	conns[1].broken.Store(true) // busy with the unanswered request: the next one dials
++	breakNew = true
++	require.Error(t, pool.send(context.Background(), hRequestBytes, failures.add))
++	require.Len(t, conns, 3)
++	require.False(t, conns[1].closed.Load())
++	require.True(t, conns[2].closed.Load())
++	require.Empty(t, failures.list())
++}
++
++// A connection that dies while a request is written into it, although the write succeeds: the
++// request is sent again.
++func TestH_UploadPoolClosedDuringWrite(t *testing.T) {
++	var access sync.Mutex
++	var conns []*hScriptedConn
++	pool := newHUploadPool(func(context.Context) (net.Conn, error) {
++		access.Lock()
++		defer access.Unlock()
++		conn := hNewScriptedConn()
++		conns = append(conns, conn)
++		return conn, nil
++	})
++	failures := &hFailures{}
++	require.NoError(t, pool.send(context.Background(), hRequestBytes, failures.add))
++	_, err := conns[0].peer.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
++	require.NoError(t, err)
++	hSettle(t, pool)
++
++	conns[0].block = make(chan struct{})
++	sent := make(chan error, 1)
++	go func() { sent <- pool.send(context.Background(), hRequestBytes, failures.add) }()
++	require.Eventually(t, func() bool { return hPending(pool) == 1 }, time.Second, 5*time.Millisecond)
++	conns[0].peer.Close() // the server closed it
++	require.Eventually(t, conns[0].closed.Load, time.Second, 5*time.Millisecond)
++	close(conns[0].block)
++	require.NoError(t, <-sent)
++	require.Len(t, conns, 2)
++	require.Equal(t, 1, hPending(pool))
++	require.Empty(t, failures.list())
++}
++
++// An upload the server rejects ends the program's connection instead of leaving it hanging.
++func TestH_XHTTPRejectedUploadEndsConn(t *testing.T) {
++	addr := hStartServer(t, hOptions(t, `{"mode":"packet-up","path":"/xh","sc_max_each_post_bytes":10000}`), nil)
++	transport, err := NewClient(context.Background(), N.SystemDialer, addr, hOptions(t, `{"mode":"packet-up","path":"/xh"}`), nil)
++	require.NoError(t, err)
++	t.Cleanup(func() { transport.Close() })
++	conn, err := transport.DialContext(context.Background())
++	require.NoError(t, err)
++	defer conn.Close()
++	require.Eventually(t, func() bool {
++		_, err := conn.Write(make([]byte, 50000))
++		return err != nil
++	}, 5*time.Second, 50*time.Millisecond)
++}
++
++// "Connection: close" takes the connection out at once, without waiting for the socket to close.
++func TestH_UploadPoolAnnouncedClose(t *testing.T) {
++	conn := hNewScriptedConn()
++	pool := newHUploadPool(func(context.Context) (net.Conn, error) { return conn, nil })
++	t.Cleanup(pool.reset)
++	require.NoError(t, pool.send(context.Background(), hRequestBytes, func(error) {}))
++	_, err := conn.peer.Write([]byte("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"))
++	require.NoError(t, err)
++	require.Eventually(t, conn.closed.Load, time.Second, 5*time.Millisecond)
++}
++
++func hIdle(pool *hUploadPool) int {
++	pool.access.Lock()
++	defer pool.access.Unlock()
++	return len(pool.idle)
++}
++
++// hSlowConn is a slow uplink: every Write takes delay.
++type hSlowConn struct {
++	net.Conn
++	delay time.Duration
++}
++
++func (c *hSlowConn) Write(b []byte) (int, error) {
++	time.Sleep(c.delay)
++	return c.Conn.Write(b)
++}
++
++type hSlowDialer struct {
++	hCountingDialer
++	delay time.Duration
++}
++
++func (d *hSlowDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	conn, err := d.hCountingDialer.DialContext(ctx, network, destination)
++	if err != nil {
++		return nil, err
++	}
++	return &hSlowConn{Conn: conn, delay: d.delay}, nil
++}
 diff --git a/hiddify-sing-box/replace/sing-tun/h_monitor_no_route_test.go b/hiddify-sing-box/replace/sing-tun/h_monitor_no_route_test.go
 new file mode 100644
 index 0000000..94f3aad

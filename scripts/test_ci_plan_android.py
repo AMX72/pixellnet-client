@@ -487,6 +487,21 @@ class CoreFlagsAndPprofWorkflowTests(unittest.TestCase):
         ):
             self.assertIn("diff --git a/%s b/%s\n" % (path, path), patch, path)
 
+    def test_both_core_builds_gate_the_xhttp_connections(self):
+        # T-040 (27.12): XHTTP не копит TCP-соединения: тесты пакета идут до сборки ядра
+        windows = self._read(".github", "workflows", "build-windows.yml")
+        for name, wf, build in (("android", self.wf, "make android TAGS="), ("windows", windows, "make windows-amd64")):
+            gate = wf.index("Core XHTTP connections (T-040) - gate")
+            self.assertLess(wf.index("git apply ../hiddify-core-pixellnet.patch"), gate, name)
+            self.assertLess(gate, wf.index(build), name)
+            step = wf[gate:wf.index(build)]
+            self.assertIn("set -e", step, name)
+            self.assertIn("github.com/sagernet/sing-box/transport/v2rayxhttp", step, name)
+        patch = self._read("hiddify-core-pixellnet.patch")
+        for path in ("client.go", "conn.go", "dialer.go", "h_upload_pool.go", "h_upload_pool_test.go"):
+            path = "hiddify-sing-box/transport/v2rayxhttp/" + path
+            self.assertIn("diff --git a/%s b/%s\n" % (path, path), patch, path)
+
 class EntrypointTests(unittest.TestCase):
     def test_every_flutter_build_uses_main_prod(self):
         # Выпуск — из lib/main_prod.dart (Environment.prod): в lib/main.dart (dev) ядро открывает pprof на 127.0.0.1:6060,
