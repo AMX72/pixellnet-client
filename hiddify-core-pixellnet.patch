@@ -3413,10 +3413,10 @@ index 0000000..e9340dd
 +}
 diff --git a/v2/grpcguard/hcoretest/network_paused_test.go b/v2/grpcguard/hcoretest/network_paused_test.go
 new file mode 100644
-index 0000000..7309057
+index 0000000..61385f5
 --- /dev/null
 +++ b/v2/grpcguard/hcoretest/network_paused_test.go
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,127 @@
 +package hcoretest
 +
 +// PIXELLNET T-039 (P2): with no network the core does not test (and fail) every outbound any more,
@@ -3489,7 +3489,28 @@ index 0000000..7309057
 +	}
 +}
 +
-+func TestH_RoundsNoNetworkIsSaidByTheCoreAndItsPings(t *testing.T) {
++// stays checks for the time that the core keeps saying it is connected: its state and every list
++// sent to the app.
++func stays(t *testing.T, stream *infoStream, for_ time.Duration, when string) {
++	t.Helper()
++	end := time.After(for_)
++	for {
++		select {
++		case <-end:
++			return
++		case list := <-stream.sent:
++			if pings(list) == 0 {
++				t.Fatalf("%s: the app was sent outbounds without pings", when)
++			}
++		case <-time.After(50 * time.Millisecond):
++		}
++		if values := runtimeStats(t); values["g_st"] != "started" {
++			t.Fatalf("%s: g_st=%s", when, values["g_st"])
++		}
++	}
++}
++
++func TestH_RoundsNoNetworkIsSaidByTheCoreAndItsPingsAfterThreeSeconds(t *testing.T) {
 +	startStatsCore(t)
 +	waitState(t, "started")
 +	ctx, cancel := context.WithCancel(context.Background())
@@ -3502,8 +3523,21 @@ index 0000000..7309057
 +	t.Cleanup(func() { cancel(); <-done })
 +	waitList(t, stream, "the pings", func(list *hcore.OutboundGroupList) bool { return pings(list) > 0 })
 +
++	// a gap of 2 s is not shown, during it or after
 +	hcore.SetNetworkPausedForTest(true)
++	stays(t, stream, 2*time.Second, "2 s with no network")
++	hcore.SetNetworkPausedForTest(false)
++	stays(t, stream, 2500*time.Millisecond, "after a gap of 2 s")
++
++	// a longer one is: not before 3 s, and by 4 s
++	hcore.SetNetworkPausedForTest(true)
++	gone := time.Now()
++	stays(t, stream, 2500*time.Millisecond, "the first 2.5 s of a long gap")
 +	waitState(t, "waiting")
++	if after := time.Since(gone); after > 4*time.Second {
++		t.Fatalf("waiting after %v", after)
++	}
++	// the app's list is debounced by another second
 +	waitList(t, stream, "the outbounds without pings when the network went", func(list *hcore.OutboundGroupList) bool { return pings(list) == 0 })
 +
 +	hcore.SetNetworkPausedForTest(false)
@@ -3899,14 +3933,31 @@ index 0000000..39e5511
 +	})
 +}
 diff --git a/v2/hcore/connectivity.go b/v2/hcore/connectivity.go
-index 9da6d86..212cfed 100644
+index 9da6d86..6869ea2 100644
 --- a/v2/hcore/connectivity.go
 +++ b/v2/hcore/connectivity.go
-@@ -127,6 +127,9 @@ func (h *HiddifyInstance) proxiesConnectivity() CoreStates {
+@@ -73,11 +73,16 @@ func (h *HiddifyInstance) watchConnectivity(ctx context.Context) {
+ 	}
+ 	ticker := time.NewTicker(connectivityRecheck)
+ 	defer ticker.Stop()
++	// T-039: the watch of the network is made here, at the core's start, and wakes the look when
++	// "no network" begins or ends to be shown
++	networkch, stopWatchingNetwork := h.watchNetworkGone()
++	defer stopWatchingNetwork()
+ 	for {
+ 		h.updateConnectivity(ctx)
+ 		select {
+ 		case <-ctx.Done():
+ 			return
++		case <-networkch:
+ 		case <-changes:
+ 			// let the rest of the burst arrive; those that do are folded into one look
+ 			select {
+@@ -127,6 +132,9 @@ func (h *HiddifyInstance) proxiesConnectivity() CoreStates {
  	if ctx == nil || box == nil || h.UrlTestHistory() == nil {
  		return CoreStates_WAITING
  	}
-+	if h.networkPaused() { // T-039 (P2): the pings are of a network that is gone
++	if h.networkGone() { // T-039 (P2): the pings are of a network that is gone
 +		return CoreStates_WAITING
 +	}
  	monitor := monitoring.Get(ctx)
@@ -4153,59 +4204,150 @@ index bf34996..d7b5084 100644
  			return nil, err
 diff --git a/v2/hcore/network_down.go b/v2/hcore/network_down.go
 new file mode 100644
-index 0000000..f809987
+index 0000000..28e8108
 --- /dev/null
 +++ b/v2/hcore/network_down.go
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,149 @@
 +package hcore
 +
 +import (
++	"sync"
++	"time"
++
++	"github.com/sagernet/sing/common/x/list"
 +	"github.com/sagernet/sing/service"
 +	"github.com/sagernet/sing/service/pause"
 +)
 +
 +// PIXELLNET T-039 (P2): with no network the outbounds are no longer all tested (and failed), so
 +// their last results stay as they were. What the core says of the connection and the pings it
-+// shows the app take "no network" from the pause the network manager sets.
++// shows the app take "no network" from the pause the network manager sets, once it has lasted
++// noNetworkGrace: a change from Wi-Fi to mobile has a gap of a second or two with no network
++// (MIUI), which a person must not see as the connection going and coming.
 +
-+func (h *HiddifyInstance) pauseManager() pause.Manager {
++// noNetworkGrace is how long the network is gone before the core says so.
++const noNetworkGrace = 3 * time.Second
++
++// networkWatch follows the network pause of one pause manager.
++type networkWatch struct {
++	manager pause.Manager
++	element *list.Element[pause.Callback]
++
++	access      sync.Mutex
++	since       time.Time // when the pause began; zero with a network
++	timer       *time.Timer
++	subscribers map[chan struct{}]struct{}
++}
++
++var networkWatches struct {
++	sync.Mutex
++	current *networkWatch
++}
++
++// networkWatch is the watch of the running core's pause manager, made by the first who asks: the
++// connectivity watcher does at the core's start, so the pause is timed from its beginning.
++func (h *HiddifyInstance) networkWatch() *networkWatch {
 +	ctx := h.Context()
 +	if ctx == nil {
 +		return nil
 +	}
-+	return service.FromContext[pause.Manager](ctx)
-+}
-+
-+// networkPaused reports that the core has no default network interface.
-+func (h *HiddifyInstance) networkPaused() bool {
-+	manager := h.pauseManager()
-+	return manager != nil && manager.IsNetworkPaused()
-+}
-+
-+// watchNetworkPause signals changed (never blocking) when the network goes or comes back, until
-+// stop is called.
-+func (h *HiddifyInstance) watchNetworkPause() (changed <-chan struct{}, stop func()) {
-+	manager := h.pauseManager()
++	manager := service.FromContext[pause.Manager](ctx)
 +	if manager == nil {
-+		return nil, func() {}
++		return nil
 +	}
-+	signal := make(chan struct{}, 1)
-+	element := manager.RegisterCallback(func(event int) { // called with the manager's lock held
-+		if event != pause.EventNetworkPause && event != pause.EventNetworkWake {
++	networkWatches.Lock()
++	defer networkWatches.Unlock()
++	if current := networkWatches.current; current != nil {
++		if current.manager == manager {
++			return current
++		}
++		current.manager.UnregisterCallback(current.element) // of a core that is gone
++	}
++	w := &networkWatch{manager: manager, subscribers: make(map[chan struct{}]struct{})}
++	w.element = manager.RegisterCallback(w.event)
++	if manager.IsNetworkPaused() {
++		w.event(pause.EventNetworkPause) // the core started with no network
++	}
++	networkWatches.current = w
++	return w
++}
++
++// event is the pause manager's callback, called with the manager's lock held.
++func (w *networkWatch) event(event int) {
++	w.access.Lock()
++	defer w.access.Unlock()
++	switch event {
++	case pause.EventNetworkPause:
++		if !w.since.IsZero() {
 +			return
 +		}
++		w.since = time.Now()
++		w.timer = time.AfterFunc(noNetworkGrace, func() {
++			w.access.Lock()
++			defer w.access.Unlock()
++			w.signalLocked()
++		})
++	case pause.EventNetworkWake:
++		if w.since.IsZero() {
++			return
++		}
++		shown := time.Since(w.since) >= noNetworkGrace
++		w.since = time.Time{}
++		w.timer.Stop()
++		if shown { // a gap that was never shown needs no news of its end
++			w.signalLocked()
++		}
++	}
++}
++
++func (w *networkWatch) signalLocked() {
++	for signal := range w.subscribers {
 +		select {
 +		case signal <- struct{}{}:
 +		default:
 +		}
-+	})
-+	return signal, func() { manager.UnregisterCallback(element) }
++	}
++}
++
++// gone reports that the network has been gone for noNetworkGrace.
++func (w *networkWatch) gone() bool {
++	w.access.Lock()
++	defer w.access.Unlock()
++	return !w.since.IsZero() && time.Since(w.since) >= noNetworkGrace && w.manager.IsNetworkPaused()
++}
++
++// networkGone reports that the core has had no default network interface for noNetworkGrace.
++func (h *HiddifyInstance) networkGone() bool {
++	w := h.networkWatch()
++	return w != nil && w.gone()
++}
++
++// watchNetworkGone signals changed (never blocking) when what networkGone says changes, until stop
++// is called.
++func (h *HiddifyInstance) watchNetworkGone() (changed <-chan struct{}, stop func()) {
++	w := h.networkWatch()
++	if w == nil {
++		return nil, func() {}
++	}
++	signal := make(chan struct{}, 1)
++	w.access.Lock()
++	defer w.access.Unlock()
++	w.subscribers[signal] = struct{}{}
++	return signal, func() {
++		w.access.Lock()
++		defer w.access.Unlock()
++		delete(w.subscribers, signal)
++	}
 +}
 +
 +// SetNetworkPausedForTest does to the running core what its network manager does when the default
 +// interface goes and comes back. For tests only: a test has no platform to take the network away.
 +func SetNetworkPausedForTest(paused bool) {
-+	manager := static.pauseManager()
++	ctx := static.Context()
++	if ctx == nil {
++		return
++	}
++	manager := service.FromContext[pause.Manager](ctx)
 +	if manager == nil {
 +		return
 +	}
@@ -4283,7 +4425,7 @@ index 0000000..d087231
 +	return static.globalPlatformInterface, static.BaseContext
 +}
 diff --git a/v2/hcore/proxy_info.go b/v2/hcore/proxy_info.go
-index debdb89..2d35855 100644
+index debdb89..ddffbf2 100644
 --- a/v2/hcore/proxy_info.go
 +++ b/v2/hcore/proxy_info.go
 @@ -32,12 +32,19 @@ func groupNow(group adapter.OutboundGroup) string {
@@ -4320,7 +4462,7 @@ index debdb89..2d35855 100644
  		} else {
  			out.Error = url_test_history.Error // why its last URL test failed
  		}
-+		if h.networkPaused() {
++		if h.networkGone() {
 +			out.UrlTestDelay = 0 // T-039 (P2): no network, no ping; the order (SortDelay) stays
 +		}
  		if url_test_history.IpInfo != nil {
@@ -4331,7 +4473,7 @@ index debdb89..2d35855 100644
  	speedch, unsubscribeSpeedTests := subscribeSpeedTests()
  	defer unsubscribeSpeedTests()
 +	// T-039 (P2): with no network no test reports anything, the app is told by the pause itself
-+	networkch, stopWatchingNetwork := h.watchNetworkPause()
++	networkch, stopWatchingNetwork := h.watchNetworkGone()
 +	defer stopWatchingNetwork()
  
  	// Debounce URL-test / traffic bursts; selection events (GroupEvent.Priority) flush at once.
@@ -4926,10 +5068,10 @@ index 024deaefb..df3b78d26 100644
  	require.EqualValues(t, cyclesBefore+1, m.cycleSeq.Load(), "a burst of changes is one retest")
 diff --git a/hiddify-sing-box/common/monitoring/h_network_changed_test.go b/hiddify-sing-box/common/monitoring/h_network_changed_test.go
 new file mode 100644
-index 000000000..465a6c1df
+index 000000000..abcb664a2
 --- /dev/null
 +++ b/hiddify-sing-box/common/monitoring/h_network_changed_test.go
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,122 @@
 +package monitoring
 +
 +import (
@@ -4989,27 +5131,31 @@ index 000000000..465a6c1df
 +	scaledInterval = 500 * time.Millisecond
 +)
 +
-+// Ten blinks in a "minute" (twice the interval): at most two rounds in it.
++// Ten blinks in a "minute" (twice the interval): at most two rounds in it. The times are the
++// test's own, with room for a slow machine: the minute is 1.6 s, the blinks are at set moments of
++// its first 1.2 s (sleeps one after another drifted past the minute in CI-like runs), the count is
++// taken 200 ms before the third round may come.
 +func TestH_NetworkChangedBlinkingWifiMakesAtMostTwoRoundsAMinute(t *testing.T) {
-+	scaledRetest(t, scaledDelay, scaledInterval)
++	const interval = 800 * time.Millisecond
++	scaledRetest(t, scaledDelay, interval)
 +	m := startedMonitor(t)
 +	rounds := m.cycleSeq.Load()
 +
-+	const blink = 90 * time.Millisecond // ten blinks over 900 ms of the "minute" (1000 ms)
++	const blink = 130 * time.Millisecond
 +	started := time.Now()
-+	for range 10 {
++	for i := range 10 {
++		time.Sleep(time.Until(started.Add(time.Duration(i) * blink)))
 +		m.NetworkChanged()
-+		time.Sleep(blink)
 +	}
-+	time.Sleep(2*scaledInterval - 10*blink - 40*time.Millisecond) // up to 40 ms before the end of the "minute"
-+	require.Less(t, time.Since(started), 2*scaledInterval, "the test is too slow to say what a minute holds")
++	time.Sleep(time.Until(started.Add(2*interval - 200*time.Millisecond)))
 +	inTheMinute := m.cycleSeq.Load() - rounds
++	require.Less(t, time.Since(started), 2*interval, "the test is too slow to say what a minute holds")
 +	require.LessOrEqual(t, inTheMinute, uint64(2), "a round after each blink: %d rounds in the minute", inTheMinute)
 +	require.GreaterOrEqual(t, inTheMinute, uint64(1), "no round at all")
 +
 +	// the last blink is not lost: one more round runs at the end of the interval
-+	require.Eventually(t, func() bool { return m.cycleSeq.Load()-rounds >= 3 }, 2*time.Second, 10*time.Millisecond, "the last change was never tested")
-+	time.Sleep(scaledInterval / 2)
++	require.Eventually(t, func() bool { return m.cycleSeq.Load()-rounds >= 3 }, 3*time.Second, 10*time.Millisecond, "the last change was never tested")
++	time.Sleep(interval / 2)
 +	require.EqualValues(t, 3, m.cycleSeq.Load()-rounds, "the blinks that ended are one round more, not more")
 +}
 +
@@ -5165,6 +5311,44 @@ index 000000000..23276debb
 +	time.Sleep(300 * time.Millisecond)
 +	require.EqualValues(t, 1, m.cycleSeq.Load()-rounds)
 +}
+diff --git a/hiddify-sing-box/common/monitoring/h_settle_test.go b/hiddify-sing-box/common/monitoring/h_settle_test.go
+index 6c061c5d6..b3a50b604 100644
+--- a/hiddify-sing-box/common/monitoring/h_settle_test.go
++++ b/hiddify-sing-box/common/monitoring/h_settle_test.go
+@@ -112,6 +112,17 @@ func TestH_MonitoringPublishesTheDelayBeforeTheIPLookup(t *testing.T) {
+ 	require.True(t, m.reg().outbounds["slow-ip"].testing, "the IP lookup still runs")
+ }
+ 
++// waitTestOver waits until no test of tag is queued or running.
++func waitTestOver(t *testing.T, m *OutboundMonitoring, tag string) {
++	t.Helper()
++	require.Eventually(t, func() bool {
++		state := m.reg().outbounds[tag]
++		state.mu.Lock()
++		defer state.mu.Unlock()
++		return !state.testing && !state.queued && !state.priorityQueued
++	}, 3*time.Second, 5*time.Millisecond, "the test of "+tag+" does not end")
++}
++
+ // A test asked for runs in stages: a miss at the first mark shows at once, as unavailable for
+ // now, while a second attempt starts; the first answer from any attempt wins, however late; and
+ // the groups never see the miss, only the last confirmed result, so none takes the member for
+@@ -163,6 +174,7 @@ func TestH_MonitoringStagedTestShowsTheMissThenTheAnswer(t *testing.T) {
+ 
+ 	// the outbound worked in this run: the first mark does not apply, its result stays through
+ 	// the slow answer, and the answer replaces it; a miss would come at the second mark
++	waitTestOver(t, m, "slow") // the answer shows before the test ends, which writes it again
+ 	setHistory(m, "slow", 70, false, nil)
+ 	start = time.Now()
+ 	require.NoError(t, m.TestNow("slow"))
+@@ -174,6 +186,7 @@ func TestH_MonitoringStagedTestShowsTheMissThenTheAnswer(t *testing.T) {
+ 	// the outbound worked in this run and answers only after the second mark: the miss shows
+ 	// there, not at the first, and the group keeps the last confirmed result through it
+ 	dialDelay.Store(int64(900 * time.Millisecond))
++	waitTestOver(t, m, "slow")
+ 	setHistory(m, "slow", 70, false, nil)
+ 	start = time.Now()
+ 	require.NoError(t, m.TestNow("slow"))
 diff --git a/hiddify-sing-box/common/monitoring/outbound_monitoring.go b/hiddify-sing-box/common/monitoring/outbound_monitoring.go
 index 6d5035ea8..ce9a8b031 100644
 --- a/hiddify-sing-box/common/monitoring/outbound_monitoring.go
@@ -5315,7 +5499,7 @@ index 6d5035ea8..ce9a8b031 100644
  
 diff --git a/hiddify-sing-box/experimental/libbox/h_monitor_close_test.go b/hiddify-sing-box/experimental/libbox/h_monitor_close_test.go
 new file mode 100644
-index 000000000..57b7d4808
+index 000000000..4f83d2e36
 --- /dev/null
 +++ b/hiddify-sing-box/experimental/libbox/h_monitor_close_test.go
 @@ -0,0 +1,69 @@
@@ -5334,12 +5518,12 @@ index 000000000..57b7d4808
 +// A report after Close does nothing: no callback, no look at the list, no look scheduled.
 +func TestH_MonitorLateReportAfterCloseDoesNothing(t *testing.T) {
 +	rig := newMonitorRig(t, 10*time.Millisecond, 10*time.Millisecond)
-+	rig.network.list(netIf(3, "rmnet0"))
-+	rig.monitor.UpdateDefaultInterface("rmnet0", 3, false, false)
++	rig.network.list(netIf(70003, "rmnet0"))
++	rig.monitor.UpdateDefaultInterface("rmnet0", 70003, false, false)
 +	require.NoError(t, rig.monitor.Close())
 +	asked := rig.network.updates.Load()
 +
-+	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false) // not listed: it would start the looks
++	rig.monitor.UpdateDefaultInterface("wlan0", 70007, false, false) // not listed: it would start the looks
 +	rig.monitor.UpdateDefaultInterface("", -1, false, false)
 +
 +	time.Sleep(120 * time.Millisecond)
@@ -5352,7 +5536,7 @@ index 000000000..57b7d4808
 +// takes that away, so that the flag alone is what stops the look.)
 +func TestH_MonitorTimerFiringAfterCloseMakesNoLook(t *testing.T) {
 +	rig := newMonitorRig(t, 40*time.Millisecond, 40*time.Millisecond)
-+	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false) // not listed: a look in 40 ms
++	rig.monitor.UpdateDefaultInterface("wlan0", 70007, false, false) // not listed: a look in 40 ms
 +	asked := rig.network.updates.Load()
 +
 +	rig.monitor.closed.Store(true) // not Close: the generation stays the report's own
@@ -5378,25 +5562,26 @@ index 000000000..57b7d4808
 +// Start after Close (a monitor that is started again) takes reports again.
 +func TestH_MonitorStartAfterCloseTakesReportsAgain(t *testing.T) {
 +	rig := newMonitorRig(t, 10*time.Millisecond)
-+	rig.network.list(netIf(7, "wlan0"))
++	rig.network.list(netIf(70007, "wlan0"))
 +	require.NoError(t, rig.monitor.Close())
-+	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++	rig.monitor.UpdateDefaultInterface("wlan0", 70007, false, false)
 +	require.Empty(t, rig.toldList())
 +
 +	require.NoError(t, rig.monitor.Start())
-+	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++	rig.monitor.UpdateDefaultInterface("wlan0", 70007, false, false)
 +
 +	require.Equal(t, []string{"wlan0"}, rig.toldList())
 +}
 diff --git a/hiddify-sing-box/experimental/libbox/h_monitor_dns_only_test.go b/hiddify-sing-box/experimental/libbox/h_monitor_dns_only_test.go
 new file mode 100644
-index 000000000..2fabcd136
+index 000000000..c5bf40f33
 --- /dev/null
 +++ b/hiddify-sing-box/experimental/libbox/h_monitor_dns_only_test.go
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,65 @@
 +package libbox
 +
 +import (
++	"net/netip"
 +	"testing"
 +	"time"
 +
@@ -5412,25 +5597,55 @@ index 000000000..2fabcd136
 +	rig := newMonitorRig(t, 10*time.Millisecond)
 +	var flags []int
 +	rig.monitor.RegisterCallback(func(_ *control.Interface, updateFlags int) { flags = append(flags, updateFlags) })
-+	rig.network.list(netIf(7, "wlan0"), netIf(3, "rmnet0"))
++	rig.network.list(netIf(70007, "wlan0"), netIf(70003, "rmnet0"))
 +
 +	report := func(name string, index int32, dns ...string) {
 +		rig.network.dns = dns
 +		rig.monitor.UpdateDefaultInterface(name, index, false, false)
 +	}
-+	report("wlan0", 7, "192.168.1.1")                  // the first
-+	report("wlan0", 7, "fe80::1%wlan0", "192.168.1.1") // the router's IPv6 DNS came
-+	report("rmnet0", 3)                                // another interface
-+	report("", -1)                                     // no network
-+	report("wlan0", 7, "10.0.0.2")                     // back, with other servers
-+	report("wlan0", 7, "10.0.0.3")                     // only the servers
++	report("wlan0", 70007, "192.168.1.1")                  // the first
++	report("wlan0", 70007, "fe80::1%wlan0", "192.168.1.1") // the router's IPv6 DNS came
++	report("rmnet0", 70003)                                // another interface
++	report("", -1)                                         // no network
++	report("wlan0", 70007, "10.0.0.2")                     // back, with other servers
++	report("wlan0", 70007, "10.0.0.3")                     // only the servers
 +
 +	only := adapter.InterfaceUpdateFlagDNSOnly
 +	require.Equal(t, []int{0, only, 0, 0, 0, only}, flags)
 +}
++
++// PIXELLNET T-039 (P1): the same name and index with another IPv4 address is another network,
++// whatever the DNS servers say: the report between two Wi-Fi networks can be lost. IPv6
++// addresses, and an IPv4 address that is added, change nothing of that.
++func TestH_RoundsMonitorTakesAnotherIPv4ForAnotherNetwork(t *testing.T) {
++	rig := newMonitorRig(t, 10*time.Millisecond)
++	var flags []int
++	rig.monitor.RegisterCallback(func(_ *control.Interface, updateFlags int) { flags = append(flags, updateFlags) })
++
++	report := func(dns string, addresses ...string) {
++		wlan := netIf(70007, "wlan0")
++		for _, address := range addresses {
++			wlan.Addresses = append(wlan.Addresses, netip.MustParsePrefix(address))
++		}
++		rig.network.list(wlan)
++		rig.network.dns = []string{dns}
++		rig.monitor.UpdateDefaultInterface("wlan0", 70007, false, false)
++	}
++	report("192.168.1.1", "fe80::1/64", "192.168.1.119/24")     // the first
++	report("192.168.1.1", "192.168.1.119/24", "fd86::5/64")     // IPv6 came: nothing to tell
++	report("10.0.0.1", "192.168.1.119/24")                      // only the DNS servers
++	report("10.0.0.1", "192.168.0.7/24")                        // another IPv4, same servers
++	report("192.168.1.1", "192.168.1.50/24")                    // another IPv4 and servers
++	report("192.168.1.1", "192.168.1.50/24", "192.168.1.51/24") // one more address: nothing
++	report("10.0.0.2", "192.168.1.50/24", "192.168.1.51/24")    // only the servers
++	report("10.0.0.2", "fe80::1/64")                            // the IPv4 addresses are gone
++
++	only := adapter.InterfaceUpdateFlagDNSOnly
++	require.Equal(t, []int{0, only, 0, 0, only, 0}, flags)
++}
 diff --git a/hiddify-sing-box/experimental/libbox/h_monitor_repeat_test.go b/hiddify-sing-box/experimental/libbox/h_monitor_repeat_test.go
 new file mode 100644
-index 000000000..80d03baa3
+index 000000000..471acffc1
 --- /dev/null
 +++ b/hiddify-sing-box/experimental/libbox/h_monitor_repeat_test.go
 @@ -0,0 +1,94 @@
@@ -5452,10 +5667,10 @@ index 000000000..80d03baa3
 +// The same interface, reported again and again: told once.
 +func TestH_MonitorRepeatedSameInterfaceIsToldOnce(t *testing.T) {
 +	rig := newMonitorRig(t, 10*time.Millisecond)
-+	rig.network.list(netIf(7, "wlan0"))
++	rig.network.list(netIf(70007, "wlan0"))
 +
 +	for range 10 {
-+		rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++		rig.monitor.UpdateDefaultInterface("wlan0", 70007, false, false)
 +	}
 +
 +	require.Equal(t, []string{"wlan0"}, rig.toldList(), "a repeat of the same interface reached the core")
@@ -5464,22 +5679,22 @@ index 000000000..80d03baa3
 +// The same name and index with other DNS servers is a change (the DNS servers are the network's).
 +func TestH_MonitorSameInterfaceWithOtherDNSIsToldAgain(t *testing.T) {
 +	rig := newMonitorRig(t, 10*time.Millisecond)
-+	rig.network.list(netIf(7, "wlan0"))
++	rig.network.list(netIf(70007, "wlan0"))
 +	rig.network.dns = []string{"192.168.1.1"}
-+	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
-+	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++	rig.monitor.UpdateDefaultInterface("wlan0", 70007, false, false)
++	rig.monitor.UpdateDefaultInterface("wlan0", 70007, false, false)
 +	require.Equal(t, []string{"wlan0"}, rig.toldList())
 +
 +	rig.network.dns = []string{"10.0.0.1"}
-+	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++	rig.monitor.UpdateDefaultInterface("wlan0", 70007, false, false)
 +	require.Equal(t, []string{"wlan0", "wlan0"}, rig.toldList())
 +}
 +
 +// "No network" repeated: told once.
 +func TestH_MonitorRepeatedNoNetworkIsToldOnce(t *testing.T) {
 +	rig := newMonitorRig(t, 10*time.Millisecond)
-+	rig.network.list(netIf(7, "wlan0"))
-+	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++	rig.network.list(netIf(70007, "wlan0"))
++	rig.monitor.UpdateDefaultInterface("wlan0", 70007, false, false)
 +
 +	for range 5 {
 +		rig.monitor.UpdateDefaultInterface("", -1, false, false)
@@ -5502,13 +5717,13 @@ index 000000000..80d03baa3
 +// The network that was gone comes back (the same interface as before): told, and once.
 +func TestH_MonitorNetworkBackAfterNoNetworkIsToldOnce(t *testing.T) {
 +	rig := newMonitorRig(t, 10*time.Millisecond)
-+	rig.network.list(netIf(7, "wlan0"))
-+	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++	rig.network.list(netIf(70007, "wlan0"))
++	rig.monitor.UpdateDefaultInterface("wlan0", 70007, false, false)
 +	rig.monitor.UpdateDefaultInterface("", -1, false, false)
 +	rig.monitor.UpdateDefaultInterface("", -1, false, false)
 +
-+	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
-+	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++	rig.monitor.UpdateDefaultInterface("wlan0", 70007, false, false)
++	rig.monitor.UpdateDefaultInterface("wlan0", 70007, false, false)
 +
 +	require.Equal(t, []string{"wlan0", "none", "wlan0"}, rig.toldList())
 +}
@@ -5517,12 +5732,12 @@ index 000000000..80d03baa3
 +// network is gone.
 +func TestH_MonitorNoNetworkEndsTheLooks(t *testing.T) {
 +	rig := newMonitorRig(t, 20*time.Millisecond, 20*time.Millisecond)
-+	rig.network.list(netIf(3, "rmnet0"))
-+	rig.monitor.UpdateDefaultInterface("rmnet0", 3, false, false)
-+	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false) // not listed: looks start
++	rig.network.list(netIf(70003, "rmnet0"))
++	rig.monitor.UpdateDefaultInterface("rmnet0", 70003, false, false)
++	rig.monitor.UpdateDefaultInterface("wlan0", 70007, false, false) // not listed: looks start
 +
 +	rig.monitor.UpdateDefaultInterface("", -1, false, false)
-+	rig.network.list(netIf(3, "rmnet0"), netIf(7, "wlan0"))
++	rig.network.list(netIf(70003, "rmnet0"), netIf(70007, "wlan0"))
 +	time.Sleep(150 * time.Millisecond)
 +
 +	require.Equal(t, []string{"rmnet0", "none"}, rig.toldList(), "the older report was applied after the news of no network")
@@ -5530,7 +5745,7 @@ index 000000000..80d03baa3
 +}
 diff --git a/hiddify-sing-box/experimental/libbox/h_monitor_retry_test.go b/hiddify-sing-box/experimental/libbox/h_monitor_retry_test.go
 new file mode 100644
-index 000000000..c66356efa
+index 000000000..4e3beb665
 --- /dev/null
 +++ b/hiddify-sing-box/experimental/libbox/h_monitor_retry_test.go
 @@ -0,0 +1,270 @@
@@ -5562,7 +5777,7 @@ index 000000000..c66356efa
 +	finder  control.InterfaceFinder
 +	access  sync.Mutex
 +	listed  []control.Interface
-+	dns     []string // the DNS servers of the interface of index 7
++	dns     []string // the DNS servers of the interface of index 70007
 +	updates atomic.Int32
 +}
 +
@@ -5574,7 +5789,7 @@ index 000000000..c66356efa
 +func (n *listedNetworks) NetworkInterfaces() []adapter.NetworkInterface {
 +	n.access.Lock()
 +	defer n.access.Unlock()
-+	return []adapter.NetworkInterface{{Interface: control.Interface{Index: 7, Name: "wlan0"}, DNSServers: n.dns}}
++	return []adapter.NetworkInterface{{Interface: control.Interface{Index: 70007, Name: "wlan0"}, DNSServers: n.dns}}
 +}
 +
 +func (n *listedNetworks) UpdateInterfaces() error {
@@ -5681,9 +5896,9 @@ index 000000000..c66356efa
 +// The reported interface is listed at once: as before, no looks again.
 +func TestH_MonitorListedAtOnceNeedsNoRetry(t *testing.T) {
 +	rig := newMonitorRig(t, 10*time.Millisecond)
-+	rig.network.list(netIf(7, "wlan0"))
++	rig.network.list(netIf(70007, "wlan0"))
 +
-+	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++	rig.monitor.UpdateDefaultInterface("wlan0", 70007, false, false)
 +
 +	require.Equal(t, []string{"wlan0"}, rig.toldList())
 +	time.Sleep(60 * time.Millisecond)
@@ -5694,15 +5909,15 @@ index 000000000..c66356efa
 +// The reported interface is listed a moment later: the monitor finds it by itself, and tells once.
 +func TestH_MonitorFindsTheInterfaceListedALittleLater(t *testing.T) {
 +	rig := newMonitorRig(t, 10*time.Millisecond, 20*time.Millisecond, 40*time.Millisecond, 80*time.Millisecond)
-+	rig.network.list(netIf(3, "rmnet0"))
-+	rig.monitor.UpdateDefaultInterface("rmnet0", 3, false, false)
++	rig.network.list(netIf(70003, "rmnet0"))
++	rig.monitor.UpdateDefaultInterface("rmnet0", 70003, false, false)
 +	require.Equal(t, []string{"rmnet0"}, rig.toldList())
 +
 +	// the platform names wlan0 as the default network before it lists it
-+	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++	rig.monitor.UpdateDefaultInterface("wlan0", 70007, false, false)
 +	require.Equal(t, "rmnet0", rig.defaultName(), "not listed yet: the previous interface stays for now")
 +	require.Equal(t, 1, rig.log.count("error: find updated interface: wlan0"), "the first miss is still in the log")
-+	rig.network.list(netIf(3, "rmnet0"), netIf(7, "wlan0"))
++	rig.network.list(netIf(70003, "rmnet0"), netIf(70007, "wlan0"))
 +
 +	require.Eventually(t, func() bool { return rig.defaultName() == "wlan0" }, 3*time.Second, 5*time.Millisecond,
 +		"the interface was not looked for again")
@@ -5716,10 +5931,10 @@ index 000000000..c66356efa
 +// interface stays.
 +func TestH_MonitorGivesUpOnAnInterfaceThatIsNeverListed(t *testing.T) {
 +	rig := newMonitorRig(t, 5*time.Millisecond, 10*time.Millisecond, 15*time.Millisecond)
-+	rig.network.list(netIf(3, "rmnet0"))
-+	rig.monitor.UpdateDefaultInterface("rmnet0", 3, false, false)
++	rig.network.list(netIf(70003, "rmnet0"))
++	rig.monitor.UpdateDefaultInterface("rmnet0", 70003, false, false)
 +
-+	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++	rig.monitor.UpdateDefaultInterface("wlan0", 70007, false, false)
 +
 +	require.Eventually(t, func() bool { return rig.log.count("not listed after 3 more looks") == 1 }, 3*time.Second, 5*time.Millisecond)
 +	require.Equal(t, "rmnet0", rig.defaultName())
@@ -5731,11 +5946,11 @@ index 000000000..c66356efa
 +// listed later.
 +func TestH_MonitorNewerReportSupersedesTheLooksForTheOlder(t *testing.T) {
 +	rig := newMonitorRig(t, 30*time.Millisecond, 30*time.Millisecond, 30*time.Millisecond)
-+	rig.network.list(netIf(3, "rmnet0"))
-+	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false) // not listed: looks start
++	rig.network.list(netIf(70003, "rmnet0"))
++	rig.monitor.UpdateDefaultInterface("wlan0", 70007, false, false) // not listed: looks start
 +
-+	rig.monitor.UpdateDefaultInterface("rmnet0", 3, false, false) // the platform changed its mind
-+	rig.network.list(netIf(3, "rmnet0"), netIf(7, "wlan0"))
++	rig.monitor.UpdateDefaultInterface("rmnet0", 70003, false, false) // the platform changed its mind
++	rig.network.list(netIf(70003, "rmnet0"), netIf(70007, "wlan0"))
 +	time.Sleep(200 * time.Millisecond)
 +
 +	require.Equal(t, "rmnet0", rig.defaultName(), "the older report was applied after the newer one")
@@ -5747,11 +5962,11 @@ index 000000000..c66356efa
 +// the report where it commits.
 +func TestH_MonitorStaleReportIsNotApplied(t *testing.T) {
 +	rig := newMonitorRig(t, time.Hour)
-+	rig.network.list(netIf(3, "rmnet0"), netIf(7, "wlan0"))
-+	rig.monitor.UpdateDefaultInterface("rmnet0", 3, false, false)
++	rig.network.list(netIf(70003, "rmnet0"), netIf(70007, "wlan0"))
++	rig.monitor.UpdateDefaultInterface("rmnet0", 70003, false, false)
 +	newest := rig.monitor.interfaceGeneration.Load()
 +
-+	err := rig.monitor.updateDefaultInterface("wlan0", 7, false, false, newest-1, true) // an older report's look
++	err := rig.monitor.updateDefaultInterface("wlan0", 70007, false, false, newest-1, true) // an older report's look
 +
 +	require.NoError(t, err)
 +	require.Equal(t, "rmnet0", rig.defaultName(), "the older report was applied over the newer one")
@@ -5762,16 +5977,16 @@ index 000000000..c66356efa
 +// applied: a stale report, which is dropped, does not leave its flags behind.
 +func TestH_MonitorStaleReportDoesNotChangeTheNetworkFlags(t *testing.T) {
 +	rig := newMonitorRig(t, time.Hour)
-+	rig.network.list(netIf(3, "rmnet0"), netIf(7, "wlan0"))
-+	rig.monitor.UpdateDefaultInterface("rmnet0", 3, true, true) // a mobile network: expensive and constrained
++	rig.network.list(netIf(70003, "rmnet0"), netIf(70007, "wlan0"))
++	rig.monitor.UpdateDefaultInterface("rmnet0", 70003, true, true) // a mobile network: expensive and constrained
 +	require.True(t, rig.monitor.isExpensive)
 +	require.True(t, rig.monitor.isConstrained)
-+	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++	rig.monitor.UpdateDefaultInterface("wlan0", 70007, false, false)
 +	newest := rig.monitor.interfaceGeneration.Load()
 +	require.False(t, rig.monitor.isExpensive, "the applied report's flags")
 +
 +	// an older report's look, with the flags of the mobile network, comes late
-+	require.NoError(t, rig.monitor.updateDefaultInterface("rmnet0", 3, true, true, newest-1, true))
++	require.NoError(t, rig.monitor.updateDefaultInterface("rmnet0", 70003, true, true, newest-1, true))
 +
 +	require.False(t, rig.monitor.isExpensive, "the stale report overwrote the flags")
 +	require.False(t, rig.monitor.isConstrained, "the stale report overwrote the flags")
@@ -5781,8 +5996,8 @@ index 000000000..c66356efa
 +// A report of no network is applied at once and needs no looks.
 +func TestH_MonitorNoNetworkIsToldAtOnce(t *testing.T) {
 +	rig := newMonitorRig(t, 10*time.Millisecond)
-+	rig.network.list(netIf(3, "rmnet0"))
-+	rig.monitor.UpdateDefaultInterface("rmnet0", 3, false, false)
++	rig.network.list(netIf(70003, "rmnet0"))
++	rig.monitor.UpdateDefaultInterface("rmnet0", 70003, false, false)
 +
 +	rig.monitor.UpdateDefaultInterface("", -1, false, false)
 +
@@ -5795,7 +6010,7 @@ index 000000000..c66356efa
 +// Close ends the looks.
 +func TestH_MonitorCloseEndsTheLooks(t *testing.T) {
 +	rig := newMonitorRig(t, 20*time.Millisecond, 20*time.Millisecond)
-+	rig.monitor.UpdateDefaultInterface("wlan0", 7, false, false)
++	rig.monitor.UpdateDefaultInterface("wlan0", 70007, false, false)
 +	rig.monitor.supersedeInterfaceRetry() // what Close does first
 +	asked := rig.network.updates.Load()
 +
@@ -5805,7 +6020,7 @@ index 000000000..c66356efa
 +
 +var _ tun.DefaultInterfaceMonitor = (*platformDefaultInterfaceMonitor)(nil)
 diff --git a/hiddify-sing-box/experimental/libbox/monitor.go b/hiddify-sing-box/experimental/libbox/monitor.go
-index e42ea17d0..709b94c97 100644
+index e42ea17d0..fd858e7a1 100644
 --- a/hiddify-sing-box/experimental/libbox/monitor.go
 +++ b/hiddify-sing-box/experimental/libbox/monitor.go
 @@ -3,6 +3,9 @@ package libbox
@@ -5890,9 +6105,8 @@ index e42ea17d0..709b94c97 100644
 +		m.retryTimer = nil
  	}
 +	return generation
- }
- 
--func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName string, interfaceIndex32 int32, isExpensive bool, isConstrained bool) {
++}
++
 +// retryInterfaceUpdate looks again, after the pause of attempt, for the interface the platform
 +// named in the report of generation, unless a newer report came.
 +func (m *platformDefaultInterfaceMonitor) retryInterfaceUpdate(generation uint64, attempt int, interfaceName string, interfaceIndex32 int32, isExpensive bool, isConstrained bool) {
@@ -5917,8 +6131,9 @@ index e42ea17d0..709b94c97 100644
 +		}
 +		m.logger.Info("find updated interface: ", interfaceName, ": listed after ", attempt+1, " more looks")
 +	})
-+}
-+
+ }
+ 
+-func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName string, interfaceIndex32 int32, isExpensive bool, isConstrained bool) {
 +// updateDefaultInterface applies the platform's report. It returns the error of not finding the
 +// reported interface in the list, which the caller looks again for; an update of a report that a
 +// newer one has replaced is dropped (the newer applies itself). retry says it is a look again,
@@ -5960,7 +6175,7 @@ index e42ea17d0..709b94c97 100644
  		m.defaultInterface = nil
  		m.defaultDNSServers = nil
  		m.defaultInterfaceInitialized = true
-@@ -147,28 +232,35 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
+@@ -147,28 +232,55 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
  		for _, callback := range callbacks {
  			callback(nil, 0)
  		}
@@ -5978,7 +6193,13 @@ index e42ea17d0..709b94c97 100644
  	oldDNSServers := m.defaultDNSServers
  	m.defaultInterface = newInterface
  	m.defaultDNSServers = m.readDNSServers(newInterface.Index)
- 	if m.defaultInterfaceInitialized && oldInterface != nil && oldInterface.Name == m.defaultInterface.Name && oldInterface.Index == m.defaultInterface.Index && slices.Equal(oldDNSServers, m.defaultDNSServers) {
+-	if m.defaultInterfaceInitialized && oldInterface != nil && oldInterface.Name == m.defaultInterface.Name && oldInterface.Index == m.defaultInterface.Index && slices.Equal(oldDNSServers, m.defaultDNSServers) {
++	// PIXELLNET T-039 (P1): the same link is the same name and index with the IPv4 addresses it had:
++	// another Wi-Fi network takes the same wlan0, and a report between the two can be lost
++	// (NetworkTracker), so a lost IPv4 address is a change of network. IPv6 addresses come and go on
++	// one network and are not compared.
++	sameLink := m.defaultInterfaceInitialized && oldInterface != nil && oldInterface.Name == newInterface.Name && oldInterface.Index == newInterface.Index && keepsIPv4(oldInterface.Addresses, newInterface.Addresses)
++	if sameLink && slices.Equal(oldDNSServers, m.defaultDNSServers) {
  		m.defaultInterfaceAccess.Unlock()
 -		return
 +		return nil
@@ -5987,7 +6208,7 @@ index e42ea17d0..709b94c97 100644
 +	// DNS a moment after IPv4) is told as such: it used to reset every connection and have every
 +	// outbound tested again, a second burst of connections to the entry server
 +	var flags int
-+	if m.defaultInterfaceInitialized && oldInterface != nil && oldInterface.Name == newInterface.Name && oldInterface.Index == newInterface.Index {
++	if sameLink {
 +		flags = adapter.InterfaceUpdateFlagDNSOnly
  	}
  	m.defaultInterfaceInitialized = true
@@ -5996,8 +6217,23 @@ index e42ea17d0..709b94c97 100644
  	for _, callback := range callbacks {
 -		callback(newInterface, 0)
 +		callback(newInterface, flags)
- 	}
++	}
 +	return nil
++}
++
++// keepsIPv4 reports whether every IPv4 address of before is still there (a link-local one aside,
++// which the system adds and drops by itself).
++func keepsIPv4(before, now []netip.Prefix) bool {
++	for _, prefix := range before {
++		address := prefix.Addr().Unmap()
++		if !address.Is4() || address.IsLinkLocalUnicast() {
++			continue
++		}
++		if !slices.ContainsFunc(now, func(it netip.Prefix) bool { return it.Addr().Unmap() == address }) {
++			return false
++		}
+ 	}
++	return true
  }
  
  func (m *platformDefaultInterfaceMonitor) updateDNSServers() {
@@ -7029,10 +7265,10 @@ index 000000000..a08cda2ef
 +}
 diff --git a/hiddify-sing-box/route/h_rounds_test.go b/hiddify-sing-box/route/h_rounds_test.go
 new file mode 100644
-index 000000000..820777250
+index 000000000..e0f81b545
 --- /dev/null
 +++ b/hiddify-sing-box/route/h_rounds_test.go
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,192 @@
 +package route
 +
 +import (
@@ -7166,6 +7402,19 @@ index 000000000..820777250
 +	require.Equal(t, 0, rounds(logger)-before)
 +	require.Equal(t, resets, outbounds.resets.Load(), "the connections were reset")
 +	require.Equal(t, 1, logger.count("updated default interface"))
++}
++
++// The same interface reported with no flag (the monitor's report of another IPv4 address) is a
++// change of network: a reset of the connections and one round.
++func TestH_RoundsTheSameInterfaceWithoutTheFlagIsAChange(t *testing.T) {
++	manager, monitor, _, logger, outbounds := settledRig(t)
++	before, resets := rounds(logger), outbounds.resets.Load()
++
++	manager.notifyInterfaceUpdate(monitor.DefaultInterface(), 0)
++	time.Sleep(roundSettle)
++
++	require.Equal(t, 1, rounds(logger)-before)
++	require.Greater(t, outbounds.resets.Load(), resets, "the connections were not reset")
 +}
 +
 +// A change of DNS while the update of a real change still waits for the list does not end it.

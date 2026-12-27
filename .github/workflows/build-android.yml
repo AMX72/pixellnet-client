@@ -325,7 +325,9 @@ jobs:
           grep -qF 'callback(newInterface, flags)' hiddify-sing-box/experimental/libbox/monitor.go
           grep -qF 'flags&adapter.InterfaceUpdateFlagDNSOnly != 0' hiddify-sing-box/route/network.go
           grep -qF 'if m.pause != nil && m.pause.IsNetworkPaused() {' hiddify-sing-box/common/monitoring/outbound_monitoring.go
-          grep -qF 'if h.networkPaused() {' v2/hcore/connectivity.go
+          grep -qF 'if h.networkGone() {' v2/hcore/connectivity.go
+          grep -qF 'const noNetworkGrace = 3 * time.Second' v2/hcore/network_down.go
+          grep -qF 'keepsIPv4(oldInterface.Addresses, newInterface.Addresses)' hiddify-sing-box/experimental/libbox/monitor.go
           grep -qF 'var networkRetestDelay = 5 * time.Second' hiddify-sing-box/common/monitoring/outbound_monitoring.go
           grep -qF 'if !m.networkDown() {' hiddify-sing-box/common/monitoring/outbound_monitoring.go
           grep -qF 'if !atStart {' hiddify-sing-box/route/network.go
