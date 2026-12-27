@@ -133,6 +133,29 @@ jobs:
           grep -qF 'return hostip.IPv6Only(hostip.List)' v2/config/ipv6_only.go
           go test -count=1 -run 'TestH_' ./v2/config/hostip/
 
+      # T-040 (27.12): a weak PC (2 cores, Wi-Fi 2.4 GHz). The direct DNS asks a Russian resolver first and waits
+      # 1.5 s for a server, the remote DNS 5 s, an empty answer other than to A is taken at once, an expired answer
+      # is served for an hour and asked again, box.log is limited and counts its repeated errors.
+      - name: Core weak PC (T-040) - gate
+        working-directory: hiddify-core
+        run: |
+          set -e
+          TAGS="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_grpc,with_awg,tfogo_checklinkname0,with_conntrack"
+          # each change itself is in the tree
+          grep -qF 'pixellnetDirectDNS = "udp://77.88.8.8"' v2/config/pixellnet.go
+          grep -qF 'pixellnetBoundDirectGroup(directGroup)' v2/config/dns.go
+          grep -qF 'options.MemberTimeout = badoption.Duration(pixellnetRemoteMemberTimeout)' v2/config/pixellnet.go
+          grep -qF 'Optimistic: &option.OptimisticDNSOptions{Enabled: true' v2/config/dns.go
+          grep -qF 'if budget <= 0 || left <= 1 {' hiddify-sing-box/dns/transport/h_group_sequential.go
+          grep -qF 'response.Rcode == mDNS.RcodeSuccess && isNotAddressA(response)' hiddify-sing-box/dns/transport/group.go
+          grep -qF 'pixellnetRemoteMemberTimeout = 5 * time.Second' v2/config/pixellnet.go
+          grep -qF 'pixellnetDNSStaleWindow = time.Hour' v2/config/pixellnet.go
+          grep -qF 'file.writeEntry(level, tag, message, formatted)' hiddify-sing-box/log/observable.go
+          grep -qF '"box.log.old"' v2/hcore/diagnostics.go
+          go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestWeakPC|TestDNSCache' ./v2/config/pixellnettest/
+          go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestH_FileLog' github.com/sagernet/sing-box/log
+          go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestH_GroupSequentialLastServer|TestH_GroupSequentialBounds|TestH_GroupSequentialShares|TestH_GroupSequentialEmptyAnswer|TestH_GroupSequentialFiltered' github.com/sagernet/sing-box/dns/transport
+
       - name: Build hiddify-core.dll + HiddifyCli.exe
         working-directory: hiddify-core
         run: |

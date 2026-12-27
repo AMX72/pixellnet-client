@@ -315,7 +315,7 @@ index 0c76f1e..d7926e3 100644
  			Type:   C.RuleSetTypeRemote,
  			Tag:    badoption.Listable[string]{"geoip-" + hopt.Region},
 diff --git a/v2/config/dns.go b/v2/config/dns.go
-index a9d199c..979170e 100644
+index a9d199c..4a26d76 100644
 --- a/v2/config/dns.go
 +++ b/v2/config/dns.go
 @@ -30,7 +30,12 @@ var DnsRemoteTags = []string{
@@ -342,7 +342,24 @@ index a9d199c..979170e 100644
  	fallbackAddr := "https://8.8.8.8/dns-query"
  	if remoteAddr == fallbackAddr {
  		fallbackAddr = "https://1.0.0.1/dns-query"
-@@ -90,11 +96,18 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
+@@ -67,12 +73,14 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
+ 		return err
+ 	}
+ 
++	// PIXELLNET T-040: the app's default direct resolver is Yandex, not 1.1.1.1 (pixellnet.go)
++	directAddress := pixellnetDirectDNSAddress(opt.DirectDnsAddress)
+ 	direct_detour := OutboundDirectFragmentTag
+-	if strings.HasPrefix(opt.DirectDnsAddress, "udp://") || !strings.Contains(opt.DirectDnsAddress, "://") {
++	if strings.HasPrefix(directAddress, "udp://") || !strings.Contains(directAddress, "://") {
+ 		direct_detour = ""
+ 	}
+ 
+-	direct_dns, err := getDNSServerOptions(DNSDirectTag, opt.DirectDnsAddress, DNSLocalTag, direct_detour)
++	direct_dns, err := getDNSServerOptions(DNSDirectTag, directAddress, DNSLocalTag, direct_detour)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -90,11 +98,18 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
  	}
  	// through a blocked proxy a UDP query only times out, while TCP fails at once, so every TCP
  	// server goes first, then UDP, then TLS
@@ -355,7 +372,7 @@ index a9d199c..979170e 100644
 +	var remoteMembers []option.DNSServerOptions
 +	if strings.HasPrefix(remoteAddr, "https://") {
 +		// PIXELLNET v0.1.103: DoH and the DoH fallback only, both already among the servers
-+		remoteGroup = pixellnetRemoteGroup(*remote_dns, *remote_dns_fallback)
++		remoteGroup = pixellnetRemoteGroup(*remote_dns, *remote_dns_fallback, opt.ChainStatus == ChainStatusExtraSecurity)
 +	} else {
 +		remoteGroup, remoteMembers, err = getDNSGroupOptions(DNSMultiRemoteTag, *remote_dns, remoteAddr, DNSDirectTag, true, func(string) string {
 +			return OutboundMainDetour
@@ -366,16 +383,35 @@ index a9d199c..979170e 100644
  	}
  	// Behind extra security every remote server answers through the hop. When the hop is down or
  	// still coming up, names must still resolve (for the hop itself, among others), so the group
-@@ -143,7 +156,7 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
+@@ -115,7 +130,7 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
+ 			group.Servers = append(group.Servers, server.Tag)
+ 		}
+ 	}
+-	directGroup, directMembers, err := getDNSGroupOptions(DNSMultiDirectTag, *direct_dns, opt.DirectDnsAddress, DNSLocalTag, false, func(address string) string {
++	directGroup, directMembers, err := getDNSGroupOptions(DNSMultiDirectTag, *direct_dns, directAddress, DNSLocalTag, false, func(address string) string {
+ 		if strings.HasPrefix(address, "udp://") {
+ 			return ""
+ 		}
+@@ -124,6 +139,7 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
+ 	if err != nil {
+ 		return err
+ 	}
++	pixellnetBoundDirectGroup(directGroup)
+ 	// block_dns, err := getDNSServerOptions(DNSBlockTag, "rcode://name_error", "", "")
+ 	// if err != nil {
+ 	// 	return err
+@@ -143,7 +159,9 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
  		RawDNSOptions: option.RawDNSOptions{
  			DNSClientOptions: option.DNSClientOptions{
  				IndependentCache: opt.IndependentDNSCache && !C.IsIos,
 -				DisableExpire:    true,
 +				DisableExpire:    false, // PIXELLNET T-022: cached answers expire (DEFAULT_DNS_TTL)
++				// PIXELLNET T-040: an expired answer is served at once and asked again behind it
++				Optimistic: &option.OptimisticDNSOptions{Enabled: true, Timeout: badoption.Duration(pixellnetDNSStaleWindow)},
  			},
  			Final: DNSMultiRemoteTag,
  
-@@ -319,7 +332,7 @@ func addForceDirect(options *option.Options, hopt *HiddifyOptions) ([]option.Def
+@@ -319,7 +337,7 @@ func addForceDirect(options *option.Options, hopt *HiddifyOptions) ([]option.Def
  					RouteOptions: option.DNSRouteActionOptions{
  						Server: DNSMultiDirectTag,
  						AbstractDNSRouteActionOptions: option.AbstractDNSRouteActionOptions{
@@ -384,6 +420,15 @@ index a9d199c..979170e 100644
  							RewriteTTL:     &DEFAULT_DNS_TTL,
  							BypassIfFailed: false,
  						},
+@@ -434,7 +452,7 @@ func tcpFirstOrder(addresses []string) []string {
+ // per remaining address of dnsGroupAddresses, in that order, or with every TCP server first, then
+ // UDP, then TLS, when [tcpFirst].
+ func getDNSGroupOptions(tag string, selected option.DNSServerOptions, selectedAddress, domainResolver string, tcpFirst bool, detour func(address string) string) (*option.DNSServerOptions, []option.DNSServerOptions, error) {
+-	addresses := dnsGroupAddresses(selectedAddress)
++	addresses := pixellnetGroupAddresses(tag, selectedAddress)
+ 	ordered := addresses
+ 	if tcpFirst {
+ 		ordered = tcpFirstOrder(addresses)
 diff --git a/v2/config/hiddify_option.go b/v2/config/hiddify_option.go
 index 6932ebe..f007e93 100644
 --- a/v2/config/hiddify_option.go
@@ -645,10 +690,10 @@ index f765752..21ec93d 100644
  
 diff --git a/v2/config/pixellnet.go b/v2/config/pixellnet.go
 new file mode 100644
-index 0000000..e7cb61b
+index 0000000..f4933c6
 --- /dev/null
 +++ b/v2/config/pixellnet.go
-@@ -0,0 +1,228 @@
+@@ -0,0 +1,294 @@
 +package config
 +
 +// PIXELLNET (v0.1.103): fewer new connections from one user to the entry server.
@@ -670,9 +715,11 @@ index 0000000..e7cb61b
 +	"slices"
 +	"sort"
 +	"strings"
++	"time"
 +
 +	C "github.com/sagernet/sing-box/constant"
 +	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/json/badoption"
 +)
 +
 +const (
@@ -682,7 +729,63 @@ index 0000000..e7cb61b
 +	pixellnetAutoToleranceRatio        = 0.5
 +	// remote DNS in place of a plain udp/tcp/tls address
 +	pixellnetRemoteDoH = "https://8.8.8.8/dns-query"
++
++	// PIXELLNET (T-040, weak PCs): the direct DNS, for the sites that go direct (.ru and the
++	// like) and for the core's own lookups.
++	pixellnetDirectDNS = "udp://77.88.8.8"
++	// how long one direct server is waited for, and how long a failed one is asked after the rest
++	pixellnetDirectMemberTimeout = 1500 * time.Millisecond
++	pixellnetDirectErrorTTL      = 10 * time.Minute
++	// how long the first remote DoH server is waited for before the second is asked. Not less:
++	// a DoH request that runs out of time makes its transport drop the connection with every
++	// other query on it (dns/transport/https.go), a new connection to the entry on a TCP channel
++	pixellnetRemoteMemberTimeout = 5 * time.Second
++	// how long after its 10 minutes (DEFAULT_DNS_TTL, T-022) a cached answer is still served
++	// while it is asked again. While asking fails, every query gets the old address, so the
++	// window is short
++	pixellnetDNSStaleWindow = time.Hour
 +)
++
++// pixellnetDirectAddresses are the members of the direct DNS group for the default choice, in
++// order. UDP first, a Russian resolver twice (close to the people, no 1.1.1.1 that some
++// providers answer slowly), then 1.1.1.1 and 8.8.8.8; TCP and TLS last, for a network that drops
++// UDP 53. Six members of 1.5 s each stay inside the 10 s of a query.
++var pixellnetDirectAddresses = []string{
++	pixellnetDirectDNS,
++	"udp://77.88.8.1",
++	"udp://1.1.1.1",
++	"udp://8.8.8.8",
++	"tcp://77.88.8.8",
++	"tls://8.8.8.8",
++}
++
++// pixellnetDirectDNSAddress is the direct DNS the config is built with. The app always sends an
++// address, its default udp://1.1.1.1 (the core's is 1.1.1.1), so the default is what is replaced
++// here; anything else the person (or the subscription) chose stays.
++func pixellnetDirectDNSAddress(setting string) string {
++	switch setting {
++	case "", "1.1.1.1", "udp://1.1.1.1":
++		return pixellnetDirectDNS
++	}
++	return setting
++}
++
++// pixellnetGroupAddresses is dnsGroupAddresses, with the list above for the direct group of the
++// default resolver.
++func pixellnetGroupAddresses(tag, selected string) []string {
++	if tag == DNSMultiDirectTag && selected == pixellnetDirectDNS {
++		return slices.Clone(pixellnetDirectAddresses)
++	}
++	return dnsGroupAddresses(selected)
++}
++
++// pixellnetBoundDirectGroup limits the wait of the direct group. Without it six servers shared
++// the 10 s of a query, 2 s each at least, and a dead one opened a query again every minute.
++func pixellnetBoundDirectGroup(group *option.DNSServerOptions) {
++	options := group.Options.(*option.GroupDNSServerOptions)
++	options.MemberTimeout = badoption.Duration(pixellnetDirectMemberTimeout)
++	options.ErrorTTL = badoption.Duration(pixellnetDirectErrorTTL)
++}
 +
 +// pixellnetOneFlowFirst orders the members of «⚡ Автовыбор»: one QUIC flow per channel first
 +// (Hysteria2, TUIC), then AnyTLS (its TLS sessions are reused), then the rest in the profile's
@@ -866,15 +969,23 @@ index 0000000..e7cb61b
 +// DoH fallback (another provider). An empty or NXDOMAIN answer tries the next member (see
 +// hiddify-sing-box dns/transport/group.go), so two members cost at most two queries, both on
 +// kept-alive connections, where the six plain members cost six new connections.
-+func pixellnetRemoteGroup(primary, fallback option.DNSServerOptions) *option.DNSServerOptions {
++//
++// PIXELLNET T-040: the first server is waited for 5 s, half of the query's 10 s as before; the
++// last one gets all the time that is left (dns/transport/h_group_sequential.go). Not behind
++// extra security (throughHop): every query makes two hops there, and the group has four members.
++func pixellnetRemoteGroup(primary, fallback option.DNSServerOptions, throughHop bool) *option.DNSServerOptions {
++	options := &option.GroupDNSServerOptions{
++		Servers:      []string{primary.Tag, fallback.Tag},
++		Mode:         C.DNSGroupModeSequential,
++		IgnoreRanges: dnsGroupIgnoreRanges,
++	}
++	if !throughHop {
++		options.MemberTimeout = badoption.Duration(pixellnetRemoteMemberTimeout)
++	}
 +	return &option.DNSServerOptions{
-+		Tag:  DNSMultiRemoteTag,
-+		Type: C.DNSTypeGroup,
-+		Options: &option.GroupDNSServerOptions{
-+			Servers:      []string{primary.Tag, fallback.Tag},
-+			Mode:         C.DNSGroupModeSequential,
-+			IgnoreRanges: dnsGroupIgnoreRanges,
-+		},
++		Tag:     DNSMultiRemoteTag,
++		Type:    C.DNSTypeGroup,
++		Options: options,
 +	}
 +}
 diff --git a/v2/config/pixellnet_per_app.go b/v2/config/pixellnet_per_app.go
@@ -1364,16 +1475,21 @@ index 0000000..475f10a
 +}
 diff --git a/v2/config/pixellnettest/dns_cache_test.go b/v2/config/pixellnettest/dns_cache_test.go
 new file mode 100644
-index 0000000..793078f
+index 0000000..eb9252c
 --- /dev/null
 +++ b/v2/config/pixellnettest/dns_cache_test.go
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,216 @@
 +package pixellnettest
 +
 +// PIXELLNET T-022: a DNS answer the core caches must expire, after 10 minutes at most. The core
 +// used to keep answers for as long as it ran (disable_expire) and told the system to keep them
 +// for a day (rewrite_ttl 86400), so a site that moved to another IP stayed unreachable until the
 +// user reconnected (errors-log 2026-11-27, rosbotanic.ru).
++//
++// PIXELLNET T-040 (owner's "yes" of 27.12.2026): after its 10 minutes an answer is not dropped:
++// for an hour it is served at once, with a TTL of 1 s, while the name is asked again
++// behind it (dns.optimistic). A site that moved gives one old answer, not an old answer until a
++// reconnect, which is what T-022 was about: the lifetime of an answer is still 10 minutes.
 +//
 +// sing-box keeps a cached answer for the TTL it rewrote (dns/client.go: finishExchange takes the
 +// TTL from applyResponseOptions, which is rewrite_ttl when a rule sets it, and storeCache adds the
@@ -1480,8 +1596,9 @@ index 0000000..793078f
 +	}
 +}
 +
-+// countingTransport answers every A query with 203.0.113.7 and the TTL a real server might give
-+// (a day, like the stale answer of 27.11), and counts the queries that reached it.
++// countingTransport answers every A query with 203.0.113.<the query's number>, as a site that
++// moves between the queries, and the TTL a real server might give (a day, like the stale answer
++// of 27.11), and counts the queries that reached it.
 +type countingTransport struct {
 +	adapter.DNSTransport
 +	queries atomic.Int32
@@ -1490,8 +1607,9 @@ index 0000000..793078f
 +func (t *countingTransport) Tag() string { return "counting" }
 +
 +func (t *countingTransport) Exchange(_ context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
-+	t.queries.Add(1)
-+	return dns.FixedResponse(message.Id, message.Question[0], []netip.Addr{netip.MustParseAddr("203.0.113.7")}, 86400), nil
++	number := t.queries.Add(1)
++	address := netip.AddrFrom4([4]byte{203, 0, 113, byte(number)})
++	return dns.FixedResponse(message.Id, message.Question[0], []netip.Addr{address}, 86400), nil
 +}
 +
 +func (t *countingTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(*mDNS.Msg, error)) {
@@ -1522,38 +1640,56 @@ index 0000000..793078f
 +func TestDNSCacheEntryExpiresAfterTenMinutes(t *testing.T) {
 +	for name, opt := range dnsCacheVariants() {
 +		parsed, _ := builtDNS(t, opt)
++		require.NotNil(t, parsed.Optimistic)
 +		for at, route := range cachingRules(t, parsed) {
 +			t.Run(name+" "+at, func(t *testing.T) {
 +				synctest.Test(t, func(t *testing.T) {
++					stale := time.Duration(parsed.Optimistic.Timeout)
 +					client := dns.NewClient(dns.ClientOptions{
-+						Context:       context.Background(),
-+						DisableExpire: parsed.DisableExpire,
-+						CacheCapacity: parsed.CacheCapacity,
++						Context:           context.Background(),
++						Timeout:           C.DNSTimeout,
++						DisableExpire:     parsed.DisableExpire,
++						OptimisticTimeout: stale,
++						CacheCapacity:     parsed.CacheCapacity,
 +					})
 +					client.Start()
 +					transport := &countingTransport{}
 +					queryOptions := adapter.DNSQueryOptions{RewriteTTL: route.RewriteTTL}
-+					ask := func() *mDNS.Msg {
++					// ask is the number of the query that answered and the TTL the system gets
++					ask := func() (byte, uint32) {
 +						message := new(mDNS.Msg)
 +						message.SetQuestion("moved.example.", mDNS.TypeA)
 +						response, err := client.Exchange(context.Background(), transport, message, queryOptions, nil)
 +						require.NoError(t, err)
 +						require.NotEmpty(t, response.Answer)
-+						return response
++						return response.Answer[0].(*mDNS.A).A.To4()[3], response.Answer[0].Header().Ttl
 +					}
-+					first := ask()
-+					require.EqualValues(t, 1, transport.queries.Load())
-+					require.LessOrEqual(t, first.Answer[0].Header().Ttl, uint32(dnsCacheTTL), "TTL the system gets")
++					number, ttl := ask()
++					require.EqualValues(t, 1, number)
++					require.LessOrEqual(t, ttl, uint32(dnsCacheTTL), "TTL the system gets")
 +
 +					// the clock of the synctest bubble: the sleeps take no real time
 +					time.Sleep(dnsCacheTTL / 2 * time.Second)
-+					cached := ask()
++					number, ttl = ask()
++					require.EqualValues(t, 1, number)
 +					require.EqualValues(t, 1, transport.queries.Load(), "within the TTL the answer comes from the cache")
-+					require.Less(t, cached.Answer[0].Header().Ttl, uint32(dnsCacheTTL), "a cached answer counts its TTL down")
++					require.Less(t, ttl, uint32(dnsCacheTTL), "a cached answer counts its TTL down")
 +
 +					time.Sleep(dnsCacheTTL/2*time.Second + time.Second)
-+					ask()
-+					require.EqualValues(t, 2, transport.queries.Load(), "after 10 minutes the cached answer expired and the name was asked again")
++					number, ttl = ask()
++					require.EqualValues(t, 1, number, "after 10 minutes: the old answer at once")
++					require.EqualValues(t, 1, ttl, "which the system must not keep")
++					synctest.Wait()
++					require.EqualValues(t, 2, transport.queries.Load(), "and the name asked again behind it")
++					number, ttl = ask()
++					require.EqualValues(t, 2, number, "the next one gets the new address")
++					require.Greater(t, ttl, uint32(1))
++					require.LessOrEqual(t, ttl, uint32(dnsCacheTTL))
++
++					time.Sleep(dnsCacheTTL*time.Second + stale + time.Second)
++					number, ttl = ask()
++					require.EqualValues(t, 3, number, "past the window the old answer is gone")
++					require.EqualValues(t, dnsCacheTTL, ttl)
 +				})
 +			})
 +		}
@@ -2250,6 +2386,223 @@ index 0000000..6603d62
 +	require.Contains(t, hosts, "connectivitycheck.gstatic.com")
 +	require.NotContains(t, hosts, "google.com", "an https address of the old list")
 +	require.NotContains(t, hosts, "www.google.com", "an https address of the old list")
++}
+diff --git a/v2/config/pixellnettest/weak_pc_test.go b/v2/config/pixellnettest/weak_pc_test.go
+new file mode 100644
+index 0000000..e4c0665
+--- /dev/null
++++ b/v2/config/pixellnettest/weak_pc_test.go
+@@ -0,0 +1,211 @@
++package pixellnettest
++
++// PIXELLNET T-040: a weak PC (2 cores, Wi-Fi 2.4 GHz). The direct DNS asks a Russian resolver
++// first and waits 1.5 s for a server, the remote DNS 5 s.
++
++import (
++	"context"
++	"net/netip"
++	"sync"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/hiddify/hiddify-core/v2/config"
++	mDNS "github.com/miekg/dns"
++	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/dns"
++	"github.com/sagernet/sing-box/dns/transport"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/service"
++	"github.com/stretchr/testify/require"
++)
++
++func dnsServers(options *option.DNSOptions) map[string]option.DNSServerOptions {
++	servers := map[string]option.DNSServerOptions{}
++	for _, server := range options.Servers {
++		servers[server.Tag] = server
++	}
++	return servers
++}
++
++func dnsGroupOf(t *testing.T, options *option.DNSOptions, tag string) *option.GroupDNSServerOptions {
++	t.Helper()
++	server, ok := dnsServers(options)[tag]
++	require.True(t, ok, "no %s", tag)
++	group, ok := server.Options.(*option.GroupDNSServerOptions)
++	require.True(t, ok, "%s is no group", tag)
++	require.Equal(t, C.DNSGroupModeSequential, group.Mode)
++	return group
++}
++
++// membersOf are the group's servers as "type address".
++func membersOf(t *testing.T, options *option.DNSOptions, group *option.GroupDNSServerOptions) []string {
++	t.Helper()
++	var members []string
++	for _, tag := range group.Servers {
++		server := dnsServers(options)[tag]
++		var address string
++		switch o := server.Options.(type) {
++		case *option.RemoteDNSServerOptions:
++			address = o.Server
++		case *option.RemoteTLSDNSServerOptions:
++			address = o.Server
++		case *option.RemoteHTTPSDNSServerOptions:
++			address = o.Server
++		}
++		members = append(members, server.Type+" "+address)
++	}
++	return members
++}
++
++func TestWeakPCDirectDNSAsksARussianResolverFirst(t *testing.T) {
++	// the core's own default and the address the app sends by default
++	for _, setting := range []string{"1.1.1.1", "udp://1.1.1.1"} {
++		t.Run(setting, func(t *testing.T) {
++			opt := config.DefaultHiddifyOptions()
++			opt.Region = "ru"
++			opt.DirectDnsAddress = setting
++			options, _ := builtDNS(t, opt)
++			group := dnsGroupOf(t, options, config.DNSMultiDirectTag)
++			require.Equal(t, []string{
++				"udp 77.88.8.8", "udp 77.88.8.1", "udp 1.1.1.1", "udp 8.8.8.8", "tcp 77.88.8.8", "tls 8.8.8.8",
++			}, membersOf(t, options, group))
++			require.Equal(t, config.DNSDirectTag, group.Servers[0])
++			require.Equal(t, 1500*time.Millisecond, time.Duration(group.MemberTimeout))
++			require.Equal(t, 10*time.Minute, time.Duration(group.ErrorTTL))
++		})
++	}
++}
++
++func TestWeakPCDirectDNSChosenByThePersonStaysFirst(t *testing.T) {
++	opt := config.DefaultHiddifyOptions()
++	opt.DirectDnsAddress = "udp://9.9.9.9"
++	options, _ := builtDNS(t, opt)
++	group := dnsGroupOf(t, options, config.DNSMultiDirectTag)
++	require.Equal(t, "udp 9.9.9.9", membersOf(t, options, group)[0])
++	require.Equal(t, 1500*time.Millisecond, time.Duration(group.MemberTimeout))
++}
++
++func TestWeakPCRemoteDNSWaitsFiveSeconds(t *testing.T) {
++	options, _ := builtDNS(t, config.DefaultHiddifyOptions())
++	group := dnsGroupOf(t, options, config.DNSMultiRemoteTag)
++	require.Equal(t, "https 8.8.8.8", membersOf(t, options, group)[0])
++	require.Len(t, group.Servers, 2)
++	require.Equal(t, 5*time.Second, time.Duration(group.MemberTimeout))
++}
++
++func TestWeakPCRemoteDNSBehindExtraSecurityKeepsTheWholeTime(t *testing.T) {
++	opt := config.DefaultHiddifyOptions()
++	opt.ChainStatus = config.ChainStatusExtraSecurity
++	opt.ExtraSecurity.Mode = config.ChainModePsiphon
++	options, _ := builtDNS(t, opt)
++	group := dnsGroupOf(t, options, config.DNSMultiRemoteTag)
++	require.Len(t, group.Servers, 4)
++	require.Zero(t, group.MemberTimeout)
++}
++
++func TestWeakPCExpiredDNSAnswersAreServedForAnHour(t *testing.T) {
++	options, _ := builtDNS(t, config.DefaultHiddifyOptions())
++	require.NotNil(t, options.Optimistic)
++	require.True(t, options.Optimistic.Enabled)
++	require.Equal(t, time.Hour, time.Duration(options.Optimistic.Timeout))
++}
++
++// timedServers stands for the members of a group: each answers after its delay, or never.
++type timedServers struct {
++	adapter.DNSTransportManager
++	access  sync.Mutex
++	delays  map[string]time.Duration // absent: hangs
++	queries map[string]int
++}
++
++type timedServer struct {
++	adapter.DNSTransport
++	servers *timedServers
++	tag     string
++}
++
++func (s *timedServers) Transport(tag string) (adapter.DNSTransport, bool) {
++	return &timedServer{servers: s, tag: tag}, true
++}
++
++func (t *timedServer) Tag() string  { return t.tag }
++func (t *timedServer) Type() string { return C.DNSTypeUDP }
++
++func (t *timedServer) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(*mDNS.Msg, error)) {
++	t.servers.access.Lock()
++	t.servers.queries[t.tag]++
++	delay, answers := t.servers.delays[t.tag]
++	t.servers.access.Unlock()
++	go func() {
++		var after <-chan time.Time
++		if answers {
++			after = time.After(delay)
++		}
++		select {
++		case <-ctx.Done():
++			callback(nil, ctx.Err())
++		case <-after:
++			callback(dns.FixedResponse(message.Id, message.Question[0], []netip.Addr{netip.MustParseAddr("203.0.113.7")}, 60), nil)
++		}
++	}()
++}
++
++// askGroup asks the built group of the config once and says how long the answer took.
++func askGroup(t *testing.T, group adapter.DNSTransport) (time.Duration, error) {
++	t.Helper()
++	ctx, cancel := context.WithTimeout(context.Background(), C.DNSTimeout)
++	defer cancel()
++	start := time.Now()
++	_, err := group.Exchange(ctx, new(mDNS.Msg).SetQuestion("example.ru.", mDNS.TypeA))
++	return time.Since(start), err
++}
++
++func newBuiltGroup(t *testing.T, options *option.GroupDNSServerOptions, servers *timedServers) adapter.DNSTransport {
++	t.Helper()
++	ctx := service.ContextWith[adapter.DNSTransportManager](context.Background(), servers)
++	group, err := transport.NewGroup(ctx, log.NewNOPFactory().Logger(), "group", *options)
++	require.NoError(t, err)
++	return group
++}
++
++func TestWeakPCDeadDirectServersCostSecondsOnce(t *testing.T) {
++	opt := config.DefaultHiddifyOptions()
++	options, _ := builtDNS(t, opt)
++	built := dnsGroupOf(t, options, config.DNSMultiDirectTag)
++	synctest.Test(t, func(t *testing.T) {
++		servers := &timedServers{queries: map[string]int{}, delays: map[string]time.Duration{
++			built.Servers[2]: 20 * time.Millisecond,
++		}}
++		group := newBuiltGroup(t, built, servers)
++		took, err := askGroup(t, group)
++		require.NoError(t, err)
++		require.Equal(t, 3020*time.Millisecond, took, "1.5 s for each of the two dead ones")
++		// for 10 minutes they are asked after the others
++		time.Sleep(9 * time.Minute)
++		took, err = askGroup(t, group)
++		require.NoError(t, err)
++		require.Equal(t, 20*time.Millisecond, took)
++		require.Equal(t, 1, servers.queries[built.Servers[0]])
++		time.Sleep(2 * time.Minute)
++		_, err = askGroup(t, group)
++		require.NoError(t, err)
++		require.Equal(t, 2, servers.queries[built.Servers[0]], "asked first again")
++	})
++}
++
++func TestWeakPCSlowRemoteFallbackIsNotCutShort(t *testing.T) {
++	options, _ := builtDNS(t, config.DefaultHiddifyOptions())
++	built := dnsGroupOf(t, options, config.DNSMultiRemoteTag)
++	synctest.Test(t, func(t *testing.T) {
++		servers := &timedServers{queries: map[string]int{}, delays: map[string]time.Duration{
++			built.Servers[1]: 4 * time.Second,
++		}}
++		took, err := askGroup(t, newBuiltGroup(t, built, servers))
++		require.NoError(t, err, "the last server has all the time that is left")
++		require.Equal(t, 9*time.Second, took)
++	})
 +}
 diff --git a/v2/grpcguard/grpcguard.go b/v2/grpcguard/grpcguard.go
 new file mode 100644
@@ -3977,7 +4330,7 @@ index 1371fb3..cceaf3f 100644
  	return err
  }
 diff --git a/v2/hcore/diagnostics.go b/v2/hcore/diagnostics.go
-index 96e73d5..3a845f5 100644
+index 96e73d5..569b3b5 100644
 --- a/v2/hcore/diagnostics.go
 +++ b/v2/hcore/diagnostics.go
 @@ -13,6 +13,7 @@ import (
@@ -4090,6 +4443,15 @@ index 96e73d5..3a845f5 100644
  	}
  }
  
+@@ -190,6 +254,8 @@ func exportDiagnostics(workingPath, tempPath string, req *ExportDiagnosticsReque
+ 		copyLogTail(filepath.Join(workingPath, name), filepath.Join(staging, "logs", strings.ReplaceAll(name, "/", "-")))
+ 	}
+ 	copyLogTail(filepath.Join(workingPath, "data", "box.log"), filepath.Join(staging, "logs", "box.log"))
++	// PIXELLNET T-040: box.log is limited in size, the lines before the limit are in box.log.old
++	copyLogTail(filepath.Join(workingPath, "data", "box.log.old"), filepath.Join(staging, "logs", "box.log.old"))
+ 	if content, err := os.ReadFile(filepath.Join(workingPath, "data", "current-config.json")); err == nil {
+ 		if sanitized := config.SanitizeConfigJSON(content); sanitized != nil {
+ 			os.WriteFile(filepath.Join(staging, "config.json"), sanitized, 0o644)
 diff --git a/v2/hcore/grpc_server.go b/v2/hcore/grpc_server.go
 index bf34996..d7b5084 100644
 --- a/v2/hcore/grpc_server.go
@@ -5471,6 +5833,152 @@ index 6d5035ea8..f97c7525f 100644
  func (m *OutboundMonitoring) runStage(cycleID uint64, tags []string) []testOutcome {
  	resultCh := make(chan testOutcome, len(tags))
  
+diff --git a/hiddify-sing-box/dns/transport/group.go b/hiddify-sing-box/dns/transport/group.go
+index ecd335efd..9086aa517 100644
+--- a/hiddify-sing-box/dns/transport/group.go
++++ b/hiddify-sing-box/dns/transport/group.go
+@@ -190,12 +190,25 @@ func (c *groupCollector) classify(ctx context.Context, r groupResult, keepFirstE
+ 	if filtered {
+ 		c.transport.logger.DebugContext(ctx, "ignored response from ", r.tag)
+ 		return nil, groupFailed
+-	} else if c.fallback == nil {
++	}
++	// PIXELLNET T-040: in a sequential group a name without the asked record (NOERROR, nothing
++	// to filter) is the answer, except for A: most names have no AAAA and no HTTPS record, and
++	// each such query walked the whole group, up to the 10 s of the query on a server that does
++	// not answer. An empty or NXDOMAIN answer to A still asks the next server.
++	if c.transport.sequential != nil && response.Rcode == mDNS.RcodeSuccess && isNotAddressA(response) {
++		return response, groupAccepted
++	}
++	if c.fallback == nil {
+ 		c.fallback = response
+ 	}
+ 	return nil, groupFallback
+ }
+ 
++// isNotAddressA reports whether the response answers a question other than A. //H
++func isNotAddressA(response *mDNS.Msg) bool {
++	return len(response.Question) > 0 && response.Question[0].Qtype != mDNS.TypeA
++}
++
+ // hasAnswer reports whether a response answers its question: an A or AAAA
+ // query needs a record of an address type, any other query any record. //H
+ func hasAnswer(response *mDNS.Msg) bool {
+diff --git a/hiddify-sing-box/dns/transport/h_group_sequential.go b/hiddify-sing-box/dns/transport/h_group_sequential.go
+index c4fce524e..a360af435 100644
+--- a/hiddify-sing-box/dns/transport/h_group_sequential.go
++++ b/hiddify-sing-box/dns/transport/h_group_sequential.go
+@@ -79,13 +79,15 @@ func (s *groupSequential) record(tag string, outcome groupOutcome) {
+ 
+ // budget is how long the next server is waited for, with left servers still to ask: member_timeout
+ // when set, else the time left shared among them, at least the floor; never past the deadline.
++// PIXELLNET T-040: the last server has nothing behind it, so member_timeout does not cut it: it
++// gets all the time that is left.
+ func (s *groupSequential) budget(ctx context.Context, left int) time.Duration {
+ 	remaining := C.DNSTimeout
+ 	if deadline, loaded := ctx.Deadline(); loaded {
+ 		remaining = time.Until(deadline)
+ 	}
+ 	budget := s.memberTimeout
+-	if budget <= 0 {
++	if budget <= 0 || left <= 1 {
+ 		budget = max(remaining/time.Duration(max(left, 1)), defaultSequentialMemberFloor)
+ 	}
+ 	return min(budget, remaining)
+diff --git a/hiddify-sing-box/dns/transport/h_group_sequential_empty_test.go b/hiddify-sing-box/dns/transport/h_group_sequential_empty_test.go
+new file mode 100644
+index 000000000..e16669696
+--- /dev/null
++++ b/hiddify-sing-box/dns/transport/h_group_sequential_empty_test.go
+@@ -0,0 +1,59 @@
++package transport
++
++// PIXELLNET T-040: in a sequential group an empty answer to a question other than A is taken at once.
++
++import (
++	"context"
++	"testing"
++
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/option"
++
++	mDNS "github.com/miekg/dns"
++	"github.com/stretchr/testify/require"
++)
++
++func hNoData(rcode int) func(context.Context, *mDNS.Msg) (*mDNS.Msg, error) {
++	return func(_ context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
++		return new(mDNS.Msg).SetRcode(message, rcode), nil
++	}
++}
++
++func hAskType(t *testing.T, group *GroupTransport, qType uint16) (*mDNS.Msg, error) {
++	t.Helper()
++	return group.Exchange(context.Background(), new(mDNS.Msg).SetQuestion("example.com.", qType))
++}
++
++func TestH_GroupSequentialEmptyAnswer(t *testing.T) {
++	for _, test := range []struct {
++		name  string
++		qType uint16
++		rcode int
++		asked int32 // of the second server
++	}{
++		{"HTTPS", mDNS.TypeHTTPS, mDNS.RcodeSuccess, 0},
++		{"AAAA", mDNS.TypeAAAA, mDNS.RcodeSuccess, 0},
++		{"TXT", mDNS.TypeTXT, mDNS.RcodeSuccess, 0},
++		{"A", mDNS.TypeA, mDNS.RcodeSuccess, 1},
++		{"no such name", mDNS.TypeHTTPS, mDNS.RcodeNameError, 1},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			first, second := hMember("first", hNoData(test.rcode)), hMember("second", hNoData(test.rcode))
++			group := hNewGroup(t, option.GroupDNSServerOptions{Mode: C.DNSGroupModeSequential}, first, second)
++			response, err := hAskType(t, group, test.qType)
++			require.NoError(t, err)
++			require.Equal(t, test.rcode, response.Rcode)
++			require.Empty(t, response.Answer)
++			require.Equal(t, test.asked, second.calls.Load())
++		})
++	}
++}
++
++// A record the filter removed is still a failed server.
++func TestH_GroupSequentialFilteredIsNotAnAnswer(t *testing.T) {
++	first, second := hMember("first", hReply("2001:db8::1")), hMember("second", hReply("2001:db9::1"))
++	group := hNewGroup(t, option.GroupDNSServerOptions{Mode: C.DNSGroupModeSequential, IgnoreRanges: hPrefixes("2001:db8::/32")}, first, second)
++	response, err := hAskType(t, group, mDNS.TypeAAAA)
++	require.NoError(t, err)
++	require.Equal(t, []string{"2001:db9::1"}, hAnswerIPs(response))
++}
+diff --git a/hiddify-sing-box/dns/transport/h_group_sequential_last_test.go b/hiddify-sing-box/dns/transport/h_group_sequential_last_test.go
+new file mode 100644
+index 000000000..1bbffc0fd
+--- /dev/null
++++ b/hiddify-sing-box/dns/transport/h_group_sequential_last_test.go
+@@ -0,0 +1,23 @@
++package transport
++
++// PIXELLNET T-040: member_timeout does not cut the last server, which has nothing behind it.
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/json/badoption"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestH_GroupSequentialLastServerGetsTheRest(t *testing.T) {
++	sequential := newGroupSequential(option.GroupDNSServerOptions{Mode: C.DNSGroupModeSequential, MemberTimeout: badoption.Duration(time.Second)})
++	ctx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
++	defer cancel()
++	require.Equal(t, time.Second, sequential.budget(ctx, 2))
++	require.InDelta(t, 9*time.Second, sequential.budget(ctx, 1), float64(100*time.Millisecond))
++}
 diff --git a/hiddify-sing-box/experimental/libbox/h_monitor_close_test.go b/hiddify-sing-box/experimental/libbox/h_monitor_close_test.go
 new file mode 100644
 index 000000000..4f83d2e36
@@ -6211,6 +6719,430 @@ index e42ea17d0..fd858e7a1 100644
  }
  
  func (m *platformDefaultInterfaceMonitor) updateDNSServers() {
+diff --git a/hiddify-sing-box/log/h_file_log.go b/hiddify-sing-box/log/h_file_log.go
+new file mode 100644
+index 000000000..c33cfc2fd
+--- /dev/null
++++ b/hiddify-sing-box/log/h_file_log.go
+@@ -0,0 +1,216 @@
++package log
++
++// PIXELLNET T-040: the core's log file (box.log) has a size limit, and an error that repeats is
++// written a few times and then counted. The file grew to 111 MB on a PC whose network was gone.
++//
++// The limit: at fileLogMaxSize the file becomes <name>.old (the previous one is dropped) and a
++// new one is started, so both together stay near twice the limit and the lines before the limit
++// are not lost.
++//
++// The repeats: errors that differ only in numbers of two digits and more (ports, addresses,
++// durations), in UUIDs and in the query of a URL are one error. The first repeatFullLines of a
++// repeatWindow are written as they are; the rest are counted, and the count is written with the
++// first line of them when the window is over (at the next line of the log) or the file closes.
++// Other levels are written as before.
++
++import (
++	"context"
++	"io"
++	"os"
++	"regexp"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/sagernet/sing/service/filemanager"
++)
++
++const (
++	fileLogMaxSize  = 8 << 20
++	repeatWindow    = time.Minute
++	repeatFullLines = 3
++	repeatMaxKeys   = 256
++)
++
++var repeatVarying = regexp.MustCompile(`[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|\?[^"\s]*|[0-9]{2,}`)
++
++type repeatedLine struct {
++	since  time.Time
++	seen   int
++	sample string
++}
++
++type fileLog struct {
++	ctx     context.Context
++	path    string
++	maxSize int64
++	now     func() time.Time
++
++	access  sync.Mutex
++	file    *os.File
++	size    int64
++	closed  bool
++	repeats map[string]*repeatedLine
++	checked time.Time
++}
++
++func openFileLog(ctx context.Context, path string) (*fileLog, error) {
++	l := &fileLog{ctx: ctx, path: path, maxSize: fileLogMaxSize, now: time.Now, repeats: make(map[string]*repeatedLine)}
++	err := l.open()
++	if err != nil {
++		return nil, err
++	}
++	return l, nil
++}
++
++func (l *fileLog) open() error {
++	file, err := filemanager.OpenFile(l.ctx, l.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
++	if err != nil {
++		return err
++	}
++	l.file = file
++	l.size = 0
++	if info, statErr := file.Stat(); statErr == nil {
++		l.size = info.Size()
++	}
++	return nil
++}
++
++// Write appends a line as it is.
++func (l *fileLog) Write(line []byte) (int, error) {
++	l.access.Lock()
++	defer l.access.Unlock()
++	l.append(string(line))
++	return len(line), nil
++}
++
++// writeEntry appends the formatted line of an entry, unless it is one repeat too many.
++func (l *fileLog) writeEntry(level Level, tag string, message string, formatted string) {
++	l.access.Lock()
++	defer l.access.Unlock()
++	if l.closed {
++		return
++	}
++	now := l.now()
++	l.flushRepeats(now, false)
++	if level != LevelError {
++		l.append(formatted)
++		return
++	}
++	key := tag + ": " + repeatVarying.ReplaceAllString(message, "#")
++	entry := l.repeats[key]
++	if entry != nil && now.Sub(entry.since) >= repeatWindow {
++		l.writeCount(now, entry)
++		entry = nil
++	}
++	if entry == nil {
++		if len(l.repeats) >= repeatMaxKeys {
++			l.flushRepeats(now, true)
++		}
++		entry = &repeatedLine{since: now, sample: strings.TrimSuffix(formatted, "\n")}
++		l.repeats[key] = entry
++	}
++	entry.seen++
++	if entry.seen <= repeatFullLines {
++		l.append(formatted)
++	}
++}
++
++// flushRepeats writes the counts of the windows that are over (of all with every), at most once
++// a second.
++func (l *fileLog) flushRepeats(now time.Time, every bool) {
++	if !every && now.Sub(l.checked) < time.Second {
++		return
++	}
++	l.checked = now
++	for key, entry := range l.repeats {
++		if every || now.Sub(entry.since) >= repeatWindow {
++			l.writeCount(now, entry)
++			delete(l.repeats, key)
++		}
++	}
++}
++
++func (l *fileLog) writeCount(now time.Time, entry *repeatedLine) {
++	if entry.seen <= repeatFullLines {
++		return
++	}
++	l.append("REPEATED " + strconv.Itoa(entry.seen-repeatFullLines) + " more times in " +
++		now.Sub(entry.since).Round(time.Second).String() + ": " + entry.sample + "\n")
++}
++
++func (l *fileLog) append(line string) {
++	if l.closed {
++		return
++	}
++	if l.file != nil && l.size > 0 && l.size+int64(len(line)) > l.maxSize {
++		l.rotate()
++	}
++	if l.file == nil && l.open() != nil {
++		return
++	}
++	n, _ := l.file.WriteString(line)
++	l.size += int64(n)
++}
++
++// rotate moves the file aside to <name>.old. A file far over the limit (left by a version
++// without it) leaves only its tail there. Where the file cannot be renamed (Windows, while
++// someone holds it open) it is emptied, so the limit holds.
++func (l *fileLog) rotate() {
++	info, err := l.file.Stat()
++	if err != nil || !info.Mode().IsRegular() {
++		l.size = 0
++		return
++	}
++	name := l.file.Name()
++	l.file.Close()
++	l.file = nil
++	if info.Size() > 2*l.maxSize {
++		keepTail(name, name+".old", l.maxSize)
++		os.Truncate(name, 0)
++		return
++	}
++	if os.Rename(name, name+".old") != nil {
++		keepTail(name, name+".old", l.maxSize)
++		os.Truncate(name, 0)
++	}
++}
++
++func keepTail(from, to string, size int64) {
++	source, err := os.Open(from)
++	if err != nil {
++		return
++	}
++	defer source.Close()
++	info, err := source.Stat()
++	if err != nil {
++		return
++	}
++	if info.Size() > size {
++		if _, err = source.Seek(info.Size()-size, io.SeekStart); err != nil {
++			return
++		}
++	}
++	// into the file that is there, so it keeps its owner
++	target, err := os.OpenFile(to, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
++	if err != nil {
++		return
++	}
++	defer target.Close()
++	io.Copy(target, source)
++}
++
++func (l *fileLog) Close() error {
++	l.access.Lock()
++	defer l.access.Unlock()
++	if l.closed {
++		return nil
++	}
++	l.flushRepeats(l.now(), true)
++	l.closed = true
++	if l.file == nil {
++		return nil
++	}
++	return l.file.Close()
++}
+diff --git a/hiddify-sing-box/log/h_file_log_test.go b/hiddify-sing-box/log/h_file_log_test.go
+new file mode 100644
+index 000000000..8c50fc30e
+--- /dev/null
++++ b/hiddify-sing-box/log/h_file_log_test.go
+@@ -0,0 +1,153 @@
++package log
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++)
++
++type hClock struct{ at time.Time }
++
++func (c *hClock) now() time.Time       { return c.at }
++func (c *hClock) pass(d time.Duration) { c.at = c.at.Add(d) }
++
++func hFileLog(t *testing.T) (*fileLog, *hClock, string) {
++	t.Helper()
++	path := filepath.Join(t.TempDir(), "box.log")
++	l, err := openFileLog(context.Background(), path)
++	require.NoError(t, err)
++	clock := &hClock{at: time.Unix(1_800_000_000, 0)}
++	l.now = clock.now
++	t.Cleanup(func() { l.Close() })
++	return l, clock, path
++}
++
++func hRead(t *testing.T, path string) string {
++	t.Helper()
++	content, err := os.ReadFile(path)
++	require.NoError(t, err)
++	return string(content)
++}
++
++func hError(l *fileLog, message string) {
++	l.writeEntry(LevelError, "connection", message, "ERROR connection: "+message+"\n")
++}
++
++// The same error with another port, address, UUID and URL query is one error.
++func TestH_FileLogCountsRepeatedErrors(t *testing.T) {
++	l, clock, path := hFileLog(t)
++	for i := range 40 {
++		hError(l, `Get "https://pixell:8443/x/0a1b2c3d-1111-2222-3333-44445555666`+strconv.Itoa(i%10)+
++			`?x_padding=`+strings.Repeat("X", 1+i%7)+`": write tcp 192.168.0.5:`+strconv.Itoa(50000+i)+` aborted`)
++		clock.pass(100 * time.Millisecond)
++	}
++	require.Equal(t, repeatFullLines, strings.Count(hRead(t, path), "\n"), "the first lines only")
++
++	clock.pass(repeatWindow)
++	l.writeEntry(LevelWarn, "dns", "other", "WARN dns: other\n")
++	content := hRead(t, path)
++	require.Contains(t, content, "REPEATED 37 more times in 1m4s: ERROR connection: ")
++	require.True(t, strings.HasSuffix(content, "WARN dns: other\n"), "the count comes before the line that found the window over")
++}
++
++func TestH_FileLogKeepsDifferentErrorsAndLevels(t *testing.T) {
++	l, _, path := hFileLog(t)
++	for range 10 {
++		l.writeEntry(LevelWarn, "dns", "same warning", "WARN dns: same warning\n")
++	}
++	// channels whose names differ by one digit are different errors
++	for _, channel := range []string{"Vega 1", "Vega 2", "Lyra 1", "Lyra 2"} {
++		hError(l, "outbound/vless["+channel+"]: timeout")
++	}
++	require.Equal(t, 14, strings.Count(hRead(t, path), "\n"))
++}
++
++func TestH_FileLogWritesTheCountOnClose(t *testing.T) {
++	l, _, path := hFileLog(t)
++	for range 8 {
++		hError(l, "no network")
++	}
++	require.NoError(t, l.Close())
++	require.Contains(t, hRead(t, path), "REPEATED 5 more times")
++	before := hRead(t, path)
++	hError(l, "after close")
++	require.Equal(t, before, hRead(t, path))
++}
++
++func TestH_FileLogNewWindowWritesAgain(t *testing.T) {
++	l, clock, path := hFileLog(t)
++	for range 2 {
++		for range 5 {
++			hError(l, "no network")
++		}
++		clock.pass(repeatWindow)
++	}
++	content := hRead(t, path)
++	require.Equal(t, 2*repeatFullLines, strings.Count(content, "\nERROR ")+1)
++	require.Equal(t, 1, strings.Count(content, "REPEATED 2 more times"), "the first window; the second is still open")
++}
++
++// A different error each time: the file is limited, the lines before the limit are in .old.
++func TestH_FileLogIsLimited(t *testing.T) {
++	l, _, path := hFileLog(t)
++	l.maxSize = 1000
++	line := strings.Repeat("a", 99) + "\n"
++	for i := range 35 {
++		l.Write([]byte(strconv.Itoa(10+i) + line[2:]))
++	}
++	current, old := hRead(t, path), hRead(t, path+".old")
++	require.LessOrEqual(t, len(current), 1000)
++	require.LessOrEqual(t, len(old), 1000)
++	require.True(t, strings.HasPrefix(old, "30"), "the file before this one: %s", old[:2])
++	require.True(t, strings.HasPrefix(current, "40"), "the current file: %s", current[:2])
++	require.Contains(t, current, "\n44")
++}
++
++// A file left far over the limit by an earlier version leaves its tail only.
++func TestH_FileLogCutsAnOldHugeFile(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "box.log")
++	require.NoError(t, os.WriteFile(path, []byte(strings.Repeat("o", 5000)+"the last words\n"), 0o644))
++	l, err := openFileLog(context.Background(), path)
++	require.NoError(t, err)
++	defer l.Close()
++	l.maxSize = 1000
++	l.Write([]byte("new\n"))
++	require.Equal(t, "new\n", hRead(t, path))
++	old := hRead(t, path+".old")
++	require.Len(t, old, 1000)
++	require.True(t, strings.HasSuffix(old, "the last words\n"))
++}
++
++// Someone holds the file open (on Windows it cannot be renamed then): the limit holds anyway.
++func TestH_FileLogIsLimitedWhileTheFileIsHeld(t *testing.T) {
++	l, _, path := hFileLog(t)
++	l.maxSize = 1000
++	held, err := os.Open(path)
++	require.NoError(t, err)
++	defer held.Close()
++	for range 35 {
++		l.Write([]byte(strings.Repeat("a", 99) + "\n"))
++	}
++	require.LessOrEqual(t, len(hRead(t, path)), 1000)
++	require.NotEmpty(t, hRead(t, path+".old"))
++}
++
++// Through the factory, as box starts it.
++func TestH_FileLogIsWhatTheFactoryWritesTo(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "box.log")
++	factory := NewDefaultFactory(context.Background(), Formatter{DisableColors: true, DisableTimestamp: true}, nil, path, nil, false)
++	require.NoError(t, factory.Start())
++	for range 50 {
++		factory.Logger().Error("no network")
++	}
++	require.NoError(t, factory.Close())
++	content := hRead(t, path)
++	require.Equal(t, repeatFullLines+1, strings.Count(content, "\n"), content)
++	require.Contains(t, content, "REPEATED 47 more times")
++}
+diff --git a/hiddify-sing-box/log/observable.go b/hiddify-sing-box/log/observable.go
+index ab50e56be..070094905 100644
+--- a/hiddify-sing-box/log/observable.go
++++ b/hiddify-sing-box/log/observable.go
+@@ -11,7 +11,6 @@ import (
+ 	"github.com/sagernet/sing/common"
+ 	F "github.com/sagernet/sing/common/format"
+ 	"github.com/sagernet/sing/common/observable"
+-	"github.com/sagernet/sing/service/filemanager"
+ )
+ 
+ var _ ObservableFactory = (*defaultFactory)(nil)
+@@ -21,7 +20,7 @@ type defaultFactory struct {
+ 	formatter         Formatter
+ 	platformFormatter Formatter
+ 	writer            io.Writer
+-	file              *os.File
++	file              *fileLog // PIXELLNET T-040
+ 	filePath          string
+ 	platformWriters   atomic.Pointer[[]PlatformWriter]
+ 	needConsole       bool
+@@ -76,7 +75,7 @@ func NewDefaultFactory(
+ func (f *defaultFactory) Start() error {
+ 	var err error
+ 	if f.filePath != "" {
+-		logFile, openErr := filemanager.OpenFile(f.ctx, f.filePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
++		logFile, openErr := openFileLog(f.ctx, f.filePath)
+ 		if openErr != nil {
+ 			err = openErr
+ 		} else {
+@@ -152,7 +151,11 @@ func (f *defaultFactory) output(ctx context.Context, level Level, tag string, me
+ 		if level == LevelPanic {
+ 			panic(formatted)
+ 		}
+-		f.writer.Write([]byte(formatted))
++		if file, isFile := f.writer.(*fileLog); isFile { // PIXELLNET T-040
++			file.writeEntry(level, tag, message, formatted)
++		} else {
++			f.writer.Write([]byte(formatted))
++		}
+ 		if level == LevelFatal {
+ 			os.Exit(1)
+ 		}
 diff --git a/hiddify-sing-box/option/balancer.go b/hiddify-sing-box/option/balancer.go
 index fc79821dd..56841c3e2 100644
 --- a/hiddify-sing-box/option/balancer.go
