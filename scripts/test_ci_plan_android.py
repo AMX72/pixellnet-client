@@ -463,7 +463,7 @@ class CoreFlagsAndPprofWorkflowTests(unittest.TestCase):
             self.assertIn("diff --git a/%s b/%s\n" % (path, path), patch, path)
 
     def test_both_core_builds_gate_the_weak_pc_changes(self):
-        # T-040 (27.12): слабый ПК — DNS, частные адреса напрямую, предел box.log: ворота идут до сборки ядра
+        # T-040 (27.12): слабый ПК — DNS и предел box.log: ворота идут до сборки ядра
         windows = self._read(".github", "workflows", "build-windows.yml")
         for name, wf, build in (("android", self.wf, "make android TAGS="), ("windows", windows, "make windows-amd64")):
             gate = wf.index("Core weak PC (T-040) - gate")
@@ -471,12 +471,14 @@ class CoreFlagsAndPprofWorkflowTests(unittest.TestCase):
             self.assertLess(gate, wf.index(build), name)
             step = wf[gate:wf.index(build)]
             self.assertIn("set -e", step, name)
-            for run in ("-run 'TestWeakPC|TestDNSCache'", "-run 'TestH_FileLog'", "-run 'TestH_GroupSequentialLastServer|TestH_GroupSequentialBounds|TestH_GroupSequentialShares'"):
+            for run in ("-run 'TestWeakPC|TestDNSCache'", "-run 'TestH_FileLog'", "-run 'TestH_GroupSequentialLastServer|TestH_GroupSequentialBounds|TestH_GroupSequentialShares|TestH_GroupSequentialEmptyAnswer|TestH_GroupSequentialFiltered'"):
                 self.assertIn(run, step, name)
         patch = self._read("hiddify-core-pixellnet.patch")
         for path in (
             "v2/config/pixellnettest/weak_pc_test.go",
             "v2/hcore/diagnostics.go",
+            "hiddify-sing-box/dns/transport/group.go",
+            "hiddify-sing-box/dns/transport/h_group_sequential_empty_test.go",
             "hiddify-sing-box/dns/transport/h_group_sequential.go",
             "hiddify-sing-box/dns/transport/h_group_sequential_last_test.go",
             "hiddify-sing-box/log/h_file_log.go",

@@ -33,7 +33,7 @@ index a41ae8e..ce80709 100644
  	hcore.Pause()
  }
 diff --git a/v2/config/builder.go b/v2/config/builder.go
-index 0c76f1e..c0982e2 100644
+index 0c76f1e..d7926e3 100644
 --- a/v2/config/builder.go
 +++ b/v2/config/builder.go
 @@ -50,7 +50,7 @@ const (
@@ -192,7 +192,7 @@ index 0c76f1e..c0982e2 100644
  		}
  	}
  }
-@@ -762,30 +762,35 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
+@@ -762,6 +762,11 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
  	// 	},
  	// },	}
  
@@ -204,47 +204,6 @@ index 0c76f1e..c0982e2 100644
  	appRules := buildAppRouteRules(hopt)
  	useAppRules := hopt.RouteRule != nil && hopt.RouteRule.RouteRule != nil
  	if useAppRules {
- 		routeRules = append(routeRules, appRules.routeRules...)
- 	}
--	if !useAppRules && hopt.BypassLAN {
--		routeRules = append(
--			routeRules,
--			option.Rule{
--				Type: C.RuleTypeDefault,
--				DefaultOptions: option.DefaultRule{
--					RawDefaultRule: option.RawDefaultRule{
--						IPIsPrivate: true,
--					},
--					RuleAction: option.RuleAction{
--						Action: C.RuleActionTypeRoute,
--						RouteOptions: option.RouteActionOptions{
--							Outbound: OutboundDirectTag,
--						},
--					},
-+	// PIXELLNET T-040: private addresses go direct, always (it was only with bypass-lan, which
-+	// the app never sends). The person's own subnet never enters the TUN, but the others did (a
-+	// provider's 10.x, another VLAN) and were sent to the exit, where they do not exist. The rule
-+	// stays behind hijack-dns (the TUN's DNS address is private too), behind the PIXELLNET range
-+	// above (10.10.34.0/24 goes to the proxy) and behind the person's own rules.
-+	routeRules = append(routeRules, option.Rule{
-+		Type: C.RuleTypeDefault,
-+		DefaultOptions: option.DefaultRule{
-+			RawDefaultRule: option.RawDefaultRule{
-+				IPIsPrivate: true,
-+			},
-+			RuleAction: option.RuleAction{
-+				Action: C.RuleActionTypeRoute,
-+				RouteOptions: option.RouteActionOptions{
-+					Outbound: OutboundDirectTag,
- 				},
- 			},
--		)
--	}
-+		},
-+	})
- 
- 	// for _, rule := range opt.Rules {
- 	// 	routeRule := rule.MakeRule()
 @@ -984,6 +989,14 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
  		})
  	}
@@ -731,10 +690,10 @@ index f765752..21ec93d 100644
  
 diff --git a/v2/config/pixellnet.go b/v2/config/pixellnet.go
 new file mode 100644
-index 0000000..ab14ecf
+index 0000000..f4933c6
 --- /dev/null
 +++ b/v2/config/pixellnet.go
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,294 @@
 +package config
 +
 +// PIXELLNET (v0.1.103): fewer new connections from one user to the entry server.
@@ -777,11 +736,14 @@ index 0000000..ab14ecf
 +	// how long one direct server is waited for, and how long a failed one is asked after the rest
 +	pixellnetDirectMemberTimeout = 1500 * time.Millisecond
 +	pixellnetDirectErrorTTL      = 10 * time.Minute
-+	// how long the first remote DoH server is waited for before the second is asked
-+	pixellnetRemoteMemberTimeout = 2500 * time.Millisecond
++	// how long the first remote DoH server is waited for before the second is asked. Not less:
++	// a DoH request that runs out of time makes its transport drop the connection with every
++	// other query on it (dns/transport/https.go), a new connection to the entry on a TCP channel
++	pixellnetRemoteMemberTimeout = 5 * time.Second
 +	// how long after its 10 minutes (DEFAULT_DNS_TTL, T-022) a cached answer is still served
-+	// once while it is asked again: a browsing session and a lunch break, not the next day
-+	pixellnetDNSStaleWindow = 6 * time.Hour
++	// while it is asked again. While asking fails, every query gets the old address, so the
++	// window is short
++	pixellnetDNSStaleWindow = time.Hour
 +)
 +
 +// pixellnetDirectAddresses are the members of the direct DNS group for the default choice, in
@@ -1008,8 +970,8 @@ index 0000000..ab14ecf
 +// hiddify-sing-box dns/transport/group.go), so two members cost at most two queries, both on
 +// kept-alive connections, where the six plain members cost six new connections.
 +//
-+// PIXELLNET T-040: the first server is waited for 2.5 s instead of half of the query's 10 s; the
-+// last one still gets all the time that is left (dns/transport/h_group_sequential.go). Not behind
++// PIXELLNET T-040: the first server is waited for 5 s, half of the query's 10 s as before; the
++// last one gets all the time that is left (dns/transport/h_group_sequential.go). Not behind
 +// extra security (throughHop): every query makes two hops there, and the group has four members.
 +func pixellnetRemoteGroup(primary, fallback option.DNSServerOptions, throughHop bool) *option.DNSServerOptions {
 +	options := &option.GroupDNSServerOptions{
@@ -1513,7 +1475,7 @@ index 0000000..475f10a
 +}
 diff --git a/v2/config/pixellnettest/dns_cache_test.go b/v2/config/pixellnettest/dns_cache_test.go
 new file mode 100644
-index 0000000..f521144
+index 0000000..eb9252c
 --- /dev/null
 +++ b/v2/config/pixellnettest/dns_cache_test.go
 @@ -0,0 +1,216 @@
@@ -1525,7 +1487,7 @@ index 0000000..f521144
 +// user reconnected (errors-log 2026-11-27, rosbotanic.ru).
 +//
 +// PIXELLNET T-040 (owner's "yes" of 27.12.2026): after its 10 minutes an answer is not dropped:
-+// for 6 hours it is served once more at once, with a TTL of 1 s, while the name is asked again
++// for an hour it is served at once, with a TTL of 1 s, while the name is asked again
 +// behind it (dns.optimistic). A site that moved gives one old answer, not an old answer until a
 +// reconnect, which is what T-022 was about: the lifetime of an answer is still 10 minutes.
 +//
@@ -2427,19 +2389,18 @@ index 0000000..6603d62
 +}
 diff --git a/v2/config/pixellnettest/weak_pc_test.go b/v2/config/pixellnettest/weak_pc_test.go
 new file mode 100644
-index 0000000..586cc0c
+index 0000000..e4c0665
 --- /dev/null
 +++ b/v2/config/pixellnettest/weak_pc_test.go
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,211 @@
 +package pixellnettest
 +
 +// PIXELLNET T-040: a weak PC (2 cores, Wi-Fi 2.4 GHz). The direct DNS asks a Russian resolver
-+// first and waits 1.5 s for a server, the remote DNS 2.5 s, and private addresses go direct.
++// first and waits 1.5 s for a server, the remote DNS 5 s.
 +
 +import (
 +	"context"
 +	"net/netip"
-+	"strings"
 +	"sync"
 +	"testing"
 +	"testing/synctest"
@@ -2453,8 +2414,6 @@ index 0000000..586cc0c
 +	"github.com/sagernet/sing-box/dns/transport"
 +	"github.com/sagernet/sing-box/log"
 +	"github.com/sagernet/sing-box/option"
-+	"github.com/sagernet/sing-box/route/rule"
-+	M "github.com/sagernet/sing/common/metadata"
 +	"github.com/sagernet/sing/service"
 +	"github.com/stretchr/testify/require"
 +)
@@ -2525,12 +2484,12 @@ index 0000000..586cc0c
 +	require.Equal(t, 1500*time.Millisecond, time.Duration(group.MemberTimeout))
 +}
 +
-+func TestWeakPCRemoteDNSWaitsTwoAndAHalfSeconds(t *testing.T) {
++func TestWeakPCRemoteDNSWaitsFiveSeconds(t *testing.T) {
 +	options, _ := builtDNS(t, config.DefaultHiddifyOptions())
 +	group := dnsGroupOf(t, options, config.DNSMultiRemoteTag)
 +	require.Equal(t, "https 8.8.8.8", membersOf(t, options, group)[0])
 +	require.Len(t, group.Servers, 2)
-+	require.Equal(t, 2500*time.Millisecond, time.Duration(group.MemberTimeout))
++	require.Equal(t, 5*time.Second, time.Duration(group.MemberTimeout))
 +}
 +
 +func TestWeakPCRemoteDNSBehindExtraSecurityKeepsTheWholeTime(t *testing.T) {
@@ -2543,11 +2502,11 @@ index 0000000..586cc0c
 +	require.Zero(t, group.MemberTimeout)
 +}
 +
-+func TestWeakPCExpiredDNSAnswersAreServedForSixHours(t *testing.T) {
++func TestWeakPCExpiredDNSAnswersAreServedForAnHour(t *testing.T) {
 +	options, _ := builtDNS(t, config.DefaultHiddifyOptions())
 +	require.NotNil(t, options.Optimistic)
 +	require.True(t, options.Optimistic.Enabled)
-+	require.Equal(t, 6*time.Hour, time.Duration(options.Optimistic.Timeout))
++	require.Equal(t, time.Hour, time.Duration(options.Optimistic.Timeout))
 +}
 +
 +// timedServers stands for the members of a group: each answers after its delay, or never.
@@ -2642,42 +2601,8 @@ index 0000000..586cc0c
 +		}}
 +		took, err := askGroup(t, newBuiltGroup(t, built, servers))
 +		require.NoError(t, err, "the last server has all the time that is left")
-+		require.Equal(t, 6500*time.Millisecond, took)
++		require.Equal(t, 9*time.Second, took)
 +	})
-+}
-+
-+func TestWeakPCPrivateAddressesGoDirectAfterTheDNSHijack(t *testing.T) {
-+	ctx, route, _ := builtRoute(t, optionsWith("ru", nil))
-+	hijack, dnsRange, private := -1, -1, -1
-+	for i, item := range route.Rules {
-+		switch {
-+		case actionAt(route.Rules, i) == C.RuleActionTypeHijackDNS:
-+			hijack = i
-+		case strings.Contains(jsonOf(t, ctx, item), "10.10.34.0/24"):
-+			dnsRange = i
-+		case item.DefaultOptions.IPIsPrivate && item.DefaultOptions.IPVersion == 0:
-+			require.Equal(t, -1, private, "one rule")
-+			private = i
-+		}
-+	}
-+	require.GreaterOrEqual(t, hijack, 0)
-+	require.Greater(t, dnsRange, hijack)
-+	require.Greater(t, private, dnsRange, "the DNS of the TUN and 10.10.34.0/24 are private addresses too")
-+	got := route.Rules[private].DefaultOptions
-+	require.Equal(t, C.RuleActionTypeRoute, got.Action)
-+	require.Equal(t, config.OutboundDirectTag, got.RouteOptions.Outbound)
-+
-+	compiled, err := rule.NewRule(ctx, log.NewNOPFactory().Logger(), route.Rules[private], false)
-+	require.NoError(t, err)
-+	match := func(address string) bool {
-+		return compiled.Match(&adapter.InboundContext{Destination: M.ParseSocksaddrHostPort(address, 80)})
-+	}
-+	for _, address := range []string{"10.1.2.3", "192.168.77.10", "172.16.5.5", "169.254.1.1"} {
-+		require.True(t, match(address), address)
-+	}
-+	for _, address := range []string{"8.8.8.8", "178.236.254.45", "example.com"} {
-+		require.False(t, match(address), address)
-+	}
 +}
 diff --git a/v2/grpcguard/grpcguard.go b/v2/grpcguard/grpcguard.go
 new file mode 100644
@@ -5908,6 +5833,37 @@ index 6d5035ea8..f97c7525f 100644
  func (m *OutboundMonitoring) runStage(cycleID uint64, tags []string) []testOutcome {
  	resultCh := make(chan testOutcome, len(tags))
  
+diff --git a/hiddify-sing-box/dns/transport/group.go b/hiddify-sing-box/dns/transport/group.go
+index ecd335efd..9086aa517 100644
+--- a/hiddify-sing-box/dns/transport/group.go
++++ b/hiddify-sing-box/dns/transport/group.go
+@@ -190,12 +190,25 @@ func (c *groupCollector) classify(ctx context.Context, r groupResult, keepFirstE
+ 	if filtered {
+ 		c.transport.logger.DebugContext(ctx, "ignored response from ", r.tag)
+ 		return nil, groupFailed
+-	} else if c.fallback == nil {
++	}
++	// PIXELLNET T-040: in a sequential group a name without the asked record (NOERROR, nothing
++	// to filter) is the answer, except for A: most names have no AAAA and no HTTPS record, and
++	// each such query walked the whole group, up to the 10 s of the query on a server that does
++	// not answer. An empty or NXDOMAIN answer to A still asks the next server.
++	if c.transport.sequential != nil && response.Rcode == mDNS.RcodeSuccess && isNotAddressA(response) {
++		return response, groupAccepted
++	}
++	if c.fallback == nil {
+ 		c.fallback = response
+ 	}
+ 	return nil, groupFallback
+ }
+ 
++// isNotAddressA reports whether the response answers a question other than A. //H
++func isNotAddressA(response *mDNS.Msg) bool {
++	return len(response.Question) > 0 && response.Question[0].Qtype != mDNS.TypeA
++}
++
+ // hasAnswer reports whether a response answers its question: an A or AAAA
+ // query needs a record of an address type, any other query any record. //H
+ func hasAnswer(response *mDNS.Msg) bool {
 diff --git a/hiddify-sing-box/dns/transport/h_group_sequential.go b/hiddify-sing-box/dns/transport/h_group_sequential.go
 index c4fce524e..a360af435 100644
 --- a/hiddify-sing-box/dns/transport/h_group_sequential.go
@@ -5929,6 +5885,71 @@ index c4fce524e..a360af435 100644
  		budget = max(remaining/time.Duration(max(left, 1)), defaultSequentialMemberFloor)
  	}
  	return min(budget, remaining)
+diff --git a/hiddify-sing-box/dns/transport/h_group_sequential_empty_test.go b/hiddify-sing-box/dns/transport/h_group_sequential_empty_test.go
+new file mode 100644
+index 000000000..e16669696
+--- /dev/null
++++ b/hiddify-sing-box/dns/transport/h_group_sequential_empty_test.go
+@@ -0,0 +1,59 @@
++package transport
++
++// PIXELLNET T-040: in a sequential group an empty answer to a question other than A is taken at once.
++
++import (
++	"context"
++	"testing"
++
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/option"
++
++	mDNS "github.com/miekg/dns"
++	"github.com/stretchr/testify/require"
++)
++
++func hNoData(rcode int) func(context.Context, *mDNS.Msg) (*mDNS.Msg, error) {
++	return func(_ context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
++		return new(mDNS.Msg).SetRcode(message, rcode), nil
++	}
++}
++
++func hAskType(t *testing.T, group *GroupTransport, qType uint16) (*mDNS.Msg, error) {
++	t.Helper()
++	return group.Exchange(context.Background(), new(mDNS.Msg).SetQuestion("example.com.", qType))
++}
++
++func TestH_GroupSequentialEmptyAnswer(t *testing.T) {
++	for _, test := range []struct {
++		name  string
++		qType uint16
++		rcode int
++		asked int32 // of the second server
++	}{
++		{"HTTPS", mDNS.TypeHTTPS, mDNS.RcodeSuccess, 0},
++		{"AAAA", mDNS.TypeAAAA, mDNS.RcodeSuccess, 0},
++		{"TXT", mDNS.TypeTXT, mDNS.RcodeSuccess, 0},
++		{"A", mDNS.TypeA, mDNS.RcodeSuccess, 1},
++		{"no such name", mDNS.TypeHTTPS, mDNS.RcodeNameError, 1},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			first, second := hMember("first", hNoData(test.rcode)), hMember("second", hNoData(test.rcode))
++			group := hNewGroup(t, option.GroupDNSServerOptions{Mode: C.DNSGroupModeSequential}, first, second)
++			response, err := hAskType(t, group, test.qType)
++			require.NoError(t, err)
++			require.Equal(t, test.rcode, response.Rcode)
++			require.Empty(t, response.Answer)
++			require.Equal(t, test.asked, second.calls.Load())
++		})
++	}
++}
++
++// A record the filter removed is still a failed server.
++func TestH_GroupSequentialFilteredIsNotAnAnswer(t *testing.T) {
++	first, second := hMember("first", hReply("2001:db8::1")), hMember("second", hReply("2001:db9::1"))
++	group := hNewGroup(t, option.GroupDNSServerOptions{Mode: C.DNSGroupModeSequential, IgnoreRanges: hPrefixes("2001:db8::/32")}, first, second)
++	response, err := hAskType(t, group, mDNS.TypeAAAA)
++	require.NoError(t, err)
++	require.Equal(t, []string{"2001:db9::1"}, hAnswerIPs(response))
++}
 diff --git a/hiddify-sing-box/dns/transport/h_group_sequential_last_test.go b/hiddify-sing-box/dns/transport/h_group_sequential_last_test.go
 new file mode 100644
 index 000000000..1bbffc0fd
