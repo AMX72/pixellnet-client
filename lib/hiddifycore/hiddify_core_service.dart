@@ -835,7 +835,8 @@ class HiddifyCoreService with InfraLogger {
         return cc
           .coreInfoListener(Empty(), options: grpcOptions)
           .doOnCancel(() {
-            loggy.error("status", "Canceld");
+            // T-040: отмена всегда наша (переподписка на возврат фокуса, остановка потоков) — это не ошибка
+            loggy.debug("status", "subscription cancelled");
             if (currentState == const CoreStatus.started()) currentState = const CoreStatus.stopped();
           })
           .doOnData((event) {

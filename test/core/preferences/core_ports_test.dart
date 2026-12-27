@@ -259,7 +259,7 @@ void main() {
 
     test('ПК не меняем: ядро Windows по-прежнему на 17078 и набор портов не знает', () {
       final desktop = _src('lib/hiddifycore/core_interface/core_interface_desktop.dart');
-      expect(desktop, contains('final port = 17078;'));
+      expect(desktop, contains('this.port = 17078,'));
       expect(desktop, isNot(contains('CorePorts')));
     });
 
