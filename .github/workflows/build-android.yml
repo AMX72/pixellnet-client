@@ -368,7 +368,7 @@ jobs:
           go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestH_GroupSequentialLastServer|TestH_GroupSequentialBounds|TestH_GroupSequentialShares|TestH_GroupSequentialEmptyAnswer|TestH_GroupSequentialFiltered' github.com/sagernet/sing-box/dns/transport
 
       # T-040 (27.12): XHTTP over HTTP/1.1 kept its upload connections in a sync.Pool and never closed them (452 open
-      # to the entry server on one PC). Now a list of at most 4, closed after 90 s of idleness; idle h2 ones too.
+      # to the entry server on one PC). Now a bounded list of idle ones, closed after 90 s; idle h2 ones too.
       - name: Core XHTTP connections (T-040) - gate
         working-directory: hiddify-core
         run: |
