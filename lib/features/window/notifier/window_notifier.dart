@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:hiddify/core/preferences/general_preferences.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
 import 'package:hiddify/features/connection/windows_dns_guard.dart';
+import 'package:hiddify/features/window/notifier/window_hidden_notifier.dart';
 import 'package:hiddify/utils/utils.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 import 'package:screen_retriever/screen_retriever.dart';
@@ -100,6 +101,7 @@ class WindowNotifier extends _$WindowNotifier with AppLogger {
 
   Future<void> show({bool focus = true}) async {
     await windowManager.show();
+    ref.read(windowHiddenProvider.notifier).shown();
     if (focus) await windowManager.focus();
     if (Platform.isMacOS) {
       await windowManager.setSkipTaskbar(false);
