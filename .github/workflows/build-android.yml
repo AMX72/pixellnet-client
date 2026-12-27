@@ -194,6 +194,11 @@ jobs:
       - name: New app tests (key import screens, start order, trial link, updater section, user agent, app name, diagnostics) - gate
         run: flutter test test/features/migration_ui test/features/trial test/features/updater test/core/user_agent_test.dart test/core/brand test/features/background_guard test/features/per_app_proxy test/features/diagnostics
 
+      # T-040 (слабые ПК): поток статистики в свёрнутом окне и порядок запуска. Канал к ядру и уборка DNS - в test/hiddifycore и
+      # test/features/connection ниже.
+      - name: Desktop window tests (hidden window, start order) - gate
+        run: flutter test test/features/stats test/features/window
+
       # T-027, шаг 4, R-6 (ревью безопасности): загрузчик подписок не следует перенаправлению с нашего адреса на чужой.
       # Общий клиент (правила, каждый переход, настоящие сокеты), загрузчик подписок, обновлятор вне общего клиента.
       - name: Redirect tests (own hosts only, other requests as before) - gate
