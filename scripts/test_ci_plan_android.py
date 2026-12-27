@@ -448,6 +448,19 @@ class CoreFlagsAndPprofWorkflowTests(unittest.TestCase):
             "v2/hcore/connectivity.go",
         ):
             self.assertIn("diff --git a/%s b/%s\n" % (path, path), patch, path)
+    def test_both_core_builds_gate_the_ipv6_only_host(self):
+        # T-039 (27.12): настройки, собранные без сети, не считают компьютер «только IPv6»
+        windows = self._read(".github", "workflows", "build-windows.yml")
+        for name, wf, build in (("android", self.wf, "make android TAGS="), ("windows", windows, "make windows-amd64")):
+            gate = wf.index("Core IPv6-only host (T-039) - gate")
+            self.assertLess(wf.index("git apply ../hiddify-core-pixellnet.patch"), gate, name)
+            self.assertLess(gate, wf.index(build), name)
+            step = wf[gate:wf.index(build)]
+            self.assertIn("set -e", step, name)
+            self.assertIn("./v2/config/hostip/", step, name)
+        patch = self._read("hiddify-core-pixellnet.patch")
+        for path in ("v2/config/hostip/hostip.go", "v2/config/hostip/hostip_test.go", "v2/config/ipv6_only.go"):
+            self.assertIn("diff --git a/%s b/%s\n" % (path, path), patch, path)
 
 class EntrypointTests(unittest.TestCase):
     def test_every_flutter_build_uses_main_prod(self):

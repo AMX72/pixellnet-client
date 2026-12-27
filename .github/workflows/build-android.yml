@@ -331,6 +331,18 @@ jobs:
           grep -qF 'if !atStart {' hiddify-sing-box/route/network.go
           go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestH_Rounds' github.com/sagernet/sing-box/common/monitoring github.com/sagernet/sing-box/route github.com/sagernet/sing-box/experimental/libbox ./v2/grpcguard/hcoretest/
 
+      # T-039 (27.12): a config built with no network at all is not taken for an IPv6-only host (it was: no domain resolved
+      # when the network came back, until a reconnect). IPv6-only = no IPv4 AND a global IPv6 outside a TUN.
+      - name: Core IPv6-only host (T-039) - gate
+        working-directory: hiddify-core
+        run: |
+          set -e
+          # the config builder and the test hosts' DNS rule ask the new question
+          grep -qF 'ipv6Only := hostIsIPv6Only()' v2/config/builder.go
+          grep -qF '&& !hostIsIPv6Only() {' v2/config/pixellnet.go
+          grep -qF 'return hostip.IPv6Only(hostip.List)' v2/config/ipv6_only.go
+          go test -count=1 -run 'TestH_' ./v2/config/hostip/
+
       - name: Build hiddify-core Android AAR (from source with PIXELLNET patches)
         working-directory: hiddify-core
         run: |
