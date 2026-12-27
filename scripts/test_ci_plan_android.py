@@ -427,6 +427,27 @@ class CoreFlagsAndPprofWorkflowTests(unittest.TestCase):
         self.assertIn("-\t_, _, errno := unix.Syscall6(unix.SYS_PPOLL,", patch)
         self.assertIn("+func RuntimeStats() string {\n", patch)
 
+    def test_both_core_builds_gate_the_channel_check_rounds(self):
+        # T-039 (25.12): одна смена сети — один круг проверок каналов (P1, P2, P3, P8): ворота идут до сборки ядра
+        windows = self._read(".github", "workflows", "build-windows.yml")
+        for name, wf, build in (("android", self.wf, "make android TAGS="), ("windows", windows, "make windows-amd64")):
+            gate = wf.index("Core channel-check rounds (T-039) - gate")
+            self.assertLess(wf.index("git apply ../hiddify-core-pixellnet.patch"), gate, name)
+            self.assertLess(gate, wf.index(build), name)
+            step = wf[gate:wf.index(build)]
+            self.assertIn("set -e", step, name)
+            self.assertIn("-run 'TestH_Rounds'", step, name)
+        patch = self._read("hiddify-core-pixellnet.patch")
+        for path in (
+            "hiddify-sing-box/adapter/h_interface_flags.go",
+            "hiddify-sing-box/common/monitoring/h_rounds_test.go",
+            "hiddify-sing-box/experimental/libbox/h_monitor_dns_only_test.go",
+            "hiddify-sing-box/route/h_rounds_test.go",
+            "v2/grpcguard/hcoretest/network_paused_test.go",
+            "v2/hcore/network_down.go",
+            "v2/hcore/connectivity.go",
+        ):
+            self.assertIn("diff --git a/%s b/%s\n" % (path, path), patch, path)
 
 class EntrypointTests(unittest.TestCase):
     def test_every_flutter_build_uses_main_prod(self):

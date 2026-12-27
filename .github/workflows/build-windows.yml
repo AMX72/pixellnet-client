@@ -102,6 +102,24 @@ jobs:
           go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" ./v2/hcore/runtimestats/
           go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestRuntimeStats' ./v2/grpcguard/hcoretest/
 
+      # T-039 (25.12): fewer connections to the entry server at a change of network. One change of network is one round of
+      # tests of every channel: a change of the DNS servers alone is none (P1), with no network there is none (P2, and the core
+      # says "no network" by itself), reports 5 s apart are one (P3), the start and its interface are one (P8).
+      - name: Core channel-check rounds (T-039) - gate
+        working-directory: hiddify-core
+        run: |
+          set -e
+          TAGS="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_grpc,with_awg,tfogo_checklinkname0,with_conntrack"
+          # each change itself is in the tree
+          grep -qF 'callback(newInterface, flags)' hiddify-sing-box/experimental/libbox/monitor.go
+          grep -qF 'flags&adapter.InterfaceUpdateFlagDNSOnly != 0' hiddify-sing-box/route/network.go
+          grep -qF 'if m.pause != nil && m.pause.IsNetworkPaused() {' hiddify-sing-box/common/monitoring/outbound_monitoring.go
+          grep -qF 'if h.networkPaused() {' v2/hcore/connectivity.go
+          grep -qF 'var networkRetestDelay = 5 * time.Second' hiddify-sing-box/common/monitoring/outbound_monitoring.go
+          grep -qF 'if !m.networkDown() {' hiddify-sing-box/common/monitoring/outbound_monitoring.go
+          grep -qF 'if !atStart {' hiddify-sing-box/route/network.go
+          go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestH_Rounds' github.com/sagernet/sing-box/common/monitoring github.com/sagernet/sing-box/route github.com/sagernet/sing-box/experimental/libbox ./v2/grpcguard/hcoretest/
+
       - name: Build hiddify-core.dll + HiddifyCli.exe
         working-directory: hiddify-core
         run: |
