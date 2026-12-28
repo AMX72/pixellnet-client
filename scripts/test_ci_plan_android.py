@@ -502,6 +502,22 @@ class CoreFlagsAndPprofWorkflowTests(unittest.TestCase):
             path = "hiddify-sing-box/transport/v2rayxhttp/" + path
             self.assertIn("diff --git a/%s b/%s\n" % (path, path), patch, path)
 
+    def test_both_core_builds_gate_the_auto_select_order(self):
+        # T-040 (28.12): XHTTP по h2/h3 — впереди WS и Reality, по http/1.1 — позади: тесты порядка до сборки ядра
+        windows = self._read(".github", "workflows", "build-windows.yml")
+        for name, wf, build in (("android", self.wf, "make android TAGS="), ("windows", windows, "make windows-amd64")):
+            gate = wf.index("Core auto-select order (T-040) - gate")
+            self.assertLess(wf.index("git apply ../hiddify-core-pixellnet.patch"), gate, name)
+            self.assertLess(gate, wf.index(build), name)
+            step = wf[gate:wf.index(build)]
+            self.assertIn("set -e", step, name)
+            self.assertIn("TestAutoSelectOrder", step, name)
+        patch = self._read("hiddify-core-pixellnet.patch")
+        for path in ("v2/config/pixellnettest/auto_order_test.go",
+                     "hiddify-sing-box/transport/v2rayxhttp/h_http_version.go",
+                     "hiddify-sing-box/transport/v2rayxhttp/h_http_version_test.go"):
+            self.assertIn("diff --git a/%s b/%s\n" % (path, path), patch, path)
+
 class EntrypointTests(unittest.TestCase):
     def test_every_flutter_build_uses_main_prod(self):
         # Выпуск — из lib/main_prod.dart (Environment.prod): в lib/main.dart (dev) ядро открывает pprof на 127.0.0.1:6060,

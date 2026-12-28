@@ -377,6 +377,17 @@ jobs:
           grep -qF 'c.uploadPool.send(' hiddify-sing-box/transport/v2rayxhttp/dialer.go
           go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" github.com/sagernet/sing-box/transport/v2rayxhttp
 
+      # T-040 (28.12): «⚡ Автовыбор» takes XHTTP by the HTTP version the transport will speak: over h2/h3 ahead of
+      # WS and Reality, over HTTP/1.1 behind them.
+      - name: Core auto-select order (T-040) - gate
+        working-directory: hiddify-core
+        run: |
+          set -e
+          TAGS="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_grpc,with_awg,tfogo_checklinkname0,with_conntrack"
+          grep -qF 'xhttp.Multiplexed(transport.XHTTPOptions, tlsOptions)' v2/config/pixellnet.go
+          grep -qF 'return hHTTPVersion(tlsConfig.NextProtos())' hiddify-sing-box/transport/v2rayxhttp/client.go
+          go test -count=1 -ldflags=-checklinkname=0 -tags "$TAGS" -run 'TestAutoSelectOrder' ./v2/config/pixellnettest/
+
       - name: Build hiddify-core Android AAR (from source with PIXELLNET patches)
         working-directory: hiddify-core
         run: |

@@ -690,10 +690,10 @@ index f765752..21ec93d 100644
  
 diff --git a/v2/config/pixellnet.go b/v2/config/pixellnet.go
 new file mode 100644
-index 0000000..f4933c6
+index 0000000..18e6158
 --- /dev/null
 +++ b/v2/config/pixellnet.go
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,326 @@
 +package config
 +
 +// PIXELLNET (v0.1.103): fewer new connections from one user to the entry server.
@@ -719,6 +719,7 @@ index 0000000..f4933c6
 +
 +	C "github.com/sagernet/sing-box/constant"
 +	"github.com/sagernet/sing-box/option"
++	xhttp "github.com/sagernet/sing-box/transport/v2rayxhttp"
 +	"github.com/sagernet/sing/common/json/badoption"
 +)
 +
@@ -787,28 +788,59 @@ index 0000000..f4933c6
 +	options.ErrorTTL = badoption.Duration(pixellnetDirectErrorTTL)
 +}
 +
-+// pixellnetOneFlowFirst orders the members of «⚡ Автовыбор»: one QUIC flow per channel first
-+// (Hysteria2, TUIC), then AnyTLS (its TLS sessions are reused), then the rest in the profile's
-+// order (VLESS & co: a new TCP connection to the entry per app connection), WireGuard/AWG last
-+// (one key per subscription: a second device on it breaks the first).
++// pixellnetOneFlowFirst orders the members of «⚡ Автовыбор» by what an app connection costs at
++// the entry: one QUIC flow per channel first (Hysteria2, TUIC), then AnyTLS (its TLS sessions
++// are reused), then XHTTP over HTTP/2 or HTTP/3 (many streams in one connection), then the rest
++// in the profile's order (VLESS & co: a new TCP connection per app connection), then XHTTP over
++// HTTP/1.1 (several new TCP connections per app connection, PIXELLNET T-040), WireGuard/AWG last
++// (one key per subscription: a second device on it breaks the first). Inside a rank the profile's
++// order stays.
 +func pixellnetOneFlowFirst(tags []string, outbounds []option.Outbound, endpoints []option.Endpoint) []string {
-+	kind := make(map[string]string, len(outbounds)+len(endpoints))
++	const (
++		rankQUIC = iota
++		rankAnyTLS
++		rankXHTTPMultiplexed
++		rankOther
++		rankXHTTPSingle
++		rankSharedKey
++	)
++	rankOf := make(map[string]int, len(outbounds)+len(endpoints))
++	byType := func(kind string) int {
++		switch kind {
++		case C.TypeHysteria2, C.TypeHysteria, C.TypeTUIC:
++			return rankQUIC
++		case C.TypeAnyTLS:
++			return rankAnyTLS
++		case C.TypeWireGuard, C.TypeAwg:
++			return rankSharedKey
++		}
++		return rankOther
++	}
 +	for _, out := range outbounds {
-+		kind[out.Tag] = out.Type
++		rankOf[out.Tag] = byType(out.Type)
++		transport := outboundTransport(out)
++		if transport == nil || transport.Type != C.V2RayTransportTypeXHTTP {
++			continue
++		}
++		var tlsOptions *option.OutboundTLSOptions
++		if wrapper, ok := out.Options.(option.OutboundTLSOptionsWrapper); ok {
++			tlsOptions = wrapper.TakeOutboundTLSOptions()
++		}
++		// the transport's own choice of the HTTP version, from the same options
++		if xhttp.Multiplexed(transport.XHTTPOptions, tlsOptions) {
++			rankOf[out.Tag] = rankXHTTPMultiplexed
++		} else {
++			rankOf[out.Tag] = rankXHTTPSingle
++		}
 +	}
 +	for _, end := range endpoints {
-+		kind[end.Tag] = end.Type
++		rankOf[end.Tag] = byType(end.Type)
 +	}
 +	rank := func(tag string) int {
-+		switch kind[tag] {
-+		case C.TypeHysteria2, C.TypeHysteria, C.TypeTUIC:
-+			return 0
-+		case C.TypeAnyTLS:
-+			return 1
-+		case C.TypeWireGuard, C.TypeAwg:
-+			return 3
++		if r, ok := rankOf[tag]; ok {
++			return r
 +		}
-+		return 2
++		return rankOther
 +	}
 +	ordered := slices.Clone(tags)
 +	sort.SliceStable(ordered, func(i, j int) bool { return rank(ordered[i]) < rank(ordered[j]) })
@@ -1102,6 +1134,144 @@ index 0000000..96daa89
 +			},
 +		},
 +	}}
++}
+diff --git a/v2/config/pixellnettest/auto_order_test.go b/v2/config/pixellnettest/auto_order_test.go
+new file mode 100644
+index 0000000..28e382e
+--- /dev/null
++++ b/v2/config/pixellnettest/auto_order_test.go
+@@ -0,0 +1,132 @@
++package pixellnettest
++
++// PIXELLNET T-040: the order of «⚡ Автовыбор». QUIC, AnyTLS, XHTTP over HTTP/2 or HTTP/3, the
++// rest in the profile's order, XHTTP over HTTP/1.1 (several new TCP connections per app
++// connection), WireGuard/AWG (not members at all, see autoselect_test.go).
++
++import (
++	"fmt"
++	"strings"
++	"testing"
++
++	"github.com/hiddify/hiddify-core/v2/config"
++	"github.com/sagernet/sing-box/experimental/libbox"
++	"github.com/stretchr/testify/require"
++)
++
++const channelTLS = `"tls": {"enabled": true, "server_name": "example.com"%s}`
++
++// orderChannel is a channel of the kind named by the first word of its tag.
++func orderChannel(tag string) string {
++	const uuid = `"uuid": "00000000-0000-0000-0000-000000000001"`
++	tls := func(extra string) string { return fmt.Sprintf(channelTLS, extra) }
++	xhttp := func(tlsPart, download string) string {
++		return fmt.Sprintf(`"type": "vless", %s, %s, "transport": {"type": "xhttp", "path": "/x"%s}`, uuid, tlsPart, download)
++	}
++	download := func(alpn string) string {
++		return fmt.Sprintf(`, "download": {"server": "d.example.com", "server_port": 443, "path": "/x", %s}`, tls(`, "alpn": [`+alpn+`]`))
++	}
++	const reality = `, "utls": {"enabled": true, "fingerprint": "chrome"}, "reality": {"enabled": true, "public_key": "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0"}`
++	var fields string
++	switch kind, _, _ := strings.Cut(tag, " "); kind {
++	case "hy2":
++		fields = `"type": "hysteria2", "password": "p", ` + tls("")
++	case "tuic":
++		fields = `"type": "tuic", "password": "p", ` + uuid + ", " + tls("")
++	case "anytls":
++		fields = `"type": "anytls", "password": "p", ` + tls("")
++	case "ss":
++		fields = `"type": "shadowsocks", "method": "aes-128-gcm", "password": "p"`
++	case "ws":
++		fields = `"type": "vless", ` + uuid + ", " + tls("") + `, "transport": {"type": "ws", "path": "/w"}`
++	case "reality":
++		fields = `"type": "vless", ` + uuid + ", " + tls(reality)
++	case "xh1": // the subscription template
++		fields = xhttp(tls(`, "alpn": ["http/1.1"]`), "")
++	case "xnotls":
++		fields = fmt.Sprintf(`"type": "vless", %s, "transport": {"type": "xhttp", "path": "/x"}`, uuid)
++	case "xreality": // REALITY without ALPN: the transport speaks HTTP/1.1
++		fields = xhttp(tls(reality), "")
++	case "xdown1": // download over HTTP/1.1
++		fields = xhttp(tls(`, "alpn": ["h2"]`), download(`"http/1.1"`))
++	case "xnone":
++		fields = xhttp(tls(""), "")
++	case "xh2":
++		fields = xhttp(tls(`, "alpn": ["h2", "http/1.1"]`), "")
++	case "xh3":
++		fields = xhttp(tls(`, "alpn": ["h3"]`), "")
++	case "trojanxh2":
++		fields = `"type": "trojan", "password": "p", ` + tls(`, "alpn": ["h2"]`) + `, "transport": {"type": "xhttp", "path": "/x"}`
++	case "vmessxh1":
++		fields = `"type": "vmess", ` + uuid + ", " + tls(`, "alpn": ["http/1.1"]`) + `, "transport": {"type": "xhttp", "path": "/x"}`
++	default:
++		panic(tag)
++	}
++	return fmt.Sprintf(`{"tag": %q, "server": "s.example.com", "server_port": 443, %s}`, tag, fields)
++}
++
++func TestAutoSelectOrder(t *testing.T) {
++	for _, test := range []struct {
++		name    string
++		profile []string
++		want    []string
++	}{
++		{
++			name:    "every rank, the profile's order inside one",
++			profile: []string{"xh1 a", "ws a", "xh2 a", "anytls a", "reality a", "hy2 a", "xh1 b", "ss a", "xh3 a", "tuic a", "xnone a", "anytls b", "ws b", "reality b", "ss b", "hy2 b"},
++			want:    []string{"hy2 a", "tuic a", "hy2 b", "anytls a", "anytls b", "xh2 a", "xh3 a", "xnone a", "ws a", "reality a", "ss a", "ws b", "reality b", "ss b", "xh1 a", "xh1 b"},
++		},
++		{
++			name:    "without XHTTP",
++			profile: []string{"ws a", "reality a", "anytls a", "ss a", "hy2 a"},
++			want:    []string{"hy2 a", "anytls a", "ws a", "reality a", "ss a"},
++		},
++		{
++			name:    "XHTTP over h2 and over http/1.1 in one profile",
++			profile: []string{"xh1 a", "xh2 a"},
++			want:    []string{"xh2 a", "xh1 a"},
++		},
++		{
++			name:    "XHTTP that does not multiplex goes after WS and Reality",
++			profile: []string{"xnotls a", "xreality a", "xdown1 a", "vmessxh1 a", "ws a", "reality a", "trojanxh2 a"},
++			want:    []string{"trojanxh2 a", "ws a", "reality a", "xnotls a", "xreality a", "xdown1 a", "vmessxh1 a"},
++		},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			channels := make([]string, len(test.profile))
++			for i, tag := range test.profile {
++				channels[i] = orderChannel(tag)
++			}
++			content := `{"outbounds": [` + strings.Join(channels, ", ") + `]}`
++			input, err := config.ReadSingOptions(libbox.BaseContext(nil), &config.ReadOptions{Content: content})
++			require.NoError(t, err)
++			g := build(t, input, config.DefaultProxyLowest)
++			require.Equal(t, test.want, g.auto)
++			require.Equal(t, test.profile, g.balance, "balance keeps the profile's order")
++		})
++	}
++}
++
++// The XHTTP channel as the subscription template sends it (ALPN http/1.1): it goes after WS. With
++// h2 in its place (the pending change of the server) it goes ahead, without a new release.
++func TestAutoSelectOrderTemplateXHTTP(t *testing.T) {
++	for _, test := range []struct {
++		alpn string
++		want []string
++	}{
++		{alpn: "http/1.1", want: []string{"ws a", "⚡ XHTTP"}},
++		{alpn: "h2", want: []string{"⚡ XHTTP", "ws a"}},
++	} {
++		content := `{"outbounds": [{
++			"type": "vless", "tag": "⚡ XHTTP", "server": "203.0.113.7", "server_port": 8443,
++			"uuid": "00000000-0000-0000-0000-000000000001",
++			"tls": {"enabled": true, "server_name": "a.example.com", "utls": {"enabled": true, "fingerprint": "chrome"}, "alpn": ["` + test.alpn + `"]},
++			"tls_fragment": {"enabled": true, "size": "10-100", "sleep": "1-5"},
++			"transport": {"type": "xhttp", "path": "/x", "host": "a.example.com", "mode": "auto", "xPaddingBytes": "500-3000"},
++			"multiplex": {"enabled": false, "protocol": "h2mux", "max_streams": 8}
++		}, ` + orderChannel("ws a") + `]}`
++		input, err := config.ReadSingOptions(libbox.BaseContext(nil), &config.ReadOptions{Content: content})
++		require.NoError(t, err)
++		require.Equal(t, test.want, build(t, input, config.DefaultProxyLowest).auto, test.alpn)
++	}
 +}
 diff --git a/v2/config/pixellnettest/auto_preferred_test.go b/v2/config/pixellnettest/auto_preferred_test.go
 new file mode 100644
@@ -8540,7 +8710,7 @@ index 3ed78c899..c5cfddd8b 100644
  	r.powerUpdateAccess.Lock()
  	previousCancel := r.powerUpdateCancel
 diff --git a/hiddify-sing-box/transport/v2rayxhttp/client.go b/hiddify-sing-box/transport/v2rayxhttp/client.go
-index 92a9d1305..5756acdb6 100644
+index 92a9d1305..9f22e2354 100644
 --- a/hiddify-sing-box/transport/v2rayxhttp/client.go
 +++ b/hiddify-sing-box/transport/v2rayxhttp/client.go
 @@ -9,7 +9,6 @@ import (
@@ -8605,7 +8775,7 @@ index 92a9d1305..5756acdb6 100644
  				)
  				wroteRequest.Close()
  				if err != nil {
-@@ -252,6 +257,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
+@@ -252,17 +257,15 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
  }
  
  func (c *Client) Close() error {
@@ -8613,7 +8783,20 @@ index 92a9d1305..5756acdb6 100644
  	return nil
  }
  
-@@ -291,18 +297,32 @@ func getBaseRequestURL(options *option.V2RayXHTTPBaseOptions, dest M.Socksaddr,
+ func decideHTTPVersion(tlsConfig tls.Config) string {
+-	if tlsConfig == nil || len(tlsConfig.NextProtos()) == 0 || tlsConfig.NextProtos()[0] == "http/1.1" {
++	if tlsConfig == nil {
+ 		return "1.1"
+ 	}
+-	if tlsConfig.NextProtos()[0] == "h3" {
+-		return "3"
+-	}
+-	return "2"
++	return hHTTPVersion(tlsConfig.NextProtos()) //H
+ }
+ 
+ func getBaseRequestURL(options *option.V2RayXHTTPBaseOptions, dest M.Socksaddr, tlsConfig tls.Config) (url.URL, error) {
+@@ -291,18 +294,32 @@ func getBaseRequestURL(options *option.V2RayXHTTPBaseOptions, dest M.Socksaddr,
  	return requestURL, nil
  }
  
@@ -8649,7 +8832,7 @@ index 92a9d1305..5756acdb6 100644
  	var keepAlivePeriod time.Duration
  	if options.Xmux != nil {
  		keepAlivePeriod = time.Duration(options.Xmux.HKeepAlivePeriod) * time.Second
-@@ -345,7 +365,7 @@ func createHTTPClient(dest M.Socksaddr, dialer N.Dialer, options *option.V2RayXH
+@@ -345,7 +362,7 @@ func createHTTPClient(dest M.Socksaddr, dialer N.Dialer, options *option.V2RayXH
  			DialTLSContext: func(ctxInner context.Context, network string, addr string, cfg *gotls.Config) (net.Conn, error) {
  				return dialContext(ctxInner)
  			},
@@ -8658,7 +8841,7 @@ index 92a9d1305..5756acdb6 100644
  			ReadIdleTimeout: keepAlivePeriod,
  		}
  	default:
-@@ -355,7 +375,7 @@ func createHTTPClient(dest M.Socksaddr, dialer N.Dialer, options *option.V2RayXH
+@@ -355,7 +372,7 @@ func createHTTPClient(dest M.Socksaddr, dialer N.Dialer, options *option.V2RayXH
  		transport = &http.Transport{
  			DialTLSContext:  httpDialContext,
  			DialContext:     httpDialContext,
@@ -8667,7 +8850,7 @@ index 92a9d1305..5756acdb6 100644
  			// chunked transfer download with KeepAlives is buggy with
  			// http.Client and our custom dial context.
  			DisableKeepAlives: true,
-@@ -366,9 +386,8 @@ func createHTTPClient(dest M.Socksaddr, dialer N.Dialer, options *option.V2RayXH
+@@ -366,9 +383,8 @@ func createHTTPClient(dest M.Socksaddr, dialer N.Dialer, options *option.V2RayXH
  		client: &http.Client{
  			Transport: transport,
  		},
@@ -8795,6 +8978,27 @@ index ae9cfc055..cb9e7d1ee 100644
  	}
  	return nil
  }
+diff --git a/hiddify-sing-box/transport/v2rayxhttp/h_alpn.go b/hiddify-sing-box/transport/v2rayxhttp/h_alpn.go
+index 78408aabf..7908f988b 100644
+--- a/hiddify-sing-box/transport/v2rayxhttp/h_alpn.go
++++ b/hiddify-sing-box/transport/v2rayxhttp/h_alpn.go
+@@ -1,6 +1,8 @@
+ package xhttp
+ 
+ import (
++	"slices"
++
+ 	"github.com/sagernet/sing-box/common/tls"
+ )
+ 
+@@ -14,6 +16,6 @@ func hDefaultALPN(tlsConfig tls.Config) tls.Config {
+ 		return tlsConfig
+ 	}
+ 	tlsConfig = tlsConfig.Clone()
+-	tlsConfig.SetNextProtos([]string{"h2", "http/1.1"})
++	tlsConfig.SetNextProtos(slices.Clone(hDefaultNextProtos))
+ 	return tlsConfig
+ }
 diff --git a/hiddify-sing-box/transport/v2rayxhttp/h_dialer_error_test.go b/hiddify-sing-box/transport/v2rayxhttp/h_dialer_error_test.go
 index 461785ae4..421cb7959 100644
 --- a/hiddify-sing-box/transport/v2rayxhttp/h_dialer_error_test.go
@@ -8823,6 +9027,135 @@ index 461785ae4..421cb7959 100644
  	require.ErrorContains(t, err, "403")
  }
  
+diff --git a/hiddify-sing-box/transport/v2rayxhttp/h_http_version.go b/hiddify-sing-box/transport/v2rayxhttp/h_http_version.go
+new file mode 100644
+index 000000000..d4b6b6b1b
+--- /dev/null
++++ b/hiddify-sing-box/transport/v2rayxhttp/h_http_version.go
+@@ -0,0 +1,47 @@
++package xhttp
++
++// PIXELLNET T-040: which HTTP version a client speaks is decided here, once, for the transport
++// (client.go) and for whoever has only the options of an outbound (the core orders the members of
++// «⚡ Автовыбор» by it).
++
++import (
++	"github.com/sagernet/sing-box/option"
++)
++
++// hDefaultNextProtos is the ALPN of a TLS client that names none (hDefaultALPN, h_alpn.go).
++var hDefaultNextProtos = []string{"h2", "http/1.1"}
++
++// hHTTPVersion is the HTTP version of a TLS client with this ALPN: the first protocol decides.
++func hHTTPVersion(nextProtos []string) string {
++	if len(nextProtos) == 0 || nextProtos[0] == "http/1.1" {
++		return "1.1"
++	}
++	if nextProtos[0] == "h3" {
++		return "3"
++	}
++	return "2"
++}
++
++// hOptionsHTTPVersion is the version the client NewClient builds with these TLS options speaks:
++// HTTP/1.1 without TLS, the ALPN of the options otherwise, and without ALPN h2 and http/1.1,
++// except over REALITY, which keeps its own (none, so HTTP/1.1).
++func hOptionsHTTPVersion(tlsOptions *option.OutboundTLSOptions) string {
++	if tlsOptions == nil || !tlsOptions.Enabled {
++		return "1.1"
++	}
++	nextProtos := []string(tlsOptions.ALPN)
++	if len(nextProtos) == 0 && (tlsOptions.Reality == nil || !tlsOptions.Reality.Enabled) {
++		nextProtos = hDefaultNextProtos
++	}
++	return hHTTPVersion(nextProtos)
++}
++
++// Multiplexed reports whether a client with these options carries its streams over shared
++// connections, HTTP/2 or HTTP/3, in both directions. Over HTTP/1.1 each stream takes its own
++// TCP connections. tlsOptions are the outbound's; a download server has its own.
++func Multiplexed(options option.V2RayXHTTPOptions, tlsOptions *option.OutboundTLSOptions) bool {
++	if hOptionsHTTPVersion(tlsOptions) == "1.1" {
++		return false
++	}
++	return options.Download == nil || hOptionsHTTPVersion(options.Download.TLS) != "1.1"
++}
+diff --git a/hiddify-sing-box/transport/v2rayxhttp/h_http_version_test.go b/hiddify-sing-box/transport/v2rayxhttp/h_http_version_test.go
+new file mode 100644
+index 000000000..50229c781
+--- /dev/null
++++ b/hiddify-sing-box/transport/v2rayxhttp/h_http_version_test.go
+@@ -0,0 +1,70 @@
++package xhttp
++
++import (
++	"context"
++	"testing"
++
++	"github.com/sagernet/sing-box/common/tls"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/logger"
++
++	"github.com/stretchr/testify/require"
++)
++
++// PIXELLNET T-040: what Multiplexed reads from the options is what the client NewClient builds
++// from them speaks. If the transport's choice changes, this test fails.
++func TestH_XHTTPVersionOfOptions(t *testing.T) {
++	reality := &option.OutboundRealityOptions{Enabled: true, PublicKey: "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0", ShortID: "0123456789abcdef"}
++	chrome := &option.OutboundUTLSOptions{Enabled: true, Fingerprint: "chrome"}
++	for _, test := range []struct {
++		name    string
++		alpn    []string
++		reality bool
++		noTLS   bool
++		version string
++	}{
++		{name: "no TLS", noTLS: true, version: "1.1"},
++		{name: "no ALPN", version: "2"},
++		{name: "http1", alpn: []string{"http/1.1"}, version: "1.1"},
++		{name: "http1 first", alpn: []string{"http/1.1", "h2"}, version: "1.1"},
++		{name: "h2", alpn: []string{"h2"}, version: "2"},
++		{name: "h2 first", alpn: []string{"h2", "http/1.1"}, version: "2"},
++		{name: "h3", alpn: []string{"h3"}, version: "3"},
++		{name: "REALITY without ALPN", reality: true, version: "1.1"},
++		{name: "REALITY h2", reality: true, alpn: []string{"h2"}, version: "2"},
++		{name: "REALITY http1", reality: true, alpn: []string{"http/1.1"}, version: "1.1"},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			var tlsOptions *option.OutboundTLSOptions
++			var clientTLS tls.Config
++			if !test.noTLS {
++				tlsOptions = &option.OutboundTLSOptions{Enabled: true, ServerName: "example.com", ALPN: test.alpn}
++				if test.reality {
++					tlsOptions.Reality, tlsOptions.UTLS = reality, chrome
++				}
++				var err error
++				clientTLS, err = tls.NewClient(context.Background(), logger.NOP(), "example.com", *tlsOptions)
++				require.NoError(t, err)
++			}
++			upload, _ := hNewClientHTTPVersion(t, `{"mode":"packet-up","path":"/xh"}`, clientTLS)
++			require.Equal(t, test.version, upload, "the transport")
++			require.Equal(t, test.version, hOptionsHTTPVersion(tlsOptions), "the options")
++			require.Equal(t, test.version != "1.1", Multiplexed(hOptions(t, `{"mode":"packet-up","path":"/xh"}`), tlsOptions))
++		})
++	}
++	require.Equal(t, "1.1", hOptionsHTTPVersion(&option.OutboundTLSOptions{ALPN: []string{"h2"}}), "TLS off")
++}
++
++// With a download server both directions have to be multiplexed.
++func TestH_XHTTPMultiplexedDownload(t *testing.T) {
++	h2 := &option.OutboundTLSOptions{Enabled: true, ServerName: "example.com", ALPN: []string{"h2"}}
++	h1 := &option.OutboundTLSOptions{Enabled: true, ServerName: "example.com", ALPN: []string{"http/1.1"}}
++	download := func(tlsOptions string) option.V2RayXHTTPOptions {
++		return hOptions(t, `{"mode":"packet-up","path":"/xh","download":{"server":"127.0.0.2","server_port":443,"path":"/xh"`+tlsOptions+`}}`)
++	}
++	withH2 := download(`,"tls":{"enabled":true,"server_name":"example.com","alpn":"h2"}`)
++	require.True(t, Multiplexed(withH2, h2))
++	require.False(t, Multiplexed(withH2, h1), "upload over HTTP/1.1")
++	require.False(t, Multiplexed(download(`,"tls":{"enabled":true,"server_name":"example.com","alpn":"http/1.1"}`), h2), "download over HTTP/1.1")
++	require.False(t, Multiplexed(download(""), h2), "download without TLS")
++}
 diff --git a/hiddify-sing-box/transport/v2rayxhttp/h_upload_pool.go b/hiddify-sing-box/transport/v2rayxhttp/h_upload_pool.go
 new file mode 100644
 index 000000000..51abd79dd
