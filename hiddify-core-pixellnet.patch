@@ -9052,7 +9052,7 @@ index 000000000..5f6ae78c4
 +}
 diff --git a/hiddify-sing-box/protocol/group/balancer/h_pool_recheck.go b/hiddify-sing-box/protocol/group/balancer/h_pool_recheck.go
 new file mode 100644
-index 000000000..0804be3dc
+index 000000000..f2c469bc8
 --- /dev/null
 +++ b/hiddify-sing-box/protocol/group/balancer/h_pool_recheck.go
 @@ -0,0 +1,183 @@
@@ -9076,8 +9076,8 @@ index 000000000..0804be3dc
 +
 +var (
 +	poolRecheckEvery = 45 * time.Second
-+	poolRecheckMax   = 10 * time.Minute // the interval of the schedule's rounds
-+	poolProbeAfter   = 5 * time.Second  // a round in progress has told by then
++	poolRecheckMax   = 3 * time.Minute // no longer: the channel in the slot costs the server more
++	poolProbeAfter   = 5 * time.Second // a round in progress has told by then
 +	poolProbeRetry   = 30 * time.Second
 +	poolOutageWindow = 15 * time.Second // see Pool: results this close are of the same moment
 +)
@@ -9241,10 +9241,10 @@ index 000000000..0804be3dc
 +}
 diff --git a/hiddify-sing-box/protocol/group/balancer/h_pool_recheck_test.go b/hiddify-sing-box/protocol/group/balancer/h_pool_recheck_test.go
 new file mode 100644
-index 000000000..92fd09f4b
+index 000000000..9c679d4c0
 --- /dev/null
 +++ b/hiddify-sing-box/protocol/group/balancer/h_pool_recheck_test.go
-@@ -0,0 +1,409 @@
+@@ -0,0 +1,411 @@
 +package balancer
 +
 +import (
@@ -9481,7 +9481,7 @@ index 000000000..92fd09f4b
 +// scalePool makes the minute of the recheck and of the monitor's rounds 60 seconds of the given length.
 +func scalePool(t *testing.T, second time.Duration) {
 +	previous := []time.Duration{poolRecheckEvery, poolRecheckMax, poolProbeAfter, poolProbeRetry, poolOutageWindow}
-+	poolRecheckEvery, poolRecheckMax, poolProbeAfter, poolProbeRetry, poolOutageWindow = 45*second, 600*second, 5*second, 30*second, 15*second
++	poolRecheckEvery, poolRecheckMax, poolProbeAfter, poolProbeRetry, poolOutageWindow = 45*second, previous[1]/time.Second*second, 5*second, 30*second, 15*second
 +	restore := monitoring.ScaleRetestTimes(5*second, 60*second)
 +	t.Cleanup(func() {
 +		restore()
@@ -9505,8 +9505,9 @@ index 000000000..92fd09f4b
 +	}, 5*time.Second, 5*time.Millisecond)
 +}
 +
-+// QUIC dead for 30 minutes of a network in use: the waits grow to ten minutes.
++// QUIC dead for 30 minutes of a network in use: the waits grow to three minutes and no further.
 +func TestH_PoolRecheckWaitsLongerEachTime(t *testing.T) {
++	require.Equal(t, 3*time.Minute, poolRecheckMax)
 +	const second = time.Second / 200
 +	scalePool(t, second)
 +	world := newPoolWorld(t, quicOptions, "hy2", "tuic", "anytls", "reality")
@@ -9517,18 +9518,19 @@ index 000000000..92fd09f4b
 +	world.monitor.InvalidateTest("tuic")
 +	time.Sleep(1800 * second)
 +	for _, tag := range []string{"hy2", "tuic"} {
-+		require.GreaterOrEqual(t, world.tests(tag), 5, tag)
-+		require.LessOrEqual(t, world.tests(tag), 8, tag)
++		// at 5, 50, 140, 320 s and every 180 s from there: 12, and not the 40 of a wait of 45 s
++		require.GreaterOrEqual(t, world.tests(tag), 10, tag)
++		require.LessOrEqual(t, world.tests(tag), 14, tag)
 +	}
 +	require.False(t, world.slot() == "hy2" || world.slot() == "tuic")
 +
-+	// a change of network right after a recheck, ten minutes before the next: from the start again
++	// a change of network right after a recheck, three minutes before the next: from the start again
 +	world.reset()
 +	require.Eventually(t, func() bool { return world.tests("hy2") > 0 }, 700*second, 5*time.Millisecond)
 +	time.Sleep(5 * second)
 +	world.monitor.NetworkChanged()
 +	world.reset()
-+	time.Sleep(250 * second)
++	time.Sleep(160 * second)
 +	require.GreaterOrEqual(t, world.tests("hy2"), 3, "the round of the change and the rechecks 45 and 90 s apart")
 +}
 +
