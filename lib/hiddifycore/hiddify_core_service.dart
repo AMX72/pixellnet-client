@@ -56,6 +56,7 @@ class HiddifyCoreService with InfraLogger {
       _disposed = true;
       _frontRetry?.cancel();
       _serviceSub?.cancel();
+      _cancelStatusResubscribe('');
     });
   }
   final Ref ref;
@@ -379,8 +380,11 @@ class HiddifyCoreService with InfraLogger {
     });
   }
 
+  /// Сколько `start()` сейчас идёт (T-040, переподписка на состояние).
+  int _startsInFlight = 0;
+
   TaskEither<ConnectionFailure, Unit> start(String path, String name, bool disableMemoryLimit) {
-    return TaskEither(() async {
+    final body = TaskEither<ConnectionFailure, Unit>(() async {
       // T-027: кэш групп каналов — прошлого подключения; `watchActiveGroups` отдаёт его первым (`startWith(latest)`), и «задержка
       // выбранного канала» из прошлого раза выглядела бы как ответ канала нового подключения.
       latest = [];
@@ -486,6 +490,10 @@ class HiddifyCoreService with InfraLogger {
       // if (res.messageType != MessageType.EMPTY) return left(res);
 
       return right(unit);
+    });
+    return TaskEither(() {
+      _startsInFlight++;
+      return body.run().whenComplete(() => _startsInFlight--);
     });
   }
 
@@ -834,18 +842,18 @@ class HiddifyCoreService with InfraLogger {
         var snapshotPending = skipStoppedSnapshot;
         return cc
           .coreInfoListener(Empty(), options: grpcOptions)
+          // T-040: состояние туннеля меняют только события ядра. Отмена подписки (возврат фокуса, остановка потоков) и обрыв
+          // потока `currentState` не трогают: раньше они делали из «работает» «остановлено», и следующий `setup()` показывал
+          // это окну — «Не подключено» и снятое правило DNS при живом туннеле.
           .doOnCancel(() {
-            // T-040: отмена всегда наша (переподписка на возврат фокуса, остановка потоков) — это не ошибка
             loggy.debug("status", "subscription cancelled");
-            if (currentState == const CoreStatus.started()) currentState = const CoreStatus.stopped();
           })
           .doOnData((event) {
             loggy.debug("status", event);
-            if (currentState == const CoreStatus.started()) currentState = const CoreStatus.stopped();
+            _statusRetries.remove(key);
           })
           .doOnDone(() {
             loggy.error("status", "done");
-            if (currentState == const CoreStatus.started()) currentState = const CoreStatus.stopped();
           })
           .where((event) {
             if (!snapshotPending) return true;
@@ -886,13 +894,45 @@ class HiddifyCoreService with InfraLogger {
       // .endWith(const CoreStatus.stopped())
       onError: (error) {
         loggy.error("Stream error in ${key}StatusListener: $error");
-
-        // currentState = const CoreStatus.stopped();
-        // statusController.add(currentState);
-
-        // startListeningStatus(key, cc);
+        _scheduleStatusResubscribe(key, cc);
       },
     );
+  }
+
+  /// T-040: поток состояния оборвался ошибкой — это про связь окна с ядром, а не про туннель. Статус не меняем, а подписываемся
+  /// заново: ядро первым событием присылает своё текущее состояние. Отступы растут до последнего и дальше не меняются.
+  static const _statusResubscribeDelays = [
+    Duration(milliseconds: 200),
+    Duration(seconds: 1),
+    Duration(seconds: 3),
+    Duration(seconds: 10),
+  ];
+  final _statusTimers = <String, Timer>{};
+  final _statusRetries = <String, int>{};
+
+  void _scheduleStatusResubscribe(String key, CoreClient cc) {
+    if (_disposed || _statusTimers.containsKey(key)) return;
+    final attempt = _statusRetries[key] ?? 0;
+    _statusRetries[key] = attempt + 1;
+    _statusTimers[key] = Timer(_statusResubscribeDelays[min(attempt, _statusResubscribeDelays.length - 1)], () {
+      _statusTimers.remove(key);
+      // кто-то уже подписался сам, или говорить с этим входом нельзя (служба остановлена, передний вход закрыт нами)
+      if (_disposed || subscriptions.containsKey("${key}StatusListener")) return;
+      if (key == "bg" && !_mayUseBackground) return;
+      if (_frontClosed) return;
+      // посреди `start()` первый ответ ядра может быть «остановлено», потому что `Start` ещё не отработал: не показываем его,
+      // как и при первой подписке. Исход запуска в этом случае сообщит сам `start()` или следующее событие.
+      unawaited(startListeningStatus(key, cc, skipStoppedSnapshot: _startsInFlight > 0));
+    });
+  }
+
+  /// [prefix] — как в `stopListenSingle`: кто просит остановить потоки, тот отменяет и отложенную переподписку.
+  void _cancelStatusResubscribe(String prefix) {
+    _statusTimers.removeWhere((key, timer) {
+      if (!"${key}StatusListener".startsWith(prefix)) return false;
+      timer.cancel();
+      return true;
+    });
   }
 
   Future<void> startListeningLogs(String key, CoreClient cc) async {
@@ -919,6 +959,7 @@ class HiddifyCoreService with InfraLogger {
 
   Future<void> stopListenSingle(String key) async {
     // Collect keys to remove first
+    _cancelStatusResubscribe(key);
     final keysToRemove = subscriptions.entries
         .where((entry) => entry.key.startsWith(key))
         .map((entry) => entry.key)
