@@ -5,7 +5,6 @@ analyzer:
     - custom_lint
   exclude:
     - "hiddify-core/**"
-    - "third_party/**"
     - "**.g.dart"
     - "lib/gen/**"
   errors:

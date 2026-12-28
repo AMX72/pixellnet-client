@@ -833,10 +833,11 @@ packages:
   http2:
     dependency: "direct overridden"
     description:
-      path: "third_party/http2"
-      relative: true
-    source: path
-    version: "2.3.1"
+      name: http2
+      sha256: b53a9c7593fa2303ee84b9bf56a333994878b12f21853a211664163606cbc823
+      url: "https://pub.dev"
+    source: hosted
+    version: "3.2.1"
   http_multi_server:
     dependency: transitive
     description:

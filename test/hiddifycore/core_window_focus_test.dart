@@ -59,6 +59,25 @@ class _Core extends CoreServiceBase {
     }
   }
 
+  /// Оборвать ошибкой только потоки состояния; соединение и остальные вызовы живы.
+  void failListeners() {
+    for (final l in listeners.toList()) {
+      l.addError(const GrpcError.unknown('status stream failed'));
+      unawaited(l.close());
+    }
+    listeners.clear();
+  }
+
+  /// Пока не завершён, `Start` не отвечает.
+  Completer<void>? startGate;
+
+  @override
+  Future<CoreInfoResponse> start(ServiceCall call, StartRequest request) async {
+    await startGate?.future;
+    emit(CoreStates.STARTED);
+    return CoreInfoResponse();
+  }
+
   @override
   Stream<CoreInfoResponse> coreInfoListener(ServiceCall call, Empty request) {
     late final StreamController<CoreInfoResponse> events;
@@ -143,7 +162,12 @@ class _Rig {
     await rig.container.read(appDirectoriesProvider.future);
     rig.service = rig.container.read(
       Provider(
-        (ref) => HiddifyCoreService(ref, coreInterface: rig.desktop, stoppedDelay: const Duration(milliseconds: 100)),
+        (ref) => HiddifyCoreService(
+          ref,
+          coreInterface: rig.desktop,
+          stoppedDelay: const Duration(milliseconds: 100),
+          retryStaleTun: false,
+        ),
       ),
     );
     rig.service.statusController.listen(rig.shown.add);
@@ -231,6 +255,38 @@ void main() {
     await _wait(3500);
 
     expect(rig.dns, ['on', 'off']);
+  });
+
+  test('обрывы один за другим: после удачной переподписки отступ снова короткий', () async {
+    final rig = await _Rig.create();
+
+    for (var i = 1; i <= 4; i++) {
+      final opened = rig.core.opened;
+      rig.core.failListeners();
+      await _wait(700); // первый отступ 200 мс, второй уже 1 с
+      expect(rig.core.opened, greaterThan(opened), reason: 'обрыв $i');
+    }
+  });
+
+  test('обрыв потока посреди запуска: «Подключение…» не сменяется на «Не подключено»', () async {
+    final rig = await _Rig.create();
+    rig.core.emit(CoreStates.STOPPED);
+    await _wait(600);
+    final before = rig.shown.length;
+    rig.core.startGate = Completer<void>();
+
+    final started = rig.service.start('config.json', 'name', false).run();
+    await _wait(400);
+    final opened = rig.core.opened;
+    rig.core.failListeners();
+    await _wait(800);
+    expect(rig.core.opened, greaterThan(opened), reason: 'переподписались, пока `Start` ещё не ответил');
+    expect(rig.shown.skip(before), everyElement(const CoreStarting()));
+
+    rig.core.startGate!.complete();
+    expect((await started).isRight(), isTrue);
+    await _wait(600);
+    expect(rig.shown.last, const CoreStarted());
   });
 
   test('остановка потоков отменяет отложенную переподписку', () async {

@@ -380,8 +380,11 @@ class HiddifyCoreService with InfraLogger {
     });
   }
 
+  /// Сколько `start()` сейчас идёт (T-040, переподписка на состояние).
+  int _startsInFlight = 0;
+
   TaskEither<ConnectionFailure, Unit> start(String path, String name, bool disableMemoryLimit) {
-    return TaskEither(() async {
+    final body = TaskEither<ConnectionFailure, Unit>(() async {
       // T-027: кэш групп каналов — прошлого подключения; `watchActiveGroups` отдаёт его первым (`startWith(latest)`), и «задержка
       // выбранного канала» из прошлого раза выглядела бы как ответ канала нового подключения.
       latest = [];
@@ -487,6 +490,10 @@ class HiddifyCoreService with InfraLogger {
       // if (res.messageType != MessageType.EMPTY) return left(res);
 
       return right(unit);
+    });
+    return TaskEither(() {
+      _startsInFlight++;
+      return body.run().whenComplete(() => _startsInFlight--);
     });
   }
 
@@ -913,7 +920,9 @@ class HiddifyCoreService with InfraLogger {
       if (_disposed || subscriptions.containsKey("${key}StatusListener")) return;
       if (key == "bg" && !_mayUseBackground) return;
       if (_frontClosed) return;
-      unawaited(startListeningStatus(key, cc));
+      // посреди `start()` первый ответ ядра может быть «остановлено», потому что `Start` ещё не отработал: не показываем его,
+      // как и при первой подписке. Исход запуска в этом случае сообщит сам `start()` или следующее событие.
+      unawaited(startListeningStatus(key, cc, skipStoppedSnapshot: _startsInFlight > 0));
     });
   }
 
