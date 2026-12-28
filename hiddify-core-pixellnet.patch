@@ -5388,10 +5388,10 @@ index 000000000..a0d2a3f28
 +const InterfaceUpdateFlagDNSOnly = 1 << 16
 diff --git a/hiddify-sing-box/common/monitoring/h_budget_test.go b/hiddify-sing-box/common/monitoring/h_budget_test.go
 new file mode 100644
-index 000000000..63035f075
+index 000000000..84e095d85
 --- /dev/null
 +++ b/hiddify-sing-box/common/monitoring/h_budget_test.go
-@@ -0,0 +1,630 @@
+@@ -0,0 +1,653 @@
 +package monitoring
 +
 +import (
@@ -5975,6 +5975,29 @@ index 000000000..63035f075
 +	require.Equal(t, 12, dials.count()-from, "the second one at the end of the interval")
 +}
 +
++// An extra test of one channel takes the place of a short round: none within half an interval of
++// the last, and none while a short round is to run.
++func TestH_RoundsBudgetAnExtraTestTakesTheShortRoundsPlace(t *testing.T) {
++	scaledRetest(t, reviewDelay, budgetMinute)
++	m := sixChannels(t, &dialLog{}, answering(t))
++	quiet(m)
++	require.True(t, m.ClaimExtraTest())
++	require.False(t, m.ClaimExtraTest(), "two within half a minute")
++	time.Sleep(31 * reviewSecond)
++	require.True(t, m.ClaimExtraTest())
++
++	quiet(m)
++	m.NetworkChanged()
++	require.False(t, m.ClaimExtraTest(), "a short round is to run")
++	time.Sleep(25 * reviewSecond)
++	require.True(t, m.ClaimExtraTest(), "the short round has run, with nothing to test")
++
++	quiet(m)
++	m.pause.NetworkPause()
++	require.False(t, m.ClaimExtraTest(), "no network")
++	m.pause.NetworkWake()
++}
++
 +// A later change moves the short round: it tests the latest network, once, and one that comes too
 +// soon after the last (a timer moved as it fired) does nothing.
 +func TestH_RoundsBudgetALaterChangeMovesTheShortRound(t *testing.T) {
@@ -6022,6 +6045,129 @@ index 000000000..63035f075
 +	_, hosts := dials.since(from + 6)
 +	require.Equal(t, "10.0.0.2", hosts[0])
 +}
+diff --git a/hiddify-sing-box/common/monitoring/h_history_race_test.go b/hiddify-sing-box/common/monitoring/h_history_race_test.go
+new file mode 100644
+index 000000000..392202694
+--- /dev/null
++++ b/hiddify-sing-box/common/monitoring/h_history_race_test.go
+@@ -0,0 +1,41 @@
++package monitoring
++
++import (
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/adapter/htest"
++	"github.com/sagernet/sing-box/option"
++
++	"github.com/stretchr/testify/require"
++)
++
++// PIXELLNET T-039: the storage of results is read without the lock of a channel's state (the lists
++// of the app), so it is given copies. Run with -race.
++func TestH_RoundsStoredResultsAreRead(t *testing.T) {
++	m := newTestMonitor(t, nil, option.MonitoringOptions{}, &fakeOutbound{tag: "a"})
++	require.NoError(t, htest.Start(m, adapter.StartStateInitialize))
++	state := m.reg().outbounds["a"]
++	apply := func(delay uint16) {
++		m.applyResult(testOutcome{outboundTag: "a", history: adapter.URLTestHistory{Delay: delay, Time: time.Now()}})
++	}
++	apply(1)
++	var done sync.WaitGroup
++	done.Add(1)
++	go func() {
++		defer done.Done()
++		for i := range 500 {
++			apply(uint16(i + 2))
++			m.applyInterim(&testTask{outboundTag: "a"}, state, adapter.URLTestHistory{Delay: uint16(i + 3), Time: time.Now()}, i%2 == 0)
++		}
++	}()
++	for range 500 {
++		if stored := m.history.LoadURLTestHistory("a"); stored != nil {
++			_, _ = stored.Delay, stored.Time
++		}
++	}
++	done.Wait()
++	require.NotSame(t, &state.history, m.history.LoadURLTestHistory("a"))
++}
+diff --git a/hiddify-sing-box/common/monitoring/h_keep_top_test.go b/hiddify-sing-box/common/monitoring/h_keep_top_test.go
+index 99d655c75..0a500a923 100644
+--- a/hiddify-sing-box/common/monitoring/h_keep_top_test.go
++++ b/hiddify-sing-box/common/monitoring/h_keep_top_test.go
+@@ -5,6 +5,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"slices"
++	"sync"
+ 	"sync/atomic"
+ 	"testing"
+ 	"time"
+@@ -51,6 +52,21 @@ type pickSelector struct {
+ 	fakeGroup
+ }
+ 
++// pickMu guards what a pickSelector selects: the monitor reads it while the test picks another.
++var pickMu sync.RWMutex
++
++func (s *pickSelector) pick(outbound adapter.Outbound) {
++	pickMu.Lock()
++	defer pickMu.Unlock()
++	s.selected = outbound
++}
++
++func (s *pickSelector) Selected(string) adapter.Outbound {
++	pickMu.RLock()
++	defer pickMu.RUnlock()
++	return s.selected
++}
++
+ func (g *pickSelector) SelectOutbound(tag string) bool { return true }
+ 
+ // usedLazies are the lazy outbounds not at rest, sorted.
+@@ -135,10 +151,10 @@ func TestH_KeepTopPicksInStages(t *testing.T) {
+ 	}
+ 
+ 	// selected by the user while it rests: used, beside the kept ones
+-	selector.selected = lazies[2]
++	selector.pick(lazies[2])
+ 	require.NoError(t, m.SignalChange("select"))
+ 	require.Equal(t, []string{"p2", "p5", "p7"}, usedLazies(m, lazies))
+-	selector.selected = plain
++	selector.pick(plain)
+ 	require.NoError(t, m.SignalChange("select"))
+ 	require.Equal(t, []string{"p5", "p7"}, usedLazies(m, lazies), "no longer selected: the fastest two again")
+ 	// with room for more, one that was only selected still leaves when it is not: the pick did
+@@ -146,16 +162,16 @@ func TestH_KeepTopPicksInStages(t *testing.T) {
+ 	m.SetKeepTop(&option.KeepTopOptions{Count: 4, Batch: 3})
+ 	require.Eventually(t, func() bool { return slices.Equal(keptLazies(m), []string{"p2", "p5", "p7"}) }, 30*time.Second, 5*time.Millisecond)
+ 	lazies[2].delay.Store(-1)
+-	selector.selected = lazies[3]
++	selector.pick(lazies[3])
+ 	require.NoError(t, m.SignalChange("select"))
+ 	require.Equal(t, []string{"p2", "p3", "p5", "p7"}, usedLazies(m, lazies))
+-	selector.selected = plain
++	selector.pick(plain)
+ 	require.NoError(t, m.SignalChange("select"))
+ 	require.Equal(t, []string{"p2", "p5", "p7"}, usedLazies(m, lazies), "p3 leaves though only three of four are kept")
+ 	lazies[2].delay.Store(120)
+ 	m.SetKeepTop(&option.KeepTopOptions{Count: 2, Batch: 3})
+ 	require.Equal(t, []string{"p5", "p7"}, usedLazies(m, lazies))
+-	selector.selected = lazies[2]
++	selector.pick(lazies[2])
+ 	require.NoError(t, m.SignalChange("select"))
+ 
+ 	// the kept ones die, others work now: a new pick finds them
+@@ -164,7 +180,7 @@ func TestH_KeepTopPicksInStages(t *testing.T) {
+ 	lazies[0].delay.Store(30)
+ 	lazies[1].delay.Store(40)
+ 	lazies[5].delay.Store(-1)
+-	selector.selected = plain
++	selector.pick(plain)
+ 	require.NoError(t, m.TestNow("p2"))
+ 	require.NoError(t, m.TestNow("p5"))
+ 	require.NoError(t, m.TestNow("p7"))
 diff --git a/hiddify-sing-box/common/monitoring/h_link_index_test.go b/hiddify-sing-box/common/monitoring/h_link_index_test.go
 new file mode 100644
 index 000000000..763665f5c
@@ -6506,6 +6652,23 @@ index 377e1435d..510e9e66f 100644
  
  	setHistory(m, "b", 40, true, nil) // only a cached result, however recent
  	m.testSelected("select")
+diff --git a/hiddify-sing-box/common/monitoring/h_settle.go b/hiddify-sing-box/common/monitoring/h_settle.go
+index 761062d24..a7cb81742 100644
+--- a/hiddify-sing-box/common/monitoring/h_settle.go
++++ b/hiddify-sing-box/common/monitoring/h_settle.go
+@@ -105,9 +105,9 @@ func (m *OutboundMonitoring) applyInterim(task *testTask, state *outboundState,
+ 	}
+ 	state.from_cache = false
+ 	state.tentative = tentative
+-	if !tentative {
+-		m.history.StoreURLTestHistory(task.outboundTag, &state.history)
+-	}
++	// PIXELLNET T-039: a copy: readers of the storage take no lock of the state
++	stored := state.history
++	m.history.StoreURLTestHistory(task.outboundTag, &stored)
+ 	groupTags := state.groupTags
+ 	state.mu.Unlock()
+ 	m.emitGroupEvent(groupTags)
 diff --git a/hiddify-sing-box/common/monitoring/h_settle_test.go b/hiddify-sing-box/common/monitoring/h_settle_test.go
 index 6c061c5d6..4b76c8a0e 100644
 --- a/hiddify-sing-box/common/monitoring/h_settle_test.go
@@ -6560,10 +6723,10 @@ index 6c061c5d6..4b76c8a0e 100644
  	require.NoError(t, m.TestNow("slow"))
 diff --git a/hiddify-sing-box/common/monitoring/h_short_round.go b/hiddify-sing-box/common/monitoring/h_short_round.go
 new file mode 100644
-index 000000000..716ca54fe
+index 000000000..eb567eaa1
 --- /dev/null
 +++ b/hiddify-sing-box/common/monitoring/h_short_round.go
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,200 @@
 +package monitoring
 +
 +import (
@@ -6579,7 +6742,7 @@ index 000000000..716ca54fe
 +// see more than 10 new connections a minute. A change of network inside that interval would leave
 +// the channels untested for up to a minute, so a short round tests one channel, the selected one:
 +// a third of an interval after the change (20 s), and at least half an interval (30 s) after the
-+// last short one. It is skipped when the channel has answered since the change. With the 6
++// last short one or other extra test (ClaimExtraTest). It is skipped when the channel has answered since the change. With the 6
 +// connections of a full round, two short ones of at most 2 (XHTTP over HTTP/1.1) are 10.
 +//
 +// The delay is what a network needs to come up: a test at once fails on one that is not ready, and
@@ -6594,6 +6757,7 @@ index 000000000..716ca54fe
 +	if !m.lastShort.IsZero() {
 +		wait = max(wait, m.retestEvery/2-time.Since(m.lastShort))
 +	}
++	m.shortPending = true
 +	if m.shortRound != nil {
 +		m.shortRound.Reset(wait)
 +		return
@@ -6602,6 +6766,7 @@ index 000000000..716ca54fe
 +}
 +
 +func (m *OutboundMonitoring) stopShortRoundLocked() {
++	m.shortPending = false
 +	if m.shortRound != nil {
 +		m.shortRound.Stop()
 +		m.shortRound = nil
@@ -6614,6 +6779,7 @@ index 000000000..716ca54fe
 +	}
 +	tag := m.selectedChannel()
 +	m.access.Lock()
++	m.shortPending = false
 +	// a timer that was moved as it fired runs twice; the network's return calls NetworkChanged again
 +	if (!m.lastShort.IsZero() && time.Since(m.lastShort) < m.retestEvery/2) || m.networkDown() {
 +		m.access.Unlock()
@@ -6647,6 +6813,29 @@ index 000000000..716ca54fe
 +			}
 +		}
 +	}()
++}
++
++// ClaimExtraTest takes, for a test of one channel that is not of a round, the place of a short
++// round: at most one of either in half an interval, so that with a full round they stay within the
++// 10 connections a minute. Refused while a short round is to run: it goes first.
++func (m *OutboundMonitoring) ClaimExtraTest() bool {
++	m.access.Lock()
++	defer m.access.Unlock()
++	if m.shortPending || m.networkDown() || !m.lastShort.IsZero() && time.Since(m.lastShort) < m.retestEvery/2 {
++		return false
++	}
++	m.lastShort = time.Now()
++	return true
++}
++
++// NetworkChanges counts the changes of network so far.
++func (m *OutboundMonitoring) NetworkChanges() uint64 {
++	return m.changes.Load()
++}
++
++// Idle says no connection has gone through for the idle timeout.
++func (m *OutboundMonitoring) Idle() bool {
++	return time.Since(m.lastActive.Load()) > m.idleTimeout
 +}
 +
 +// answeredSince says whether tag has passed a test since at.
@@ -6739,7 +6928,7 @@ index 000000000..716ca54fe
 +	return m.networkDown()
 +}
 diff --git a/hiddify-sing-box/common/monitoring/outbound_monitoring.go b/hiddify-sing-box/common/monitoring/outbound_monitoring.go
-index 6d5035ea8..8f60dec11 100644
+index 6d5035ea8..c13a06254 100644
 --- a/hiddify-sing-box/common/monitoring/outbound_monitoring.go
 +++ b/hiddify-sing-box/common/monitoring/outbound_monitoring.go
 @@ -45,8 +45,22 @@ const (
@@ -6767,7 +6956,7 @@ index 6d5035ea8..8f60dec11 100644
  
  // H: a test whose outbound or detour is not ready is tried again after dependencyWait, at most
  // dependencyWaits times; then it runs anyway, so a detour that never gets a result cannot hold it
-@@ -113,10 +127,20 @@ type OutboundMonitoring struct {
+@@ -113,10 +127,21 @@ type OutboundMonitoring struct {
  	cycleRunning atomic.Bool
  	networkSeq   atomic.Uint64 //H: counts network resets, see executeTask
  
@@ -6780,7 +6969,8 @@ index 6d5035ea8..8f60dec11 100644
 +	retestDelay   time.Duration // T-039: networkRetestDelay and minNetworkRetestInterval as they were when the
 +	retestEvery   time.Duration // monitor was made: its goroutines outlive a test that changes them
 +	shortRound    *time.Timer   // T-039: the pending short round, guarded by access
-+	lastShort     time.Time     // T-039: when the last short round ran, guarded by access
++	lastShort     time.Time     // T-039: the last short round or other extra test, guarded by access
++	shortPending  bool          // T-039: a short round is to run, guarded by access
 +	changedAt     time.Time     // T-039: the last change of network, guarded by access
 +	followedUp    bool          // T-039: a round that failed altogether has had its follow-up, guarded by access
 +	changes       atomic.Uint64 // T-039: counts the changes of network, so that a round knows it was overtaken
@@ -6792,7 +6982,7 @@ index 6d5035ea8..8f60dec11 100644
  
  	workerWG    sync.WaitGroup
  	schedulerWG sync.WaitGroup
-@@ -131,29 +155,60 @@ func (m *OutboundMonitoring) InterfaceUpdated(ctx context.Context) {
+@@ -131,29 +156,60 @@ func (m *OutboundMonitoring) InterfaceUpdated(ctx context.Context) {
  
  // NetworkChanged makes every outbound be tested again once the network has settled: what was
  // measured on the previous network says nothing about the new one, or about having none. A burst
@@ -6859,7 +7049,7 @@ index 6d5035ea8..8f60dec11 100644
  	m.logger.Info("network changed, testing every outbound again")
  	for _, state := range m.reg().outbounds {
  		state.mu.Lock()
-@@ -161,6 +216,7 @@ func (m *OutboundMonitoring) retestAll() {
+@@ -161,6 +217,7 @@ func (m *OutboundMonitoring) retestAll() {
  		state.mu.Unlock()
  	}
  	m.Touch()
@@ -6867,7 +7057,7 @@ index 6d5035ea8..8f60dec11 100644
  	m.periodicCycle.Store(false) //H: the results are of the old network; the groups take the new ones at once
  	if !m.startCycleOnce() {
  		// a cycle is running: its results may predate the change, so it runs once more
-@@ -323,6 +379,8 @@ func NewOutboundMonitoring(ctx context.Context, logger log.ContextLogger, option
+@@ -323,6 +380,8 @@ func NewOutboundMonitoring(ctx context.Context, logger log.ContextLogger, option
  	ctx, cancel := context.WithCancel(ctx)
  	m := &OutboundMonitoring{
  		ctx:             ctx,
@@ -6876,7 +7066,7 @@ index 6d5035ea8..8f60dec11 100644
  		cancel:          cancel,
  		urls:            cloned,
  		ipInfoURL:       options.IpInfoURL,
-@@ -387,6 +445,15 @@ func (m *OutboundMonitoring) Start(stage adapter.StartStage, scope *adapter.Scop
+@@ -387,6 +446,15 @@ func (m *OutboundMonitoring) Start(stage adapter.StartStage, scope *adapter.Scop
  		m.started = true
  		m.keepTopEvaluate() // H: the selectors have their selection now
  		m.testSelections()  // H: the selected proxies first, before the cycle Touch starts
@@ -6892,7 +7082,7 @@ index 6d5035ea8..8f60dec11 100644
  		m.Touch()
  	}
  
-@@ -570,6 +637,7 @@ func (m *OutboundMonitoring) Close() error {
+@@ -570,6 +638,7 @@ func (m *OutboundMonitoring) Close() error {
  			m.networkRetest.Stop()
  			m.networkRetest = nil
  		}
@@ -6900,7 +7090,7 @@ index 6d5035ea8..8f60dec11 100644
  		m.access.Unlock()
  
  		// close(m.priorityQueue)
-@@ -749,17 +817,21 @@ func (m *OutboundMonitoring) tester(parent context.Context, tag string, interim
+@@ -749,17 +818,21 @@ func (m *OutboundMonitoring) tester(parent context.Context, tag string, interim
  	if interim != nil { //H
  		interim(his, false)
  	}
@@ -6925,7 +7115,7 @@ index 6d5035ea8..8f60dec11 100644
  			if t < his.Delay {
  				his.Delay = t
  			}
-@@ -797,6 +869,8 @@ func (m *OutboundMonitoring) startCycle(periodic bool) bool { //H
+@@ -797,6 +870,8 @@ func (m *OutboundMonitoring) startCycle(periodic bool) bool { //H
  
  func (m *OutboundMonitoring) runCycle() {
  	cycleID := m.cycleSeq.Add(1)
@@ -6934,7 +7124,7 @@ index 6d5035ea8..8f60dec11 100644
  	tags := m.collectCycleTargets()
  	m.logger.Info("MONITORING cycle ", cycleID, " starts: ", len(tags), " outbounds due (periodic: ", m.periodicCycle.Load(), ")") //H
  	defer m.logger.Info("MONITORING cycle ", cycleID, " ends")                                                                     //H
-@@ -810,21 +884,62 @@ func (m *OutboundMonitoring) runCycle() {
+@@ -810,21 +885,62 @@ func (m *OutboundMonitoring) runCycle() {
  		}
  	}()
  
@@ -7000,7 +7190,7 @@ index 6d5035ea8..8f60dec11 100644
  func (m *OutboundMonitoring) runStage(cycleID uint64, tags []string) []testOutcome {
  	resultCh := make(chan testOutcome, len(tags))
  
-@@ -860,10 +975,33 @@ func (m *OutboundMonitoring) runStage(cycleID uint64, tags []string) []testOutco
+@@ -860,10 +976,33 @@ func (m *OutboundMonitoring) runStage(cycleID uint64, tags []string) []testOutco
  			expected--
  		}
  	}
@@ -7034,6 +7224,63 @@ index 6d5035ea8..8f60dec11 100644
  func (m *OutboundMonitoring) enqueueTask(task *testTask) bool {
  
  	select {
+@@ -943,7 +1082,9 @@ func (m *OutboundMonitoring) applyResult(outcome testOutcome) *adapter.URLTestHi
+ 		m.cacheDirty.Store(true)                                 //H
+ 		m.recordIPv6(outcome.outboundTag, *outcome.history.IPv6) //H
+ 	} //H
+-	m.history.StoreURLTestHistory(outcome.outboundTag, &state.history)
++	// PIXELLNET T-039: a copy: readers of the storage take no lock of the state
++	stored := state.history
++	m.history.StoreURLTestHistory(outcome.outboundTag, &stored)
+ 
+ 	m.emitGroupEvent(state.groupTags)
+ 	return &state.history
+diff --git a/hiddify-sing-box/common/urltest/h_urltest_test.go b/hiddify-sing-box/common/urltest/h_urltest_test.go
+index 089df5218..60aa9b3f7 100644
+--- a/hiddify-sing-box/common/urltest/h_urltest_test.go
++++ b/hiddify-sing-box/common/urltest/h_urltest_test.go
+@@ -107,7 +107,8 @@ func TestH_HistoryStorage(t *testing.T) {
+ 	require.Equal(t, 1, drain())
+ 
+ 	stored := s.StoreURLTestHistory("a", &adapter.URLTestHistory{Delay: 50, Time: time.Unix(200, 0)})
+-	require.Same(t, first, stored, "existing entries are updated in place")
++	require.NotSame(t, first, stored, "an entry is replaced: it is read without a lock")
++	require.Equal(t, uint16(100), first.Delay, "the replaced record is not written into")
+ 	require.Equal(t, uint16(50), stored.Delay)
+ 	require.Equal(t, time.Unix(200, 0), stored.Time)
+ 	require.Same(t, info, stored.IpInfo, "ip info is preserved")
+diff --git a/hiddify-sing-box/common/urltest/urltest.go b/hiddify-sing-box/common/urltest/urltest.go
+index ec20f2f0b..d06299ab5 100644
+--- a/hiddify-sing-box/common/urltest/urltest.go
++++ b/hiddify-sing-box/common/urltest/urltest.go
+@@ -76,13 +76,22 @@ func (s *HistoryStorage) DeleteURLTestHistory(tag string) {
+ 
+ func (s *HistoryStorage) StoreURLTestHistory(tag string, history *adapter.URLTestHistory) *adapter.URLTestHistory {
+ 	s.access.Lock()
++	// PIXELLNET T-039: the entry is replaced by a new record, never written into: it is read
++	// without a lock. What a record of a delay alone does not say stays from the old one
+ 	if old, ok := s.delayHistory[tag]; ok && history != nil {
+-		old.Delay = history.Delay
+-		old.Time = history.Time
+-	} else {
+-		s.delayHistory[tag] = history
++		record := *history
++		if record.IpInfo == nil {
++			record.IpInfo, record.IpInfoFromCache = old.IpInfo, old.IpInfoFromCache
++		}
++		if record.IPv6 == nil {
++			record.IPv6, record.IPv6FromCache = old.IPv6, old.IPv6FromCache
++		}
++		if record.LastGood == 0 {
++			record.LastGood = old.LastGood
++		}
++		history = &record
+ 	}
+-	history = s.delayHistory[tag]
++	s.delayHistory[tag] = history
+ 	s.access.Unlock()
+ 	s.notifyUpdated()
+ 	return history
 diff --git a/hiddify-sing-box/dns/transport/group.go b/hiddify-sing-box/dns/transport/group.go
 index ecd335efd..9086aa517 100644
 --- a/hiddify-sing-box/dns/transport/group.go
@@ -7920,6 +8167,57 @@ index e42ea17d0..fd858e7a1 100644
  }
  
  func (m *platformDefaultInterfaceMonitor) updateDNSServers() {
+diff --git a/hiddify-sing-box/hiddify/ipinfo/h_ipinfo_race_test.go b/hiddify-sing-box/hiddify/ipinfo/h_ipinfo_race_test.go
+new file mode 100644
+index 000000000..26477b0dc
+--- /dev/null
++++ b/hiddify-sing-box/hiddify/ipinfo/h_ipinfo_race_test.go
+@@ -0,0 +1,25 @@
++package ipinfo
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"sync"
++	"testing"
++)
++
++// PIXELLNET T-039: tests that run at once ask the same provider. Run with -race.
++func TestH_ProvidersAreAskedAtOnce(t *testing.T) {
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
++	defer server.Close()
++	provider := &BaseProvider{URL: server.URL}
++	var done sync.WaitGroup
++	for range 4 {
++		done.Add(1)
++		go func() {
++			defer done.Done()
++			_, _, _ = provider.fetchBody(context.Background(), nil)
++		}()
++	}
++	done.Wait()
++}
+diff --git a/hiddify-sing-box/hiddify/ipinfo/ipinfo.go b/hiddify-sing-box/hiddify/ipinfo/ipinfo.go
+index 8f693198a..e2cac541b 100644
+--- a/hiddify-sing-box/hiddify/ipinfo/ipinfo.go
++++ b/hiddify-sing-box/hiddify/ipinfo/ipinfo.go
+@@ -125,10 +125,12 @@ func (p *BaseProvider) fetchBody(ctx context.Context, detour N.Dialer) ([]byte,
+ 	if err != nil {
+ 		return nil, 65535, err
+ 	}
+-	if p.UserAgent == "" {
+-		p.UserAgent = C.DefaultBrowserAgent
++	// PIXELLNET T-039: the provider is shared by the tests that run at once: not written to
++	userAgent := p.UserAgent
++	if userAgent == "" {
++		userAgent = C.DefaultBrowserAgent
+ 	}
+-	req.Header.Set("User-Agent", p.UserAgent)
++	req.Header.Set("User-Agent", userAgent)
+ 	start := time.Now()
+ 	var client http.Client
+ 	if detour != nil {
 diff --git a/hiddify-sing-box/log/h_file_log.go b/hiddify-sing-box/log/h_file_log.go
 new file mode 100644
 index 000000000..c33cfc2fd
@@ -8754,10 +9052,10 @@ index 000000000..5f6ae78c4
 +}
 diff --git a/hiddify-sing-box/protocol/group/balancer/h_pool_recheck.go b/hiddify-sing-box/protocol/group/balancer/h_pool_recheck.go
 new file mode 100644
-index 000000000..6181c7e43
+index 000000000..0804be3dc
 --- /dev/null
 +++ b/hiddify-sing-box/protocol/group/balancer/h_pool_recheck.go
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,183 @@
 +package balancer
 +
 +import (
@@ -8768,14 +9066,19 @@ index 000000000..6181c7e43
 +
 +// PIXELLNET T-039 (P9): while no preferred member of a pool works, the slot is on a channel with a
 +// TCP connection for each one of the apps, or on none, and the next round of every channel may be
-+// ten minutes away. The preferred members (QUIC: no TCP connection) are tested again every
-+// poolRecheckEvery. When a slot's member is dead and the other working results are too old to take
-+// it (see Pool), one of those channels is tested too, one TCP connection at a time, the first
-+// after poolProbeAfter.
++// ten minutes away. The preferred members (QUIC: no TCP connection) are tested again, after
++// poolRecheckEvery, then twice as long each time up to poolRecheckMax, from the start again after
++// a change of network or once a preferred member has worked; not at all while the monitor is idle.
++// When a slot's member is dead and the other working results are too old to take it (see Pool), one
++// of those channels is tested too, one TCP connection at a time, the first after poolProbeAfter.
++// That one takes the place of a short round (ClaimExtraTest), so that it stays within the 10
++// connections a minute; with no place it is asked for again after poolProbeRetry.
 +
 +var (
 +	poolRecheckEvery = 45 * time.Second
++	poolRecheckMax   = 10 * time.Minute // the interval of the schedule's rounds
 +	poolProbeAfter   = 5 * time.Second  // a round in progress has told by then
++	poolProbeRetry   = 30 * time.Second
 +	poolOutageWindow = 15 * time.Second // see Pool: results this close are of the same moment
 +)
 +
@@ -8822,9 +9125,44 @@ index 000000000..6181c7e43
 +
 +// poolRecheck is the timer of a balancer whose strategy is a pool.
 +type poolRecheck struct {
-+	access sync.Mutex
-+	timer  *time.Timer
-+	closed bool
++	access     sync.Mutex
++	timer      *time.Timer
++	generation int           // of the timer: a run of a stopped one does nothing
++	step       time.Duration // the last wait of the growing ones, 0 before the first
++	probed     bool          // the first test of a spare has been asked for
++	spareOnly  bool          // the timer is a spare's second try
++	changes    uint64        // the changes of network step counts from
++	closed     bool
++}
++
++func (r *poolRecheck) stopLocked() {
++	r.generation++
++	if r.timer != nil {
++		r.timer.Stop()
++		r.timer = nil
++	}
++}
++
++func (r *poolRecheck) resetLocked() {
++	r.stopLocked()
++	r.step, r.probed, r.spareOnly = 0, false, false
++}
++
++func (s *Balancer) armRecheckLocked(wait time.Duration) {
++	r := &s.recheck
++	r.stopLocked()
++	generation := r.generation
++	r.timer = time.AfterFunc(wait, func() { s.runRecheck(generation) })
++}
++
++// next grows the wait.
++func (r *poolRecheck) next() time.Duration {
++	if r.step == 0 {
++		r.step = poolRecheckEvery
++	} else {
++		r.step = min(2*r.step, poolRecheckMax)
++	}
++	return r.step
 +}
 +
 +// scheduleRecheck starts the timer when there is something to test again, and stops it when there
@@ -8835,40 +9173,62 @@ index 000000000..6181c7e43
 +		return
 +	}
 +	preferred, spare := pool.Recheck()
++	changes := s.monitor.NetworkChanges()
 +	r := &s.recheck
 +	r.access.Lock()
 +	defer r.access.Unlock()
++	if r.closed || len(preferred) == 0 {
++		r.resetLocked()
++		return
++	}
++	if changes != r.changes {
++		r.changes = changes
++		r.resetLocked()
++	}
 +	switch {
-+	case r.closed || len(preferred) == 0:
-+		if r.timer != nil {
-+			r.timer.Stop()
-+			r.timer = nil
-+		}
++	case spare != "" && !r.probed:
++		r.probed = true
++		s.armRecheckLocked(poolProbeAfter)
 +	case r.timer == nil:
-+		wait := poolRecheckEvery
-+		if spare != "" {
-+			wait = poolProbeAfter
-+		}
-+		r.timer = time.AfterFunc(wait, s.runRecheck)
++		s.armRecheckLocked(r.next())
 +	}
 +}
 +
-+func (s *Balancer) runRecheck() {
++func (s *Balancer) runRecheck(generation int) {
 +	pool := s.strategyFn.(*Pool)
 +	tags, spare := pool.Recheck()
++	idle, down := s.monitor.Idle(), s.monitor.NetworkDown()
 +	r := &s.recheck
 +	r.access.Lock()
-+	if r.closed || r.timer == nil || len(tags) == 0 {
-+		r.access.Unlock()
++	defer r.access.Unlock()
++	if r.closed || generation != r.generation || len(tags) == 0 {
 +		return
 +	}
-+	r.timer.Reset(poolRecheckEvery)
-+	r.access.Unlock()
-+	if s.monitor.NetworkDown() {
-+		return // the network's return tests the channels
++	if idle || down { // nothing to test for, or nothing to test on: look again later
++		s.armRecheckLocked(max(r.step, poolRecheckEvery))
++		return
 +	}
++	spareOnly := r.spareOnly
++	r.spareOnly = false
++	if spareOnly {
++		tags = nil
++	}
++	deferred := false
 +	if spare != "" {
-+		tags = append(tags, spare)
++		if s.monitor.ClaimExtraTest() {
++			tags = append(tags, spare)
++		} else {
++			deferred = true
++		}
++	}
++	switch {
++	case deferred:
++		r.spareOnly = true
++		s.armRecheckLocked(poolProbeRetry)
++	case spareOnly:
++		s.armRecheckLocked(max(r.step, poolRecheckEvery))
++	default:
++		s.armRecheckLocked(r.next())
 +	}
 +	s.monitor.TestOutbounds(tags, "no preferred channel of "+s.Tag()+" works")
 +}
@@ -8877,22 +9237,22 @@ index 000000000..6181c7e43
 +	s.recheck.access.Lock()
 +	defer s.recheck.access.Unlock()
 +	s.recheck.closed = true
-+	if s.recheck.timer != nil {
-+		s.recheck.timer.Stop()
-+		s.recheck.timer = nil
-+	}
++	s.recheck.stopLocked()
 +}
 diff --git a/hiddify-sing-box/protocol/group/balancer/h_pool_recheck_test.go b/hiddify-sing-box/protocol/group/balancer/h_pool_recheck_test.go
 new file mode 100644
-index 000000000..4a3646185
+index 000000000..92fd09f4b
 --- /dev/null
 +++ b/hiddify-sing-box/protocol/group/balancer/h_pool_recheck_test.go
-@@ -0,0 +1,267 @@
+@@ -0,0 +1,409 @@
 +package balancer
 +
 +import (
++	"cmp"
 +	"context"
 +	"errors"
++	"fmt"
++	"math/rand"
 +	"net"
 +	"net/http"
 +	"net/http/httptest"
@@ -8991,9 +9351,24 @@ index 000000000..4a3646185
 +	failing  map[string]bool
 +	dialed   map[string]int  // the tests of each member since the last reset
 +	answered map[string]bool // the members that answered since the last reset
++	log      []dialedAt      // every test of a member
++}
++
++type dialedAt struct {
++	tag string
++	at  time.Time
 +}
 +
 +func newPoolWorld(t *testing.T, options option.BalancerOutboundOptions, tags ...string) *poolWorld {
++	return newPoolWorldWith(t, options, poolWorldSetup{}, tags...)
++}
++
++type poolWorldSetup struct {
++	first string // the route's default outbound, else the first member
++	idle  time.Duration
++}
++
++func newPoolWorldWith(t *testing.T, options option.BalancerOutboundOptions, setup poolWorldSetup, tags ...string) *poolWorld {
 +	t.Helper()
 +	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 +		w.WriteHeader(http.StatusNoContent)
@@ -9013,6 +9388,7 @@ index 000000000..4a3646185
 +			world.access.Lock()
 +			defer world.access.Unlock()
 +			world.dialed[tag]++
++			world.log = append(world.log, dialedAt{tag, time.Now()})
 +			if world.failing[tag] {
 +				return nil, errors.New("fake: unreachable")
 +			}
@@ -9023,10 +9399,16 @@ index 000000000..4a3646185
 +		members = append(members, member)
 +	}
 +	ctx, manager := newBalancerCtx(t, outs(members...)...)
++	for i, member := range manager.list {
++		if member.Tag() == setup.first {
++			manager.list[0], manager.list[i] = manager.list[i], manager.list[0]
++		}
++	}
 +	logger := log.NewNOPFactory().NewLogger("test")
 +	monitor, err := monitoring.NewOutboundMonitoring(ctx, logger, option.MonitoringOptions{
 +		URLs:             []string{server.URL + "/generate_204"},
 +		Interval:         badoption.Duration(time.Hour),
++		IdleTimeout:      badoption.Duration(cmp.Or(setup.idle, time.Hour)),
 +		Workers:          4,
 +		DebounceWindow:   badoption.Duration(5 * time.Millisecond),
 +		URLTestTimeout:   badoption.Duration(time.Second),
@@ -9096,14 +9478,130 @@ index 000000000..4a3646185
 +	}
 +}
 +
++// scalePool makes the minute of the recheck and of the monitor's rounds 60 seconds of the given length.
++func scalePool(t *testing.T, second time.Duration) {
++	previous := []time.Duration{poolRecheckEvery, poolRecheckMax, poolProbeAfter, poolProbeRetry, poolOutageWindow}
++	poolRecheckEvery, poolRecheckMax, poolProbeAfter, poolProbeRetry, poolOutageWindow = 45*second, 600*second, 5*second, 30*second, 15*second
++	restore := monitoring.ScaleRetestTimes(5*second, 60*second)
++	t.Cleanup(func() {
++		restore()
++		poolRecheckEvery, poolRecheckMax, poolProbeAfter, poolProbeRetry, poolOutageWindow = previous[0], previous[1], previous[2], previous[3], previous[4]
++	})
++}
++
++var quicOptions = option.BalancerOutboundOptions{
++	Strategy: StrategyPool, Pool: 1, Tolerance: 80, ToleranceRatio: 0.5, Preferred: []string{"hy2", "tuic"},
++}
++
++func (w *poolWorld) started(t *testing.T) {
++	require.Eventually(t, func() bool {
++		history := w.monitor.OutboundsHistory("lb")
++		for _, tag := range w.tags {
++			if history[tag] == nil || history[tag].Delay == 0 || history[tag].Delay >= dead {
++				return false
++			}
++		}
++		return w.slot() == "hy2" || w.slot() == "tuic"
++	}, 5*time.Second, 5*time.Millisecond)
++}
++
++// QUIC dead for 30 minutes of a network in use: the waits grow to ten minutes.
++func TestH_PoolRecheckWaitsLongerEachTime(t *testing.T) {
++	const second = time.Second / 200
++	scalePool(t, second)
++	world := newPoolWorld(t, quicOptions, "hy2", "tuic", "anytls", "reality")
++	world.started(t)
++	world.fail("hy2", "tuic")
++	world.reset()
++	world.monitor.InvalidateTest("hy2")
++	world.monitor.InvalidateTest("tuic")
++	time.Sleep(1800 * second)
++	for _, tag := range []string{"hy2", "tuic"} {
++		require.GreaterOrEqual(t, world.tests(tag), 5, tag)
++		require.LessOrEqual(t, world.tests(tag), 8, tag)
++	}
++	require.False(t, world.slot() == "hy2" || world.slot() == "tuic")
++
++	// a change of network right after a recheck, ten minutes before the next: from the start again
++	world.reset()
++	require.Eventually(t, func() bool { return world.tests("hy2") > 0 }, 700*second, 5*time.Millisecond)
++	time.Sleep(5 * second)
++	world.monitor.NetworkChanged()
++	world.reset()
++	time.Sleep(250 * second)
++	require.GreaterOrEqual(t, world.tests("hy2"), 3, "the round of the change and the rechecks 45 and 90 s apart")
++}
++
++// With no connection for the idle timeout nothing is tested.
++func TestH_PoolRecheckNotWhileIdle(t *testing.T) {
++	const second = time.Second / 100
++	scalePool(t, second)
++	world := newPoolWorldWith(t, quicOptions, poolWorldSetup{idle: 100 * second}, "hy2", "tuic", "anytls", "reality")
++	world.started(t)
++	world.fail("hy2", "tuic")
++	world.monitor.InvalidateTest("hy2")
++	world.monitor.InvalidateTest("tuic")
++	time.Sleep(120 * second)
++	world.reset()
++	time.Sleep(600 * second)
++	require.Zero(t, world.tests(world.tags...), "tests of an idle monitor")
++}
++
++// Random changes of network and failures for five minutes, the slot's recheck with them: never more
++// than 10 new TCP connections in a minute. The channels of the app: two QUIC with none, XHTTP over
++// HTTP/1.1 with two for a test (and it is the route's default), four with one.
++func TestH_PoolRecheckKeepsTheBudget(t *testing.T) {
++	const second = time.Second / 60
++	scalePool(t, second)
++	connections := map[string]int{"hy2": 0, "tuic": 0, "xhttp": 2, "anytls": 1, "ws": 1, "reality": 1, "cdn": 1}
++	failures := [][]string{{}, {"hy2", "tuic"}, {"hy2", "tuic", "xhttp"}, {"xhttp"}, {"hy2", "tuic", "xhttp", "anytls", "ws", "reality", "cdn"}}
++	for seed := range 24 {
++		t.Run(fmt.Sprint(seed), func(t *testing.T) {
++			t.Parallel()
++			random := rand.New(rand.NewSource(int64(seed)))
++			world := newPoolWorldWith(t, quicOptions, poolWorldSetup{first: "xhttp"}, "hy2", "tuic", "xhttp", "anytls", "ws", "reality", "cdn")
++			world.started(t)
++			time.Sleep(60 * second)
++			world.access.Lock()
++			from := len(world.log)
++			world.access.Unlock()
++			started := time.Now()
++			var series []string
++			for at := 0; at < 300; at += []int{1, 8, 16, 21, 33, 46, 61, 90, 120}[random.Intn(9)] {
++				time.Sleep(time.Until(started.Add(time.Duration(at) * second)))
++				failing := failures[random.Intn(len(failures))]
++				world.fail(failing...)
++				series = append(series, fmt.Sprint(at, failing))
++				if random.Intn(4) == 0 { // a failed connection with no change of network
++					world.monitor.InvalidateTest("hy2")
++					world.monitor.InvalidateTest("tuic")
++				} else {
++					world.monitor.NetworkChanged()
++				}
++			}
++			time.Sleep(120 * second)
++			world.access.Lock()
++			defer world.access.Unlock()
++			log := world.log[from:]
++			most := 0
++			for i := range log {
++				count := 0
++				for _, dialed := range log[i:] {
++					if dialed.at.Sub(log[i].at) < 57*second {
++						count += connections[dialed.tag]
++					}
++				}
++				most = max(most, count)
++			}
++			require.LessOrEqual(t, most, 10, "%v", series)
++		})
++	}
++}
++
 +// The case of the errors log, with the timers: the server stops for 40 s, and the slot stays; then
 +// QUIC alone is closed, Reality takes the slot, QUIC opens again and takes it back within a minute.
 +func TestH_PoolRecheckBringsTheSlotBack(t *testing.T) {
-+	previousEvery, previousProbe, previousWindow := poolRecheckEvery, poolProbeAfter, poolOutageWindow
-+	poolRecheckEvery, poolProbeAfter, poolOutageWindow = 45*recheckSecond, 5*recheckSecond, 15*recheckSecond
-+	t.Cleanup(func() {
-+		poolRecheckEvery, poolProbeAfter, poolOutageWindow = previousEvery, previousProbe, previousWindow
-+	})
++	scalePool(t, recheckSecond)
 +	world := newPoolWorld(t, option.BalancerOutboundOptions{
 +		Strategy: StrategyPool, Pool: 1, Tolerance: 80, ToleranceRatio: 0.5, Preferred: []string{"hy2", "tuic"},
 +	}, "hy2", "tuic", "anytls", "reality")
@@ -9142,14 +9640,15 @@ index 000000000..4a3646185
 +	require.Eventually(t, func() bool {
 +		world.failedUse(tested)
 +		return !onQUIC()
-+	}, 20*recheckSecond, 5*time.Millisecond, "the slot stays on a closed channel")
++		// the test of another channel may have to wait half a minute for its place in the budget
++	}, 45*recheckSecond, 5*time.Millisecond, "the slot stays on a closed channel")
 +	time.Sleep(60 * recheckSecond)
 +	require.False(t, onQUIC())
 +	require.LessOrEqual(t, world.tests("anytls", "reality"), 2, "TCP connections while QUIC is closed")
 +
-+	// QUIC is back: so is the slot, within a minute
++	// QUIC is back: so is the slot, at the next recheck (the waits have grown to 90 s by now)
 +	world.fail()
-+	require.Eventually(t, onQUIC, 60*recheckSecond, 5*time.Millisecond, "QUIC is back")
++	require.Eventually(t, onQUIC, 100*recheckSecond, 5*time.Millisecond, "QUIC is back")
 +	time.Sleep(10 * recheckSecond)
 +	world.reset()
 +	time.Sleep(100 * recheckSecond)
