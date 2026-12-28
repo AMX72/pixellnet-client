@@ -767,7 +767,7 @@ void main() {
     test('поток состояния при запуске открывается с пропуском снимка «остановлено», остальные места — как были', () {
       final service = code('lib/hiddifycore/hiddify_core_service.dart');
       expect('skipStoppedSnapshot: true'.allMatches(service).length, 1, reason: 'только `start()`');
-      expect('startListeningStatus('.allMatches(service).length, 5, reason: 'определение, setup(), _openBackgroundStreams, start(), watchStatus');
+      expect('startListeningStatus('.allMatches(service).length, 6, reason: 'определение, setup(), _openBackgroundStreams, start(), watchStatus, переподписка после обрыва (T-040)');
     });
 
     test('причина отказа снимается только при успехе или другой причине; повтор планируется только для «порт занят»', () {

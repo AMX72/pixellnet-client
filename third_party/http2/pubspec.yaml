@@ -1,0 +1,8 @@
+# PIXELLNET: копия http2 2.3.1 (dart-lang/http, BSD-3, LICENSE рядом) с одной правкой в lib/src/streams/stream_handler.dart
+# (метка «PIXELLNET»). Подключена через dependency_overrides в корневом pubspec.yaml. Зачем — test/hiddifycore/core_cancel_race_test.dart.
+name: http2
+version: 2.3.1
+publish_to: none
+
+environment:
+  sdk: ^3.2.0

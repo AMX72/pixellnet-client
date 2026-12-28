@@ -831,12 +831,11 @@ packages:
     source: hosted
     version: "1.6.0"
   http2:
-    dependency: transitive
+    dependency: "direct overridden"
     description:
-      name: http2
-      sha256: "382d3aefc5bd6dc68c6b892d7664f29b5beb3251611ae946a98d35158a82bbfa"
-      url: "https://pub.dev"
-    source: hosted
+      path: "third_party/http2"
+      relative: true
+    source: path
     version: "2.3.1"
   http_multi_server:
     dependency: transitive

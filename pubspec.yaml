@@ -129,6 +129,11 @@ dependencies:
 homepage: https://pixellnet.com
 repository: https://github.com/AMX72/pixellnet-client
 
+# T-040: отмена потока gRPC не должна рвать всё соединение с ядром (third_party/http2/pubspec.yaml).
+dependency_overrides:
+  http2:
+    path: third_party/http2
+
 dev_dependencies:
   # flutter_test:
   #   sdk: flutter
